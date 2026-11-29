@@ -613,6 +613,26 @@ def _src(team: dict) -> list:
 # Two scans serve all eight callers.
 _teams_memo: contextvars.ContextVar = contextvars.ContextVar("teams_memo", default=None)
 
+#: What a whole-collection team scan asks for, and what it deliberately leaves behind.
+#:
+#: `history_matches` IS FORTY GAMES PER TEAM and the widest thing in the document. The
+#: three callers that take this projection — _all_mismatches, _chase_board and
+#: _fixture_projections — read `real_matches` through _src, _real_avg_detail and
+#: live_lambda, and `matches` as _src's fallback. None of them reads the forty-game array;
+#: its only readers are fixtures_played, settle_streak_leg and fixture_price_ladder, none
+#: of which is on these paths. The streak walk DOES need it, which is why that scan keeps
+#: its own projection (`{"matches": 0}`) rather than sharing this one.
+#:
+#: WHY IT IS WORTH THE CUT RATHER THAN A COMMENT. The scan is shared across a whole
+#: composite request now, so one copy is pinned in memory for the duration instead of
+#: being freed when its board finishes — which trades queries for peak memory on an
+#: instance that has been restarting under load. Dropping the array nobody reads buys
+#: back most of that without giving up the sharing.
+#:
+#: `matches` STAYS: dropping it would silently reprice every team with no real games off
+#: an empty history. test_wide_projection pins both halves of that.
+WIDE_TEAM_PROJECTION = {"_id": 0, "history_matches": 0}
+
 #: One cap for every whole-collection team scan, so they can share one read.
 #:
 #: The callers had drifted to 2000 and 5000 for the same `find({}, {"_id": 0})`, and the
@@ -3543,7 +3563,7 @@ async def _angle_rows(within_days: int = 2):
                          direction="over", subject="team", user={})
     if not rows:
         return rows
-    teams = await _teams_scan({}, {"_id": 0}, TEAM_SCAN_CAP)
+    teams = await _teams_scan({}, WIDE_TEAM_PROJECTION, TEAM_SCAN_CAP)
     by_id = {t["team_id"]: t for t in teams}
     # Corners won per game, by league. In aggregate a league's corners won and corners
     # conceded are the same pool, so this is the right yardstick for "concedes more than
@@ -8713,7 +8733,7 @@ async def trends(league_id: Optional[str] = None, window: int = 5, metric: str =
 
 
 async def _all_mismatches(within_days: Optional[int] = None, limit: int = 20):
-    teams = await _teams_scan({}, {"_id": 0}, TEAM_SCAN_CAP)
+    teams = await _teams_scan({}, WIDE_TEAM_PROJECTION, TEAM_SCAN_CAP)
     teams_by_id = {t["team_id"]: t for t in teams}
     ls_map = _league_shots_map(teams)
     bl_map = _league_blocked_map(teams)
@@ -9636,7 +9656,7 @@ async def _chase_board(within_days: int = 7, limit: int = 25, league_id: Optiona
     q = {} if not league_id or league_id == "all" else {"league_id": league_id}
     # Same scan as _all_mismatches asks for, so inside a scope the two share one — see
     # _teams_scan. /api/share/rows runs both in the same request.
-    teams = await _teams_scan(q, {"_id": 0}, TEAM_SCAN_CAP)
+    teams = await _teams_scan(q, WIDE_TEAM_PROJECTION, TEAM_SCAN_CAP)
     teams_by_id = {t["team_id"]: t for t in teams}
     ls_map = _league_shots_map(teams)
     bl_map = _league_blocked_map(teams)
@@ -10029,7 +10049,7 @@ async def _fixture_projections(days: int = 7, league_id: Optional[str] = None) -
     # not away` guard below — a board that renders perfectly and shows nothing. Asked for
     # "all", the per-league averages built underneath have to cover both sides' leagues
     # anyway, which is the same requirement arriving from the other direction.
-    teams = await _teams_scan({}, {"_id": 0}, TEAM_SCAN_CAP)
+    teams = await _teams_scan({}, WIDE_TEAM_PROJECTION, TEAM_SCAN_CAP)
     teams_by_id = {t["team_id"]: t for t in teams}
     leagues = {l["league_id"]: l for l in await db.leagues.find({}, {"_id": 0}).to_list(200)}
     # what a normal match in this league actually produces, to judge the projection against

@@ -104,12 +104,21 @@ def test_the_hour_bucket_alone_would_have_missed_it(monkeypatch):
 
     If both timestamps fall in one hour the version is unchanged, so the only thing that
     can report staleness is the exact comparison.
+
+    ANCHORED INSIDE ONE HOUR RATHER THAN RELATIVE TO NOW. The first version of this used
+    "four minutes ago" and "one minute ago", which share an hour bucket for fifty-six
+    minutes out of sixty and straddle it for the other four — so it passed all day and
+    failed at midnight, which is when it did fail. The three stamps are now placed in
+    the previous completed hour, where their ordering and their bucket are both fixed.
     """
-    built = iso(-120)
-    v_before = wire(monkeypatch, [{"fetched_at": iso(-240)}])
-    v_after = wire(monkeypatch, [{"fetched_at": iso(-60)}])
+    top = (NOW - timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+    earlier = (top + timedelta(minutes=10)).isoformat()
+    built_at = (top + timedelta(minutes=20)).isoformat()
+    later = (top + timedelta(minutes=30)).isoformat()
+    v_before = wire(monkeypatch, [{"fetched_at": earlier}])
+    v_after = wire(monkeypatch, [{"fetched_at": later}])
     assert v_before == v_after, "the two writes must share an hour bucket for this to bite"
-    assert run(server._screen_is_stale(screen(built, v_after))) is True
+    assert run(server._screen_is_stale(screen(built_at, v_after))) is True
 
 
 def test_a_build_newer_than_every_price_is_fresh(monkeypatch):

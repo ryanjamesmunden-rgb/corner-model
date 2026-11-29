@@ -11439,6 +11439,26 @@ def _tally(rows: List[dict]) -> dict:
     for r in rows:
         if r["result"] not in (WIN, LOSS):
             continue
+        # A PRICE IS REQUIRED FOR EITHER RESULT, and that asymmetry was the bug.
+        #
+        # pick_profit is right that a LOSS is price-independent: one lost bet is -1u
+        # whatever the odds were. But that is a fact about a single bet, not about a
+        # total. Aggregating it meant a set with no stored prices counted every loss at
+        # -1u and discarded every win as unpriced — so `units` became "minus the number
+        # of losses" and the ROI pinned at exactly -100%.
+        #
+        # Seen on the combined board's own history: 35 landed, 33 missed, and the report
+        # printed -33.00u over 33 "priced" claims. The 33 were precisely the losses and
+        # the 35 excluded were precisely the wins. Not one row carried a price. A reader
+        # would have taken that as the board losing a third of a stake per bet.
+        #
+        # So the price gates both sides. A claim with no price is unpriced whatever
+        # happened, `priced` counts only claims whose return is actually computable, and
+        # a set with no prices reports units as None — which the callers already render
+        # as "nothing to say about units" rather than as zero.
+        if not r.get("price"):
+            unpriced += 1
+            continue
         p = settlement.pick_profit(
             settlement.WON if r["result"] == WIN else settlement.LOST, r.get("price"))
         if p is None:

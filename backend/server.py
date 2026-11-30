@@ -42,6 +42,7 @@ import oddities
 import projection_record
 import state_corners
 import odds_feed
+import verified
 import game_state
 from pick_context import pick_context
 from settlement import settle_pending
@@ -7027,6 +7028,111 @@ def _game_state_for(best: Optional[dict], home: dict, away: dict, league: dict,
     except Exception as e:                       # a label must never take the board down
         logger.warning(f"game_state verdict failed: {e}")
         return None
+
+
+#: How many rungs the verified card will carry. Bigger than a day's reading so a quiet
+#: midweek keeps its tail, small enough that the page is still one screen's decision.
+VERIFIED_CAP = 60
+
+
+@api_router.get("/verified")
+async def verified_card(within_days: int = 3, min_ev: float = 5.0,
+                        include_fails: bool = True,
+                        user: dict = Depends(get_current_user)):
+    """Every priced +EV rung ahead, checked against both sides' own venue records.
+
+    WHY THIS IS A SEPARATE BOARD. Every other screen here ranks by EV, and EV is the
+    model's opinion of the price — so when the model is wrong the EV is wrong the same
+    way and the top of the board is its worst mistakes. That is not a worry, it is what
+    the card does: Peterborough 6+ at 2.20 led a day's board on +41% EV with the model
+    calling it 64%, against four of their last nineteen away games. 21%.
+
+    So this ranks on something the model has no say in: how often each side has actually
+    done it, at this venue, against the rate the price needs. Both ends have to clear —
+    the attacking side's record and the defence's record of conceding it — because a rung
+    where only one clears is a bet with a hole in it, and the hole is what settles it.
+
+    FAILURES ARE SHOWN, NOT DROPPED, and that is deliberate. Half the value of this screen
+    is seeing the biggest number on the other boards sitting here with a reason beside it;
+    a card that silently hid them would be making the same judgement in private that the
+    EV ranking makes in public.
+    """
+    within = max(1, min(within_days, 7))
+    odds_docs = await db.odds.find({}, {"_id": 0}).sort("updated_at", -1).to_list(ODDS_SCAN)
+    priced = await _merged_prices({d["fixture_id"]: d for d in odds_docs if d.get("odds")})
+    if not priced:
+        return {"rows": [], "checked": 0, "note": "no prices stored"}
+
+    now = datetime.now(timezone.utc)
+    horizon = now + timedelta(days=within)
+    fixtures = [f for f in await db.fixtures.find(
+        {"fixture_id": {"$in": list(priced)}}, {"_id": 0}).to_list(5000)]
+    live = []
+    for fx in fixtures:
+        ko = _iso_to_dt(fx.get("date"))
+        # A game that has started is not a bet. The boards rebuild on the sync's clock
+        # and keep offering them; this is the same guard the streaks day picker needed.
+        if not ko or ko <= now or ko > horizon:
+            continue
+        live.append(fx)
+    team_ids = {t for fx in live for t in (fx["home_team_id"], fx["away_team_id"])}
+    teams = {t["team_id"]: t for t in await db.teams.find(
+        {"team_id": {"$in": list(team_ids)}},
+        {"_id": 0, "team_id": 1, "real_matches": 1, "matches": 1}).to_list(10000)}
+    leagues = {l["league_id"]: l for l in await db.leagues.find({}, {"_id": 0}).to_list(200)}
+
+    out = []
+    for fx in live:
+        home, away = teams.get(fx["home_team_id"]), teams.get(fx["away_team_id"])
+        if not home or not away:
+            continue
+        model = fixture_model_from(home, away, leagues.get(fx["league_id"], {}),
+                                   (priced.get(fx["fixture_id"]) or {}).get("odds") or {})
+        hg = verified.venue_games(_src(home), True)
+        ag = verified.venue_games(_src(away), False)
+        for m in model.get("markets") or []:
+            ev, book = m.get("ev"), m.get("book_odds")
+            if ev is None or book is None or ev < min_ev:
+                continue
+            group = m.get("group")
+            if group in ("home", "away"):
+                subject = "team" if group == "home" else "opponent"
+                a, b = (hg, ag)
+            elif group == "total":
+                subject, a, b = "match", hg, ag
+            else:
+                continue            # unders and both-teams rungs are not this card's job
+            row = verified.check(
+                {"subject": subject, "line": math.ceil(m["line"]) if m.get("line") else None,
+                 "label": f"{math.ceil(m['line'])}+" if m.get("line") else m.get("label"),
+                 "price": book, "book_name": m.get("book_name"), "ev": ev,
+                 "prob": m.get("prob"), "fair_odds": m.get("fair_odds"),
+                 "market_key": m.get("key")},
+                a, b)
+            side = (fx["home_name"] if group == "home"
+                    else fx["away_name"] if group == "away" else "the match")
+            row.update({
+                "fixture_id": fx["fixture_id"], "kickoff": fx.get("date"),
+                "home_name": fx["home_name"], "away_name": fx["away_name"],
+                "league_id": fx.get("league_id"),
+                "league_name": (leagues.get(fx["league_id"]) or {}).get("name"),
+                "about": side,
+                # The column that explains the losses nobody sees coming — and which
+                # points the OTHER WAY on a match rung, where one side going clear makes
+                # the other chase.
+                "blowout": verified.blowout(hg if group != "away" else ag),
+            })
+            out.append(row)
+
+    ranked = verified.rank(out)
+    if not include_fails:
+        ranked = [r for r in ranked if r.get("passes") is not False]
+    return {"rows": ranked[:VERIFIED_CAP],
+            "checked": len(out),
+            "passing": sum(1 for r in out if r.get("passes") is True),
+            "failing": sum(1 for r in out if r.get("passes") is False),
+            "unknown": sum(1 for r in out if r.get("passes") is None),
+            "fixtures": len(live), "within_days": within, "min_ev": min_ev}
 
 
 @api_router.get("/tools/value-explain")

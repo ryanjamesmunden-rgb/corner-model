@@ -54,6 +54,10 @@ export default function Layout({ children }) {
   const nav = [
     { to: "/", label: "Fixtures", icon: Globe },
     { to: "/scanner", label: "Value Finder", icon: Radar },
+    // FIRST AFTER THE VALUE FINDER, because it answers the question that screen
+    // raises: the Value Finder ranks by the model's edge, and this one checks that
+    // edge against what the two sides have actually done at this venue.
+    { to: "/verified", label: "Verified", icon: ShieldCheck },
     { to: "/quick-scan", label: "Quick Scan", icon: Zap },
     { to: "/combined", label: "Combined", icon: Layers },
     { to: "/dashboard", label: "Leagues", icon: LayoutDashboard },

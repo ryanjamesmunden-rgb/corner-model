@@ -115,6 +115,48 @@ def _rate(landed, settled):
     return round(100.0 * landed / settled, 1) if settled else None
 
 
+def _units(rows, result_key="result"):
+    """Flat-stake profit over the settled rows that carry a frozen price.
+
+    WHY THIS IS NOT OPTIONAL ANYMORE. Every summary this file prints is a strike rate,
+    and a strike rate cannot say whether a board made money: 58% is profitable at 1.80
+    and a loss at 1.60. The snapshots have frozen the price all along and nothing read
+    it, so the one question the record exists to answer has been unanswerable from it.
+
+    ROWS WITHOUT A PRICE ARE COUNTED SEPARATELY, NEVER AS ZERO. An unpriced claim is one
+    nobody could have backed at a known number, and folding it in as a losing stake is
+    how a board's record becomes its losses: _tally in server.py did exactly that and
+    reported -29.00u over "29 priced claims" that were, precisely, the 29 losses. The
+    denominator is printed with the total so it cannot be read as the whole board.
+    """
+    staked = won = 0
+    u = 0.0
+    unpriced = 0
+    for r in rows:
+        res = r.get(result_key)
+        if res not in (WIN, LOSS):
+            continue
+        price = r.get("price")
+        if not isinstance(price, (int, float)) or price <= 1:
+            unpriced += 1
+            continue
+        staked += 1
+        if res == WIN:
+            won += 1
+            u += price - 1.0
+        else:
+            u -= 1.0
+    return {"units": round(u, 2) if staked else None,
+            "staked": staked,
+            "unpriced": unpriced,
+            "roi": round(u / staked * 100, 1) if staked else None,
+            "avg_price": (round(sum(r["price"] for r in rows
+                                    if r.get(result_key) in (WIN, LOSS)
+                                    and isinstance(r.get("price"), (int, float))
+                                    and r["price"] > 1) / staked, 2) if staked else None),
+            "units_won": won}
+
+
 def tally(rows, result_key="result"):
     landed = sum(1 for r in rows if r.get(result_key) == WIN)
     missed = sum(1 for r in rows if r.get(result_key) == LOSS)
@@ -143,7 +185,8 @@ def tally(rows, result_key="result"):
             "priced": len(priced),
             "mean_prob": round(mean_p, 1) if mean_p is not None else None,
             "residual": (round(actual - mean_p, 1)
-                         if mean_p is not None and actual is not None else None)}
+                         if mean_p is not None and actual is not None else None),
+            **_units(rows, result_key)}
 
 
 def projection_tally(rows):
@@ -254,6 +297,18 @@ def streak_row(snap_tag, g):
         "qualified": g.get("qualified"),
         "route": g.get("route"),
         "card": g.get("card"),
+        # THE PRICE AS IT STOOD, which the snapshot has always frozen and this export
+        # has never carried. Without it every question about this record is a question
+        # about strike rate: 58% is profitable at 1.80 and a loss at 1.60, and the file
+        # could not tell the difference. Measured on one weekend where prices WERE
+        # available, backing the board's whole positive-EV output returned -27.83u at a
+        # 44.4% strike rate — a result invisible in any hit-rate column.
+        #
+        # `price`, not `book_odds`, matching _frozen_price and the name _tally already
+        # looks for, so the grader needs no second spelling.
+        "price": g.get("price"),
+        "book": g.get("book_name"),
+        "ev_at_freeze": g.get("ev_at_freeze"),
         "corners": g.get("value"),
         "result": g.get("result"),
     }
@@ -296,6 +351,18 @@ def mismatch_row(snap_tag, g):
         "thin": (None if tg is None or og is None
                  else min(tg, og) < BOARD_MIN_MISMATCH_GAMES),
         "cross_league": g.get("cross_league"),
+        # THE PRICE AS IT STOOD, which the snapshot has always frozen and this export
+        # has never carried. Without it every question about this record is a question
+        # about strike rate: 58% is profitable at 1.80 and a loss at 1.60, and the file
+        # could not tell the difference. Measured on one weekend where prices WERE
+        # available, backing the board's whole positive-EV output returned -27.83u at a
+        # 44.4% strike rate — a result invisible in any hit-rate column.
+        #
+        # `price`, not `book_odds`, matching _frozen_price and the name _tally already
+        # looks for, so the grader needs no second spelling.
+        "price": g.get("price"),
+        "book": g.get("book_name"),
+        "ev_at_freeze": g.get("ev_at_freeze"),
         "corners": g.get("value"),
         "result": g.get("result"),
     }
@@ -338,6 +405,18 @@ def perfect_row(snap_tag, g):
         "opp_leak_at_line": lk.get("at_line"),
         "opp_leak_games": lk.get("games"),
         "cross_league": g.get("cross_league"),
+        # THE PRICE AS IT STOOD, which the snapshot has always frozen and this export
+        # has never carried. Without it every question about this record is a question
+        # about strike rate: 58% is profitable at 1.80 and a loss at 1.60, and the file
+        # could not tell the difference. Measured on one weekend where prices WERE
+        # available, backing the board's whole positive-EV output returned -27.83u at a
+        # 44.4% strike rate — a result invisible in any hit-rate column.
+        #
+        # `price`, not `book_odds`, matching _frozen_price and the name _tally already
+        # looks for, so the grader needs no second spelling.
+        "price": g.get("price"),
+        "book": g.get("book_name"),
+        "ev_at_freeze": g.get("ev_at_freeze"),
         "corners": g.get("value"),
         "result": g.get("result"),
     }
@@ -569,14 +648,29 @@ def _show_weekly(title, rows, note=""):
               f"{t['priced']} rows")
         print(f"  RESIDUAL {t['residual']:+.1f} points — {verdict}. This, not the hit "
               f"rate, is the result.")
+    # UNITS, BESIDE THE RESIDUAL AND NOT INSTEAD OF IT. The residual says whether the
+    # model was honest; this says whether backing it made money, and the two can disagree
+    # — a board can be perfectly calibrated at 58% and still lose every penny at 1.60.
+    if t["units"] is not None:
+        print(f"  {t['units']:+.2f}u at 1u flat over {t['staked']} priced rows "
+              f"(ROI {t['roi']:+.1f}%, average price {t['avg_price']})")
+        if t["unpriced"]:
+            # Said out loud, because the alternative is a bank that silently describes
+            # a fraction of the board as though it were the whole thing.
+            print(f"  {t['unpriced']} settled rows carried no frozen price and are "
+                  f"excluded from that figure, not counted as losses")
+    elif t["settled"]:
+        print("  no units: none of the settled rows carried a frozen price")
+
     print(f"\n  {'week':<10}{'rows':>6}{'settled':>9}{'landed':>8}{'rate':>8}"
-          f"{'priced':>8}{'resid':>8}")
+          f"{'priced':>8}{'resid':>8}{'units':>9}")
     for w, s in weekly(rows):
         rate = f"{s['hit_rate']}%" if s["hit_rate"] is not None else "   -"
         pr = f"{s['mean_prob']}%" if s["mean_prob"] is not None else "   -"
         rs = f"{s['residual']:+.1f}" if s["residual"] is not None else "   -"
+        un = f"{s['units']:+.2f}" if s.get("units") is not None else "    -"
         print(f"  {w:<10}{s['rows']:>6}{s['settled']:>9}{s['landed']:>8}{rate:>8}"
-              f"{pr:>8}{rs:>8}")
+              f"{pr:>8}{rs:>8}{un:>9}")
 
 
 def _show_split(title, rows, key, labels, note=""):

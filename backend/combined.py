@@ -233,6 +233,23 @@ def snapshot_entries(rows: Iterable[dict], lines: Iterable[int] = COMBINED_LINES
                 "boards": r.get("boards") or [], "board_count": r.get("board_count"),
                 "prob": a.get("prob"), "fair_odds": a.get("fair_odds"),
                 "book_odds": a.get("book_odds"), "ev": a.get("ev"),
+                # THE SAME NUMBER UNDER THE NAME THE GRADER LOOKS FOR.
+                #
+                # Settlement reads `price`; this board wrote `book_odds` and nothing
+                # else, so every combined claim graded as unpriced however good the
+                # quote was. _tally then folded those into the bank as zero and the
+                # 24-28 November report came back "-29.00u over 29 priced claims, ROI
+                # -100.0%" — the 29 were exactly the losses and all 47 winners had been
+                # dropped for having no price. A board's record became its losses, from
+                # one word.
+                #
+                # Both keys are written rather than renaming the old one: the history
+                # endpoint and the rebuild already read `book_odds`, and a snapshot
+                # format that changes meaning between versions is the one thing a record
+                # cannot survive.
+                "price": a.get("book_odds") if (a.get("book_odds") or 0) > 1 else None,
+                "book_name": a.get("book_name"),
+                "ev_at_freeze": a.get("ev"),
                 "lambda": r.get("lambda"), "value": r.get("value"),
                 "best_line": (r.get("best") or {}).get("line"),
                 "warnings": r.get("warnings") or [],

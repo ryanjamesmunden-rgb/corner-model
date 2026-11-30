@@ -518,7 +518,29 @@ export default function FixtureDetail() {
                             placeholder="—"
                             className="w-16 bg-black border border-border rounded px-1.5 py-1 text-right text-xs focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
                           />
-                        ) : modelNum(m.book_odds, (v) => v.toFixed(2), blurred)}
+                        ) : (
+                          <>
+                            {modelNum(m.book_odds, (v) => v.toFixed(2), blurred)}
+                            {/* WHO QUOTED IT, which this column never said. A price with
+                                no source cannot be checked, and an edge against a book
+                                you have no account with is not an edge you can take.
+                                `typed` is the other half: a number somebody entered here
+                                has no bookmaker attached on purpose, and that must not
+                                read as a missing name — only one of the two is worth
+                                chasing a better price on. */}
+                            {m.book_name && (
+                              <span className="block text-[9px] text-muted-foreground font-sans leading-none mt-0.5">
+                                {m.book_name}
+                              </span>
+                            )}
+                            {!m.book_name && m.typed && (
+                              <span className="block text-[9px] text-muted-foreground/70 font-sans leading-none mt-0.5"
+                                    title="You entered this price — the feed did not quote this market">
+                                yours
+                              </span>
+                            )}
+                          </>
+                        )}
                       </td>
                       <td className={`px-3 py-2 text-right font-semibold ${t ? t.text : "text-muted-foreground"}`}>
                         {modelNum(m.ev, (v) => `${v > 0 ? "+" : ""}${v.toFixed(1)}%`, blurred)}
@@ -951,7 +973,29 @@ function TotalCorners({ markets, home, away, homeName, awayName,
                       placeholder="—"
                       className="w-16 bg-black border border-border rounded px-1.5 py-1 text-right text-xs focus:outline-none focus:ring-2 focus:ring-primary focus:border-transparent"
                     />
-                  ) : modelNum(m.book_odds, (v) => v.toFixed(2), blurred)}
+                  ) : (
+                          <>
+                            {modelNum(m.book_odds, (v) => v.toFixed(2), blurred)}
+                            {/* WHO QUOTED IT, which this column never said. A price with
+                                no source cannot be checked, and an edge against a book
+                                you have no account with is not an edge you can take.
+                                `typed` is the other half: a number somebody entered here
+                                has no bookmaker attached on purpose, and that must not
+                                read as a missing name — only one of the two is worth
+                                chasing a better price on. */}
+                            {m.book_name && (
+                              <span className="block text-[9px] text-muted-foreground font-sans leading-none mt-0.5">
+                                {m.book_name}
+                              </span>
+                            )}
+                            {!m.book_name && m.typed && (
+                              <span className="block text-[9px] text-muted-foreground/70 font-sans leading-none mt-0.5"
+                                    title="You entered this price — the feed did not quote this market">
+                                yours
+                              </span>
+                            )}
+                          </>
+                        )}
                 </td>
                 <td className={`px-3 py-2 text-right text-xs ${
                   gap == null ? "text-muted-foreground"

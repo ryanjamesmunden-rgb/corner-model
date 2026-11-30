@@ -62,6 +62,14 @@ function Row({ r, navigate }) {
         <span className="text-sm text-foreground font-medium">{r.about} {r.label}</span>
         <span className="font-mono-data text-sm text-foreground">{r.price?.toFixed(2)}</span>
         {r.book_name && <span className="text-[10px] text-muted-foreground">{r.book_name}</span>}
+        {/* A price you entered has no bookmaker on purpose — feed_book_names keeps only
+            what the feed quoted, so a number nobody offered is never attributed to one.
+            Saying "yours" rather than leaving the slot empty is the difference between
+            "nobody has this" and "this is the number you typed last week". */}
+        {!r.book_name && r.typed && (
+          <span className="text-[10px] text-muted-foreground/70"
+                title="You entered this price — the feed did not quote this market">yours</span>
+        )}
         {/* THE MARGIN, NOT THE EV, is the headline — it is what the row is sorted on and
             what the page exists to say. EV is kept, smaller, because it is what the
             other boards show and a reader comparing screens needs to find it. */}

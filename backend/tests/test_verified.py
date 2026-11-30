@@ -1,0 +1,162 @@
+"""The independent check, tested on the picks it was built to catch.
+
+Every assertion here is a real row off the card. The module exists because the boards
+rank by EV, EV is the model's opinion of the price, and when the model is wrong the
+biggest numbers on the board are its biggest mistakes:
+
+    Peterborough 6+ @ 2.20, EV +41%, model 64%  ->  4 of 19 away. 21%.
+    Barnsley     6+ @ 2.22, EV +55%, model 70%  ->  8 of 19 home. 42%, needs 45%.
+
+Both led the board. The ways this check could fail are the ways those rows get through:
+grading the wrong side, calling a half-pass a pass, letting a four-game sample speak, or
+ranking on EV again at the last step.
+"""
+import os
+import sys
+
+os.environ.setdefault("MONGO_URL", "mongodb://localhost:27017")
+os.environ.setdefault("DB_NAME", "test_corner_model")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import verified  # noqa: E402
+
+
+def g(won, conceded, home=True, gf=1, ga=1):
+    return {"won": won, "conceded": conceded, "total": won + conceded,
+            "home": home, "gf": gf, "ga": ga}
+
+
+def games(values, home=True, conceded=4):
+    """A venue run with these corner counts."""
+    return [g(v, conceded, home) for v in values]
+
+
+class TestTheRecordAtALine:
+    def test_it_counts_games_that_reached_the_line(self):
+        r = verified.record_at(games([6, 7, 5, 8, 4, 6, 9, 3]), 6)
+        assert r["hits"] == 5 and r["games"] == 8 and r["pct"] == 62.5
+
+    def test_a_sample_too_thin_to_read_says_so_rather_than_quoting_a_rate(self):
+        r = verified.record_at(games([9, 9, 9, 8]), 6)
+        assert r["thin"] is True and r["pct"] is None
+        assert r["games"] == 4              # the count is still shown
+        assert verified.MIN_GAMES == 6
+
+    def test_the_line_itself_counts_as_reaching_it(self):
+        assert verified.record_at(games([6] * 8), 6)["hits"] == 8
+
+    def test_no_line_is_nothing_rather_than_a_crash(self):
+        assert verified.record_at(games([6] * 8), None) is None
+
+
+class TestBreakEven:
+    def test_a_price_becomes_the_rate_it_has_to_beat(self):
+        assert verified.break_even(2.00) == 50.0
+        assert verified.break_even(1.67) == 59.9
+        assert verified.break_even(1.25) == 80.0
+
+    def test_a_blank_or_impossible_price_is_none(self):
+        for bad in (None, 0, 1, -2, "1.80"):
+            assert verified.break_even(bad) is None
+
+
+class TestTheRowsThisWasBuiltToCatch:
+    def test_PETERBOROUGH_the_board_said_plus_41_percent(self):
+        # 4 of 19 away games reached 6+. The price needs 45.5%.
+        away = games([4, 3, 5, 2, 6, 4, 3, 7, 2, 5, 4, 3, 6, 2, 4, 8, 3, 5, 4], home=False)
+        leaky = games([7, 8, 6, 9, 5, 7, 6, 8], home=True, conceded=7)
+        out = verified.check({"subject": "team", "line": 6, "price": 2.20, "ev": 41.5},
+                             away, leaky)
+        assert out["sides"][0]["hits"] == 4 and out["sides"][0]["games"] == 19
+        assert out["sides"][0]["pct"] == 21.1
+        assert out["break_even"] == 45.5
+        assert out["passes"] is False
+        assert out["margin"] < -20
+
+    def test_MAN_CITY_the_one_that_should_pass(self):
+        # 15 of 20 at home at 6+, price 1.67 needing 59.9%.
+        # 15 of these 20 reach 6+, which is Man City's real home record at the line.
+        home = games([6, 7, 8, 6, 9, 5, 7, 6, 10, 6, 4, 7, 8, 6, 3, 7, 5, 9, 2, 6])
+        opp = [g(3, 6, home=False) for _ in range(20)]
+        out = verified.check({"subject": "team", "line": 6, "price": 1.67}, home, opp)
+        assert out["sides"][0]["pct"] == 75.0
+        assert out["passes"] is True
+        assert out["margin"] > 14
+
+
+class TestBothEndsHaveToClear:
+    strong = games([7, 8, 6, 9, 7, 8, 6, 7])          # 8 of 8 at 6+
+    solid = [g(2, 2, home=False) for _ in range(8)]   # concedes 6+ never
+
+    def test_A_HALF_PASS_IS_A_FAIL(self):
+        # The attacking side clearing while the defence does not is a bet with a hole in
+        # it, and the hole is usually what settles it.
+        out = verified.check({"subject": "team", "line": 6, "price": 1.80},
+                             self.strong, self.solid)
+        assert out["sides"][0]["pct"] == 100.0
+        assert out["sides"][1]["pct"] == 0.0
+        assert out["passes"] is False
+
+    def test_the_verdict_is_the_weaker_end(self):
+        leaky = [g(2, 7, home=False) for _ in range(8)]
+        out = verified.check({"subject": "team", "line": 6, "price": 1.80},
+                             self.strong, leaky)
+        assert out["margin"] == round(100.0 - verified.break_even(1.80), 1)
+
+
+class TestWhichSideIsBeingGraded:
+    def test_an_opponent_rung_is_graded_on_the_opponent(self):
+        # The subject's own corners are irrelevant to a bet on the other side's.
+        # The subject wins nothing itself and ships plenty — so a bet on the OTHER
+        # side's corners should sail through on both ends.
+        quiet_subject = [g(1, 8) for _ in range(8)]
+        busy_opponent = games([8, 9, 7, 8, 9, 7, 8, 9], home=False)
+        out = verified.check({"subject": "opponent", "line": 6, "price": 2.00},
+                             quiet_subject, busy_opponent)
+        assert out["sides"][0]["pct"] == 100.0          # the opponent's own record
+        assert out["passes"] is True
+
+    def test_a_match_rung_is_graded_on_totals_at_both_ends(self):
+        # Not one side's corners: the bet is the match, so both sides' match totals are
+        # the only populations that bear on it.
+        hi = [g(6, 6) for _ in range(10)]               # totals of 12
+        lo = [g(2, 2, home=False) for _ in range(10)]   # totals of 4
+        out = verified.check({"subject": "match", "line": 10, "price": 1.80}, hi, lo)
+        assert out["sides"][0]["pct"] == 100.0
+        assert out["sides"][1]["pct"] == 0.0
+        assert out["passes"] is False
+
+
+class TestTheBlowoutColumn:
+    def test_a_side_that_stops_when_it_wins_big_is_visible(self):
+        # Catanzaro: 4.0 corners in the seven home games they won by two or more.
+        rows = ([g(1, 5, gf=3, ga=0), g(6, 4, gf=2, ga=0), g(2, 6, gf=4, ga=1)]
+                + [g(7, 5, gf=1, ga=1) for _ in range(5)])
+        b = verified.blowout(rows)
+        assert b["games"] == 3
+        assert b["own"] == 3.0
+        assert b["own_other"] == 7.0        # the comparison, not a bare average
+
+    def test_no_comfortable_wins_is_none_rather_than_a_zero(self):
+        assert verified.blowout([g(5, 5, gf=1, ga=1)] * 6) is None
+
+
+class TestRanking:
+    def test_passes_lead_by_margin_then_unknowns_then_fails(self):
+        rows = [
+            {"name": "fail", "passes": False, "margin": -20.0, "ev": 55.0},
+            {"name": "pass_small", "passes": True, "margin": 4.0, "ev": 6.0},
+            {"name": "unknown", "passes": None, "margin": None, "ev": 40.0},
+            {"name": "pass_big", "passes": True, "margin": 15.0, "ev": 11.0},
+        ]
+        assert [r["name"] for r in verified.rank(rows)] == [
+            "pass_big", "pass_small", "unknown", "fail"]
+
+    def test_IT_DOES_NOT_RANK_ON_EV(self):
+        # Ranking on EV is what put a 21% record at the top of the board in the first
+        # place. The two biggest EVs here are the fail and the unknown.
+        rows = [
+            {"name": "huge_ev_fail", "passes": False, "margin": -24.4, "ev": 48.2},
+            {"name": "modest_ev_pass", "passes": True, "margin": 15.1, "ev": 11.9},
+        ]
+        assert verified.rank(rows)[0]["name"] == "modest_ev_pass"

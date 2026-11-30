@@ -22,6 +22,7 @@ const Scanner = lazyRoute(() => import("@/pages/Scanner"));
 const Streaks = lazyRoute(() => import("@/pages/Streaks"));
 const QuickScan = lazyRoute(() => import("@/pages/QuickScan"));
 const Combined = lazyRoute(() => import("@/pages/Combined"));
+const Verified = lazyRoute(() => import("@/pages/Verified"));
 const FixtureDetail = lazyRoute(() => import("@/pages/FixtureDetail"));
 const Join = lazyRoute(() => import("@/pages/Join"));
 const Account = lazyRoute(() => import("@/pages/Account"));
@@ -67,6 +68,7 @@ function AppRouter() {
       <Route path="/scanner" element={page(Scanner)} />
       <Route path="/quick-scan" element={page(QuickScan)} />
       <Route path="/combined" element={page(Combined)} />
+      <Route path="/verified" element={page(Verified)} />
       <Route path="/streaks" element={page(Streaks)} />
       <Route path="/saved" element={page(Saved)} />
       <Route path="/form" element={page(FormGraph)} />

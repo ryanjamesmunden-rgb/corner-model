@@ -15,6 +15,10 @@ import { renderFormStory, renderFormWide, renderMismatchStory } from "@/lib/stor
 import { canRecord, extFor, recordStoryVideo } from "@/lib/storyVideo";
 import { FORM_GAMES, formLabel, formRun } from "@/lib/formRun";
 import { anglePanel } from "@/lib/angleFactors";
+import { lineChoices, resolveLine } from "@/lib/lineChoices";
+import {
+  flipStates, goalRates, matchLambdas, outcomes, scoreGrid, stateChances, topScorelines,
+} from "@/lib/matchSim";
 import { whyItHit } from "@/lib/whyItHit";
 import { kickoffLabel } from "@/lib/kickoff";
 import { FIRE_RUN, fixtureStreaks, streakDetail, streakHeadline, streakSummary } from "@/lib/fixtureStreaks";
@@ -608,6 +612,8 @@ export default function FixtureDetail() {
           price, as the last pass before backing something. */}
       <DoesItLand factors={keyFactors} fixture={fixture} model={model}
                  homeTeam={home_team} awayTeam={away_team} />
+
+      <ProjectedScore fixture={fixture} homeTeam={home_team} awayTeam={away_team} />
 
     </div>
   );
@@ -2416,28 +2422,56 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
     ["away", fixture.away_name, awayTeam, homeTeam],
   ];
   const [side, setSide] = useState("home");
+  // WHAT THE READER ASKED FOR, not what is on screen. The effective rung is resolved from
+  // this on every render, so a line the current side cannot price never survives a side
+  // switch — see lineChoices.js for why that mattered.
+  const [wantedLine, setWantedLine] = useState(null);
   const active = sides.find(([k]) => k === side) || sides[0];
   const [key, name, team, opp] = active;
 
-  // THE LINE THE MODEL ITSELF LEADS WITH for this side, so the panel argues about the bet
-  // the page is actually offering rather than one of its own choosing.
-  const market = (model.markets || [])
-    .filter((m) => m.group === key && m.line != null)
-    .sort((a, b) => Math.abs((a.line ?? 0) - (model.lambdas?.[key] ?? 0))
-                  - Math.abs((b.line ?? 0) - (model.lambdas?.[key] ?? 0)))[0];
-  const line = market ? Math.ceil(market.line) : null;
+  // THE RUNGS THIS SIDE PRICES. The panel used to pick one for you — the rung nearest the
+  // projection — and argue about that alone. That is routinely the wrong rung: over the
+  // weekend of 2026-11-28 the sides on the boards cleared 5+ 68% of the time and 6+ 55%,
+  // against books wanting 1.46 and 1.81, so the safe rung was the losing bet and the one
+  // above it was the playable one. The default is unchanged; it is now a starting point.
+  const lambda = model.lambdas?.[key];
+  const choices = lineChoices(model.markets, key);
+  const line = resolveLine(choices, wantedLine, lambda);
+  const market = choices.find((c) => c.rung === line)?.market;
 
   // The venue each side is playing, which is the split the ladder prices and the chart shows.
   const games = (team?.recent || []).filter((m) => m.home === (key === "home"));
   const oppGames = (opp?.recent || []).filter((m) => m.home === (key !== "home"));
 
+  // THE PROJECTED HALF-TIME STATE, oriented to the side on screen. The grid is always
+  // built home-first, so the away side reads it flipped — leading and trailing swap and
+  // level stays put. Getting this backwards would invert the one conclusion the row
+  // supports, which is why `flipStates` is a named function with a test rather than an
+  // inline ternary.
+  const homeGames = (homeTeam?.recent || []).filter((m) => m.home === true);
+  const awayGames = (awayTeam?.recent || []).filter((m) => m.home === false);
+  const sim = matchLambdas(homeGames, awayGames);
+  const homeStates = sim ? stateChances(scoreGrid(sim.firstHalf.home, sim.firstHalf.away)) : null;
+  const htStates = homeStates ? (key === "home" ? homeStates : flipStates(homeStates)) : null;
+  const venueRates = goalRates(key === "home" ? homeGames : awayGames);
+
   const panel = anglePanel({
-    games, oppGames, line, lambda: model.lambdas?.[key],
+    games, oppGames, line, lambda,
+    htStates,
+    stateSplits: team?.state_splits?.[key] || null,
+    fhFor: venueRates?.fhGf ?? null, fhAgainst: venueRates?.fhGa ?? null,
     currentSeason: team?.current_season, teamName: name,
     oppName: key === "home" ? fixture.away_name : fixture.home_name,
   }, factors[key] || []);
 
-  if (!panel.for.length && !panel.against.length) return null;
+  // A CARD THAT VANISHES UNDER YOUR FINGER IS A TRAP. Before the picker this returned null
+  // whenever the one chosen line had nothing to say, which was fine because there was no
+  // control to get back with. Now there is: a rung where the evidence is all middling would
+  // take the picker away with it and leave the reader no way to return to a rung that had
+  // something. So the card survives as long as there is a rung to pick, and the empty state
+  // is said in words instead.
+  const empty = !panel.for.length && !panel.against.length;
+  if (empty && choices.length < 2) return null;
 
   const column = (rows, tone, heading, testid) => (
     <div className="flex-1 min-w-0" data-testid={testid}>
@@ -2486,6 +2520,53 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
           ))}
         </div>
       </div>
+
+      {/* THE RUNG, AS A CHOICE. One row, full width, under the side switch rather than
+          beside it: on a phone a second control in that header wrapped into a third line
+          and pushed the evidence below the fold. A rung with no price is still offered —
+          it is still a bet somebody might be arguing about — but it says so, because the
+          whole reason to climb the ladder is the price at the top of it. */}
+      {choices.length > 1 && (
+        <div className="px-4 py-2 border-b border-border flex items-center gap-2 flex-wrap"
+             data-testid="land-lines">
+          <span className="text-[10px] uppercase tracking-wider text-muted-foreground">
+            Line
+          </span>
+          <div className="flex rounded-md bg-secondary p-0.5 flex-wrap">
+            {choices.map((c) => (
+              <button key={c.rung} data-testid={`land-line-${c.rung}`}
+                onClick={() => setWantedLine(c.rung)}
+                title={c.market?.book_odds != null
+                  ? `${c.label} at ${c.market.book_odds.toFixed(2)}`
+                  : `${c.label} — no price on the board`}
+                className={`text-[11px] px-2 py-1 rounded transition-colors font-mono-data ${
+                  line === c.rung ? "bg-primary text-primary-foreground font-medium"
+                                  : "text-muted-foreground"}`}>
+                {c.label}
+              </button>
+            ))}
+          </div>
+          {/* The price of the rung being argued about, so the two halves of the decision —
+              is it likely, and is it paying — are never on separate screens. */}
+          <span className="ml-auto text-[11px] font-mono-data text-muted-foreground">
+            {market?.book_odds != null
+              ? <>book <span className="text-foreground">{market.book_odds.toFixed(2)}</span></>
+              : "no price"}
+            {market?.ev != null && market?.book_odds != null && (
+              <span className={market.ev > 0 ? " text-tone-strong-fg" : " text-tone-under-fg"}>
+                {" "}{market.ev > 0 ? "+" : ""}{market.ev.toFixed(1)}%
+              </span>
+            )}
+          </span>
+        </div>
+      )}
+
+      {empty ? (
+        <p className="px-4 py-3.5 text-xs text-muted-foreground" data-testid="land-empty">
+          Nothing either way at {line}+ — the record, the defence and the projection are all
+          middling at this rung. Try another line.
+        </p>
+      ) : (
       <div className="px-4 py-3.5 flex flex-col sm:flex-row gap-4">
         {column(panel.for,
                 { head: "text-tone-strong-fg",
@@ -2496,10 +2577,127 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
                   box: "border-tone-under/30 bg-tone-under/5" },
                 "Works against it", "land-against")}
       </div>
+      )}
       {/* Said once, on the panel that most invites the opposite reading. */}
       <p className="px-4 pb-3 text-[11px] text-muted-foreground">
         Reasons, not a verdict — they are not weighed against each other, because an ordering
         of this evidence was measured and did not rank.
+      </p>
+    </section>
+  );
+}
+
+
+// ----------------------------- The projected score -----------------------------
+//
+// WHY A SCORE MODEL ON A CORNERS SITE. Because the corner rows that matter most are
+// conditional on the score and the page never said what the score was likely to be. "They
+// fade when behind" is the kind of row that decides a bet, and until now a reader had to
+// guess whether this side would BE behind. The goal rates answer that, and the scoreline
+// is what falls out of the same arithmetic on the way.
+//
+// IT DOES NOT MOVE THE PRICE, and the footnote says so. The site has a standing rule for
+// an unbacktested signal — the game-state badge wears a hint saying the board is not
+// sorted on it — and a goals model written this week does not get to outrank a corner
+// model with a measured record. Nothing here feeds a lambda, a fair price or an EV.
+//
+// HALF-TIME GETS THE TOP BILLING, not the scoreline. The scoreline is the part everyone
+// looks at and the half-time split is the part that bears on the bet, so the states run
+// across the full width and the scorelines sit underneath.
+function ProjectedScore({ fixture, homeTeam, awayTeam }) {
+  const homeGames = (homeTeam?.recent || []).filter((m) => m.home === true);
+  const awayGames = (awayTeam?.recent || []).filter((m) => m.home === false);
+  const sim = matchLambdas(homeGames, awayGames);
+  if (!sim) return null;          // one side short of a sample is no model, not half of one
+
+  const ht = stateChances(scoreGrid(sim.firstHalf.home, sim.firstHalf.away));
+  const ft = scoreGrid(sim.full.home, sim.full.away);
+  const out = outcomes(ft);
+  const top = topScorelines(ft, 5);
+  const pc = (v) => `${Math.round(v * 100)}%`;
+
+  // The three half-time states as one bar. Widths are the probabilities, so the row reads
+  // as a split rather than as three numbers that happen to be near each other.
+  const bar = [
+    { k: "home", label: `${fixture.home_name} ahead`, v: ht.leading, cls: "bg-tone-strong" },
+    { k: "level", label: "Level", v: ht.level, cls: "bg-muted-foreground/40" },
+    { k: "away", label: `${fixture.away_name} ahead`, v: ht.trailing, cls: "bg-tone-under" },
+  ];
+
+  return (
+    <section className="bg-card border border-border rounded-lg overflow-hidden"
+             data-testid="projected-score">
+      <div className="px-4 py-3 border-b border-border flex items-center gap-2 flex-wrap">
+        <Swords className="h-4 w-4 text-muted-foreground" />
+        <h3 className="font-head font-semibold text-sm">Projected score</h3>
+        <span className="ml-auto text-[10px] text-muted-foreground font-mono-data">
+          {sim.games.home} + {sim.games.away} games
+        </span>
+      </div>
+
+      <div className="px-4 py-3.5 flex flex-col gap-4">
+        <div>
+          <p className="text-[10px] uppercase tracking-wider text-muted-foreground mb-2">
+            At half-time
+          </p>
+          <div className="flex h-2 rounded-full overflow-hidden" data-testid="ht-bar">
+            {bar.map((b) => (
+              <div key={b.k} className={b.cls} style={{ width: `${b.v * 100}%` }} />
+            ))}
+          </div>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 mt-2">
+            {bar.map((b) => (
+              <span key={b.k} className="text-[11px] text-muted-foreground"
+                    data-testid={`ht-${b.k}`}>
+                <span className="font-mono-data text-foreground">{pc(b.v)}</span>{" "}
+                <span className="truncate">{b.label}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <p className="text-[10px] uppercase tracking-wider text-muted-foreground mb-2">
+            Likeliest full-time scores
+          </p>
+          <ul className="flex flex-wrap gap-2" data-testid="scorelines">
+            {top.map((s) => (
+              <li key={`${s.home}-${s.away}`}
+                  className="rounded border border-border px-2.5 py-1.5 font-mono-data text-xs">
+                <span className="text-foreground">{s.home}-{s.away}</span>{" "}
+                <span className="text-muted-foreground">{pc(s.p)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+
+        {/* Expectancies alongside the markets, because the two answer different questions:
+            how many goals, and how they fall. */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-2 font-mono-data text-xs">
+          {[
+            [`${fixture.home_name} win`, pc(out.home)],
+            ["Draw", pc(out.draw)],
+            [`${fixture.away_name} win`, pc(out.away)],
+            ["Both score", pc(out.btts)],
+            ["Over 2.5", pc(out.over25)],
+            ["Goals", `${sim.full.home.toFixed(1)} - ${sim.full.away.toFixed(1)}`],
+          ].map(([k, v]) => (
+            <div key={k} className="min-w-0">
+              <p className="text-[10px] uppercase tracking-wider text-muted-foreground truncate">
+                {k}
+              </p>
+              <p className="text-foreground">{v}</p>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <p className="px-4 pb-3 text-[11px] text-muted-foreground">
+        Goals only, from each side's record at this venue — it prices nothing and moves no
+        corner line. Both halves are treated as independent, so it will not know that a side
+        two down at the break plays a different second half. And nothing here is adjusted
+        for the standard of opposition each side has been meeting, so a strong home record
+        against weak visitors reads the same as one earned the hard way.
       </p>
     </section>
   );

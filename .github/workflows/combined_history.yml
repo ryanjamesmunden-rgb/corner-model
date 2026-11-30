@@ -56,15 +56,72 @@ jobs:
           pend = sum(1 for r in rows if r.get("result") == "pending")
           print(f"{d.get('landed', 0)} landed, {d.get('missed', 0)} missed, {pend} pending")
           print()
-          print("| Kick-off (UTC) | Team | v | Line | Boards | Corners | Result |")
-          print("|---|---|---|---|---|---|---|")
+
+          # UNITS, WHICH THE ENDPOINT HAS ALWAYS RETURNED AND THIS REPORT NEVER PRINTED.
+          #
+          # A strike rate on its own cannot say whether the board made money: 51% is
+          # profitable at 2.10 and a loss at 1.80. _tally already computes `units` over
+          # the rows that carry a price, and counts `unpriced` separately rather than
+          # treating an unknown price as zero — so the total is honest about its own
+          # denominator and this prints that denominator with it.
+          units, priced, unpriced = d.get("units"), d.get("priced", 0), d.get("unpriced", 0)
+          hit = d.get("hit_rate")
+          if units is None:
+              print("**No units**: none of the settled claims carried a frozen price.")
+          else:
+              print(f"**{units:+.2f}u** over {priced} priced claim(s), flat 1u staking"
+                    + (f" — {unpriced} settled claim(s) had no stored price and are "
+                       f"excluded" if unpriced else ""))
+              if priced:
+                  print(f"  ROI {units / priced * 100:+.1f}%")
+          if hit is not None:
+              # THE PRICE THAT WOULD HAVE BROKEN EVEN at this strike rate, so a reader can
+              # see at a glance whether the board was quoting above or below its own needs.
+              print(f"  Landed {hit:.1f}% — break-even needs {100 / hit:.2f}")
+          print()
+
+          # SPLIT BY LINE. The board issues a 5+ and a 6+ on every fixture, so a blended
+          # figure averages two different bets and describes neither.
+          print("| line | settled | won | hit rate | units | break-even |")
+          print("|---|---|---|---|---|---|")
+          import collections
+          by_line = collections.defaultdict(list)
+          for r in rows:
+              if r.get("result") in ("win", "loss"):
+                  by_line[r.get("line")].append(r)
+          for line in sorted(k for k in by_line if k is not None):
+              rs = by_line[line]
+              w = sum(1 for r in rs if r["result"] == "win")
+              u, n = 0.0, 0
+              for r in rs:
+                  pr = r.get("price")
+                  if not isinstance(pr, (int, float)):
+                      continue
+                  u += (pr - 1.0) if r["result"] == "win" else -1.0
+                  n += 1
+              rate = w / len(rs) * 100
+              shown = f"{u:+.2f}u over {n}" if n else "–"
+              # Break-even is undefined on a line that never landed; a dash says so
+              # rather than dividing by zero or printing a misleading figure.
+              be = f"{100 / rate:.2f}" if rate else "–"
+              print(f"| {line}+ | {len(rs)} | {w} | {rate:.1f}% | {shown} | {be} |")
+          print()
+
+          print("| Kick-off (UTC) | Team | v | Line | Price | Boards | Corners | Result |")
+          print("|---|---|---|---|---|---|---|---|")
           icon = {"win": "✅", "loss": "❌", "pending": "⏳"}
           for r in rows:
               ko = (r.get("kickoff") or "")[:16].replace("T", " ")
               venue = "H" if r.get("is_home") else "A"
               boards = ", ".join(b.replace("_", " ") for b in r.get("boards") or [])
               res = str(r.get("result"))
+              pr = r.get("price")
+              # An unpriced claim shows a dash, never 0.00 — "we did not store a price"
+              # and "the price was nothing" must not render the same.
+              price = f"{pr:.2f}" if isinstance(pr, (int, float)) else "–"
+              book = r.get("book_name")
               print(f"| {ko} | {r.get('name')} ({venue}) | {r.get('opponent')} | "
-                    f"{r.get('line')}+ | {boards} | {r.get('value') if r.get('value') is not None else '–'} | "
+                    f"{r.get('line')}+ | {price}{f' {book}' if book else ''} | {boards} | "
+                    f"{r.get('value') if r.get('value') is not None else '–'} | "
                     f"{icon.get(res.lower(), res)} |")
           PY

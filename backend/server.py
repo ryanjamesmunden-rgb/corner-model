@@ -613,6 +613,26 @@ def _src(team: dict) -> list:
 # Two scans serve all eight callers.
 _teams_memo: contextvars.ContextVar = contextvars.ContextVar("teams_memo", default=None)
 
+#: What a whole-collection team scan asks for, and what it deliberately leaves behind.
+#:
+#: `history_matches` IS FORTY GAMES PER TEAM and the widest thing in the document. The
+#: three callers that take this projection — _all_mismatches, _chase_board and
+#: _fixture_projections — read `real_matches` through _src, _real_avg_detail and
+#: live_lambda, and `matches` as _src's fallback. None of them reads the forty-game array;
+#: its only readers are fixtures_played, settle_streak_leg and fixture_price_ladder, none
+#: of which is on these paths. The streak walk DOES need it, which is why that scan keeps
+#: its own projection (`{"matches": 0}`) rather than sharing this one.
+#:
+#: WHY IT IS WORTH THE CUT RATHER THAN A COMMENT. The scan is shared across a whole
+#: composite request now, so one copy is pinned in memory for the duration instead of
+#: being freed when its board finishes — which trades queries for peak memory on an
+#: instance that has been restarting under load. Dropping the array nobody reads buys
+#: back most of that without giving up the sharing.
+#:
+#: `matches` STAYS: dropping it would silently reprice every team with no real games off
+#: an empty history. test_wide_projection pins both halves of that.
+WIDE_TEAM_PROJECTION = {"_id": 0, "history_matches": 0}
+
 #: One cap for every whole-collection team scan, so they can share one read.
 #:
 #: The callers had drifted to 2000 and 5000 for the same `find({}, {"_id": 0})`, and the
@@ -3543,7 +3563,7 @@ async def _angle_rows(within_days: int = 2):
                          direction="over", subject="team", user={})
     if not rows:
         return rows
-    teams = await _teams_scan({}, {"_id": 0}, TEAM_SCAN_CAP)
+    teams = await _teams_scan({}, WIDE_TEAM_PROJECTION, TEAM_SCAN_CAP)
     by_id = {t["team_id"]: t for t in teams}
     # Corners won per game, by league. In aggregate a league's corners won and corners
     # conceded are the same pool, so this is the right yardstick for "concedes more than
@@ -6486,6 +6506,20 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
                  "total": m["corners_for"] + m["corners_against"],
                  "gf": m.get("goals_for"), "ga": m.get("goals_against"),
                  "fh": (m["fh_goals_for"] >= 1) if m.get("fh_goals_for") is not None else None,
+                 # THE FIRST-HALF SCORE ITSELF, not just whether they scored in it.
+                 #
+                 # `fh` collapses the half to a boolean and `ht_state` collapses it to one
+                 # of three words, and both throw away the thing a reader asking about game
+                 # state actually needs: HOW MANY. "Trailing at the break" covers 0-1 and
+                 # 0-3, which are different games and produce very different corner counts
+                 # in the second half. The numbers are already on the match document —
+                 # backfill_fh.py put them there and game_state.py reads them server-side —
+                 # so this is the same two fields the state is derived FROM, carried
+                 # alongside the derived label rather than in place of it.
+                 #
+                 # None on rows the backfill has not reached, like every other goal field
+                 # here, so a reader must treat missing as unknown and not as nil-nil.
+                 "fh_gf": m.get("fh_goals_for"), "fh_ga": m.get("fh_goals_against"),
                  "ht_state": HT_LABELS.get(_match_state(m, "ht")),
                  "ft_state": FT_LABELS.get(_match_state(m, "ft")),
                  # goal detail — present only on matches the goal backfill has reached
@@ -6972,6 +7006,44 @@ def _game_state_for(best: Optional[dict], home: dict, away: dict, league: dict,
     except Exception as e:                       # a label must never take the board down
         logger.warning(f"game_state verdict failed: {e}")
         return None
+
+
+@api_router.get("/tools/value-explain")
+async def tools_value_explain(token: Optional[str] = None,
+                              within_days: Optional[int] = None,
+                              user: dict = Depends(get_current_user)):
+    """Why the Value Board has the rows it has — the counts, without the board.
+
+    WHY THIS EXISTS. "The value board doesn't work" has been reported three times and has
+    not once been reproducible from outside, because /value-board is `require_member` and
+    its client turns every failure into the same empty screen. There was no way to ask the
+    question "is it empty because nothing is priced, because nothing joins to a fixture, or
+    because everything fell outside the window" without an account.
+
+    The board's own `explain=true` answers exactly that and is locked behind the same wall
+    as the rows. So this reaches it with the tools token, the gate every other diagnostic
+    in this file already uses, and returns ONLY counts and a handful of ids — never a
+    priced row, never an edge. The paid product is the ranked list of prices the model
+    disagrees with, and none of it is here.
+
+    `within_days` defaults to None rather than to the board's 7, because the first thing
+    worth knowing is how many priced fixtures exist AT ALL. The board's own default is
+    then visible as the difference between this and the same call with within_days=7.
+    """
+    _check_tools_token(token)
+    out = await value_board(within_days=within_days, min_ev=-1000.0, limit=1,
+                            explain=True, user=user)
+    # A count of stored prices alongside the join, because "nothing is priced" and
+    # "plenty is priced and none of it joins" are the two answers this has to separate
+    # and the board's own explain payload cannot tell them apart.
+    out["odds_docs"] = await db.odds.count_documents({})
+    out["feed_docs"] = await db.odds_feed.count_documents({})
+    cutoff = (datetime.now(timezone.utc)
+              - timedelta(hours=odds_feed.PRICE_MAX_AGE_HOURS)).isoformat()
+    out["feed_docs_in_window"] = await db.odds_feed.count_documents(
+        {"fetched_at": {"$gte": cutoff}})
+    out["fixtures"] = await db.fixtures.count_documents({})
+    return out
 
 
 @api_router.get("/value-board")
@@ -8713,7 +8785,7 @@ async def trends(league_id: Optional[str] = None, window: int = 5, metric: str =
 
 
 async def _all_mismatches(within_days: Optional[int] = None, limit: int = 20):
-    teams = await _teams_scan({}, {"_id": 0}, TEAM_SCAN_CAP)
+    teams = await _teams_scan({}, WIDE_TEAM_PROJECTION, TEAM_SCAN_CAP)
     teams_by_id = {t["team_id"]: t for t in teams}
     ls_map = _league_shots_map(teams)
     bl_map = _league_blocked_map(teams)
@@ -9636,7 +9708,7 @@ async def _chase_board(within_days: int = 7, limit: int = 25, league_id: Optiona
     q = {} if not league_id or league_id == "all" else {"league_id": league_id}
     # Same scan as _all_mismatches asks for, so inside a scope the two share one — see
     # _teams_scan. /api/share/rows runs both in the same request.
-    teams = await _teams_scan(q, {"_id": 0}, TEAM_SCAN_CAP)
+    teams = await _teams_scan(q, WIDE_TEAM_PROJECTION, TEAM_SCAN_CAP)
     teams_by_id = {t["team_id"]: t for t in teams}
     ls_map = _league_shots_map(teams)
     bl_map = _league_blocked_map(teams)
@@ -10029,7 +10101,7 @@ async def _fixture_projections(days: int = 7, league_id: Optional[str] = None) -
     # not away` guard below — a board that renders perfectly and shows nothing. Asked for
     # "all", the per-league averages built underneath have to cover both sides' leagues
     # anyway, which is the same requirement arriving from the other direction.
-    teams = await _teams_scan({}, {"_id": 0}, TEAM_SCAN_CAP)
+    teams = await _teams_scan({}, WIDE_TEAM_PROJECTION, TEAM_SCAN_CAP)
     teams_by_id = {t["team_id"]: t for t in teams}
     leagues = {l["league_id"]: l for l in await db.leagues.find({}, {"_id": 0}).to_list(200)}
     # what a normal match in this league actually produces, to judge the projection against
@@ -11438,6 +11510,26 @@ def _tally(rows: List[dict]) -> dict:
     units, priced, unpriced = 0.0, 0, 0
     for r in rows:
         if r["result"] not in (WIN, LOSS):
+            continue
+        # A PRICE IS REQUIRED FOR EITHER RESULT, and that asymmetry was the bug.
+        #
+        # pick_profit is right that a LOSS is price-independent: one lost bet is -1u
+        # whatever the odds were. But that is a fact about a single bet, not about a
+        # total. Aggregating it meant a set with no stored prices counted every loss at
+        # -1u and discarded every win as unpriced — so `units` became "minus the number
+        # of losses" and the ROI pinned at exactly -100%.
+        #
+        # Seen on the combined board's own history: 35 landed, 33 missed, and the report
+        # printed -33.00u over 33 "priced" claims. The 33 were precisely the losses and
+        # the 35 excluded were precisely the wins. Not one row carried a price. A reader
+        # would have taken that as the board losing a third of a stake per bet.
+        #
+        # So the price gates both sides. A claim with no price is unpriced whatever
+        # happened, `priced` counts only claims whose return is actually computable, and
+        # a set with no prices reports units as None — which the callers already render
+        # as "nothing to say about units" rather than as zero.
+        if not r.get("price"):
+            unpriced += 1
             continue
         p = settlement.pick_profit(
             settlement.WON if r["result"] == WIN else settlement.LOST, r.get("price"))

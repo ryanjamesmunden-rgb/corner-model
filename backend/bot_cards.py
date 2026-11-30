@@ -21,7 +21,10 @@ Pure string building, no database and no network, so what the bot says is testab
 without either.
 """
 import math
+import os
+from datetime import datetime, timezone
 from typing import List, Optional
+from zoneinfo import ZoneInfo
 
 #: Telegram collapses long messages behind "show more" at around this length, and a
 #: record nobody expands is a record nobody reads.
@@ -499,6 +502,73 @@ def value_sent(rows: List[dict]) -> List[dict]:
     return [r for _match, angles in plan for r in angles]
 
 
+#: Where the site lives, for the links the cards carry. Same variable billing.py reads, so
+#: an instance that can take a payment can also link to itself.
+#:
+#: UNSET MEANS NO LINK, NEVER A BROKEN ONE. A relative "/fixture/x" in a Telegram message
+#: is not a link at all, it is four stray characters at the end of a line — the same class
+#: of bug billing.py documents for Stripe's success_url, where an unset SITE_URL produced a
+#: redirect to nowhere and nobody noticed until a customer paid.
+SITE_URL = os.environ.get("SITE_URL", "").strip().rstrip("/")
+
+
+def fixture_link(fixture_id) -> Optional[str]:
+    """The page for one game, or None when this instance does not know where it lives.
+
+    PLAIN, UNWRAPPED URLS ON PURPOSE. telegram_bot.send posts with no parse_mode, because
+    team names carry slashes, underscores and accents that Markdown and HTML read as
+    syntax — and a message that fails to parse never arrives at all, looking exactly like
+    a broken bot. Telegram linkifies a bare URL in plain text by itself, so the cards get
+    working links without taking that risk.
+    """
+    if not SITE_URL or not fixture_id:
+        return None
+    return f"{SITE_URL}/fixture/{fixture_id}"
+
+
+def board_link() -> Optional[str]:
+    """The value board itself, for the line that says how many more are on it."""
+    return f"{SITE_URL}/scanner?view=value" if SITE_URL else None
+
+
+def _context_line(r: dict) -> str:
+    """League and kick-off for a fixture heading, or "" when neither is known.
+
+    WHY THIS IS ON THE CARD AT ALL. The message was a list of team names, lines and
+    percentages with nothing to place them: no competition, no kick-off time, no way to
+    tell a game starting in an hour from one on Saturday. Both fields were already on
+    every row and simply never printed.
+    """
+    bits = []
+    league = str(r.get("league_name") or "").strip()
+    if league:
+        bits.append(league)
+    when = _kickoff_label(r.get("kickoff"))
+    if when:
+        bits.append(when)
+    return " · ".join(bits)
+
+
+def _kickoff_label(value) -> str:
+    """"Sat 15:00" in UK time, or "" for anything unparseable.
+
+    NEVER RAISES AND NEVER GUESSES. A kick-off that cannot be read produces no label
+    rather than a wrong one: a card that prints the wrong time for a game is worse than
+    one that prints no time, because only the first gets acted on.
+    """
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    try:
+        dt = dt.astimezone(ZoneInfo("Europe/London"))
+    except Exception:                                          # noqa: BLE001
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%a %H:%M")
+
+
 def _value_line(r: dict, subject: bool = False) -> str:
     """One priced angle. `subject` names the side instead of repeating the fixture, which
     is what a row under a fixture heading needs."""
@@ -560,9 +630,18 @@ def value_card(rows: List[dict]) -> str:
     # what gets RECORDED as sent, and a reference rung is not a bet — recording one would
     # suppress the real bet on that market if a price ever arrived for it.
     plan, dropped = value_plan(rows)
+    # THE FIXTURE'S OWN ROW IS WHERE THE CONTEXT LIVES. Every angle on a game carries the
+    # same league, kick-off and fixture id, so printing them per angle would repeat them
+    # up to MAX_ANGLES_PER_GAME times and push the message into Telegram's "show more".
+    # The first angle of each group is as good as any for reading them off.
+    first = {match: angles[0] for match, angles in plan if angles}
     out = ["💰 Positive EV", ""]
     for match, angles in plan:
         out.append(match)
+        head = first.get(match) or {}
+        context = _context_line(head)
+        if context:
+            out.append(context)
         for r in angles:
             out.append(_value_line(r, subject=True))
         for r in refs.get(match, []):
@@ -574,11 +653,21 @@ def value_card(rows: List[dict]) -> str:
             if pct is not None:
                 tail += f" ({pct:.0f}%)"
             out.append(tail + ", no price fetched")
+        # THE LINK TO THE GAME, last in its block so the eye reaches it after the bets.
+        # Omitted entirely when SITE_URL is unset rather than printed as a relative path.
+        link = fixture_link(head.get("fixture_id"))
+        if link:
+            out.append(link)
         out.append("")
     while out and out[-1] == "":
         out.pop()
     if dropped:
-        out.append(f"\n…and {dropped} more angle(s) on the site.")
+        # "…and 45 more on the site" was the whole message about the rest of the board and
+        # it named no way to get there. The count without the link is the half that cannot
+        # be acted on.
+        more = f"\n…and {dropped} more angle(s) on the site."
+        board = board_link()
+        out.append(f"{more}\n{board}" if board else more)
     # A BARE "1.25u" GETS BACKED AS £1.25 OR 1.25 OF WHATEVER THE READER THINKS A UNIT IS.
     # Said once per message, under the bets, whenever any of them carries a stake.
     if any(_pct(r.get("stake")) is not None for _m, angles in plan for r in angles):

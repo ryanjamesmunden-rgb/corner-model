@@ -160,3 +160,64 @@ class TestRanking:
             {"name": "modest_ev_pass", "passes": True, "margin": 15.1, "ev": 11.9},
         ]
         assert verified.rank(rows)[0]["name"] == "modest_ev_pass"
+
+
+class TestItReadsTheShapeTHE_DATABASE_ACTUALLY_STORES:
+    """Caught in production on the first real call, and invisible until then.
+
+    A match document stores `corners_for` / `corners_against`; the API's `recent`
+    serializer renames them to `won` / `conceded` before they reach a browser. This
+    module was written against the second shape — every test above uses it, and so did
+    the offline run over downloaded fixture payloads — and the endpoint fed it the first.
+
+    Every lookup missed. Every record came back 0/0. The card rendered sixty rows, all
+    marked "thin", all with no verdict: not an error, not an empty screen, a verification
+    that silently verified nothing. These tests use the RAW spelling on purpose.
+    """
+
+    def raw(self, cf, ca, home=True, gf=1, ga=1):
+        """Exactly what db.teams stores in real_matches — no `won`, no `total`."""
+        return {"corners_for": cf, "corners_against": ca, "home": home,
+                "goals_for": gf, "goals_against": ga,
+                "date": "2026-11-01T15:00:00+00:00", "opponent": "X"}
+
+    def test_a_raw_document_produces_a_real_record(self):
+        games = verified.venue_games([self.raw(7, 4) for _ in range(8)], True)
+        r = verified.record_at(games, 6)
+        assert r["games"] == 8 and r["hits"] == 8 and r["pct"] == 100.0
+        assert r["thin"] is False
+
+    def test_the_match_total_is_derived_when_the_raw_document_has_none(self):
+        # The serializer computes `total`; the stored document does not carry it, so a
+        # match-total check against raw documents found nothing at all.
+        games = verified.venue_games([self.raw(6, 5) for _ in range(8)], True)
+        assert verified.record_at(games, 11, "total")["hits"] == 8
+
+    def test_the_blowout_column_reads_raw_goals_too(self):
+        rows = [self.raw(2, 6, gf=3, ga=0) for _ in range(3)] + \
+               [self.raw(8, 4, gf=1, ga=1) for _ in range(5)]
+        b = verified.blowout(verified.venue_games(rows, True))
+        assert b["games"] == 3 and b["own"] == 2.0 and b["own_other"] == 8.0
+
+    def test_both_shapes_give_the_same_answer(self):
+        # The same eight games, spelled each way, must not grade differently.
+        raw = [self.raw(7, 4) for _ in range(8)]
+        ser = [{"won": 7, "conceded": 4, "total": 11, "home": True, "gf": 1, "ga": 1}
+               for _ in range(8)]
+        a = verified.record_at(verified.venue_games(raw, True), 6)
+        b = verified.record_at(verified.venue_games(ser, True), 6)
+        assert a == b
+
+    def test_the_venue_filter_survives_a_truthy_rather_than_boolean_home(self):
+        # Some stored rows carry 1/0 rather than True/False.
+        rows = [{"corners_for": 7, "corners_against": 4, "home": 1} for _ in range(8)]
+        assert len(verified.venue_games(rows, True)) == 8
+        assert verified.venue_games(rows, False) == []
+
+    def test_an_end_to_end_check_on_raw_documents_reaches_a_verdict(self):
+        # The whole point: a verdict, not "thin".
+        home = verified.venue_games([self.raw(7, 3) for _ in range(10)], True)
+        away = verified.venue_games([self.raw(2, 7, home=False) for _ in range(10)], False)
+        out = verified.check({"subject": "team", "line": 6, "price": 1.80}, home, away)
+        assert out["passes"] is True
+        assert out["thin"] is False

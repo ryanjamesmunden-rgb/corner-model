@@ -486,3 +486,99 @@ class TestOneClaimPerFixture:
         graded = [{"result": WIN if e["fixture_id"] == "winner" else LOSS}
                   for _, e in claims]
         assert hx.tally(graded)["hit_rate"] == 50.0
+
+
+# ---------------------------------------------------------------------------
+# UNITS — the question a strike rate cannot answer
+#
+# Every summary this file printed was a hit rate, and a hit rate cannot say whether a
+# board made money: 58% is profitable at 1.80 and a loss at 1.60. The snapshots have
+# frozen the price all along and the export never carried it, so the record could not be
+# read in units at all. Measured on the one weekend where prices were recoverable,
+# backing the board's whole positive-EV output returned -27.83u at a 44.4% strike rate —
+# a result completely invisible in any column this file used to print.
+# ---------------------------------------------------------------------------
+
+def _r(result, price=None, prob=70.0):
+    row = {"result": result, "prob": prob}
+    if price is not None:
+        row["price"] = price
+    return row
+
+
+class TestUnitsAreCountedProperly:
+    def test_a_winner_returns_its_price_less_the_stake(self):
+        t = hx.tally([_r("win", 2.50)])
+        assert t["units"] == 1.5
+        assert t["staked"] == 1 and t["roi"] == 150.0
+
+    def test_a_loser_costs_exactly_one_unit(self):
+        assert hx.tally([_r("loss", 2.50)])["units"] == -1.0
+
+    def test_a_mixed_book_adds_up(self):
+        # 3 winners at 2.00 (+3.00) and 4 losers (-4.00) = -1.00 over 7 staked.
+        rows = [_r("win", 2.00)] * 3 + [_r("loss", 2.00)] * 4
+        t = hx.tally(rows)
+        assert t["units"] == -1.0 and t["staked"] == 7
+        assert t["roi"] == round(-1.0 / 7 * 100, 1)
+        assert t["avg_price"] == 2.0
+
+    def test_THE_BUG_an_unpriced_row_is_never_a_losing_stake(self):
+        # _tally in server.py folded unpriced rows in as zero and reported -29.00u over
+        # "29 priced claims" that were precisely the 29 losses, with all 47 winners
+        # dropped. A board's record became its losses.
+        rows = [_r("win")] * 47 + [_r("loss", 1.80)] * 29
+        t = hx.tally(rows)
+        assert t["staked"] == 29
+        assert t["unpriced"] == 47
+        assert t["units"] == -29.0          # honest about its own denominator
+        assert t["settled"] == 76           # the hit rate still sees every settled row
+        assert t["landed"] == 47
+
+    def test_a_board_with_no_prices_reports_none_rather_than_zero(self):
+        t = hx.tally([_r("win"), _r("loss")])
+        assert t["units"] is None and t["roi"] is None
+        assert t["unpriced"] == 2
+        assert t["hit_rate"] == 50.0        # the strike rate is unaffected
+
+    def test_pending_rows_are_not_staked(self):
+        t = hx.tally([_r("win", 2.0), _r("pending", 2.0)])
+        assert t["staked"] == 1 and t["units"] == 1.0
+
+    def test_a_nonsense_price_is_treated_as_no_price(self):
+        # A price at or below evens cannot be a real quote and would score a winner as a
+        # loss; 0 and None must not render the same as a genuine 1.01.
+        for bad in (0, 1, -2.0, "1.80"):
+            t = hx.tally([_r("win", bad)])
+            assert t["staked"] == 0, bad
+            assert t["unpriced"] == 1, bad
+
+    def test_calibration_and_profit_can_disagree(self):
+        # The whole reason both are printed: a perfectly calibrated board that loses.
+        rows = [_r("win", 1.60, prob=58.0)] * 58 + [_r("loss", 1.60, prob=58.0)] * 42
+        t = hx.tally(rows)
+        assert t["residual"] == 0.0         # the model was exactly right
+        assert t["units"] < 0               # and backing it still lost money
+
+
+class TestTheFrozenPriceReachesTheFile:
+    def _snap(self, **kw):
+        base = {"name": "Grimsby", "league_id": "eng-l2", "line": 5, "kickoff":
+                "2026-11-28T15:00:00+00:00", "opponent": "Crewe", "is_home": True,
+                "price": 1.85, "book_name": "Bet365", "ev_at_freeze": 12.4,
+                "value": 6, "result": "win", "support": {}}
+        base.update(kw)
+        return base
+
+    def test_every_board_row_carries_the_price_it_was_frozen_at(self):
+        for fn in (hx.streak_row, hx.mismatch_row,
+                   hx.perfect_row):
+            row = fn("2026-11-28", self._snap())
+            assert row["price"] == 1.85, fn.__name__
+            assert row["book"] == "Bet365", fn.__name__
+            assert row["ev_at_freeze"] == 12.4, fn.__name__
+
+    def test_a_row_frozen_before_prices_were_stored_is_blank_not_zero(self):
+        row = hx.streak_row("2026-10-01", self._snap(
+            price=None, book_name=None, ev_at_freeze=None))
+        assert row["price"] is None and row["book"] is None

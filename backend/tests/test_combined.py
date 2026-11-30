@@ -188,3 +188,49 @@ def test_a_combined_snapshot_entry_carries_what_grading_needs():
     assert {e["line"] for e in entries} == {5, 6}
     # Two lines on one team are two claims, not one counted twice.
     assert len({server.claim_key(e) for e in entries}) == 2
+
+
+class TestTheFrozenPriceUsesTheNameTheGraderReads:
+    """Settlement reads `price`. This board wrote only `book_odds`.
+
+    Every combined claim therefore graded as unpriced however good the quote was, and
+    _tally folded them in as zero: the 24-28 November report came back "-29.00u over 29
+    priced claims, ROI -100.0%", where the 29 were precisely the losses and all 47
+    winners had been dropped for having no price. A board's record became its losses,
+    from one word.
+    """
+
+    def _row(self, book=1.85, line=5):
+        return {
+            "team_id": "eng-l2-1", "name": "Grimsby", "league_id": "eng-l2",
+            "league_name": "League Two", "board_count": 2,
+            "boards": ["quick_scan", "streaks"],
+            "angles": [{"line": line, "prob": 64.0, "fair_odds": 1.56,
+                        "book_odds": book, "book_name": "Bet365", "ev": 18.6}],
+            "next_fixture": {"fixture_id": "eng-l2-9", "date": "2026-12-05T15:00:00+00:00",
+                             "opponent": "Crewe", "is_home": True},
+        }
+
+    def test_the_price_is_written_where_settlement_looks_for_it(self):
+        e = [x for x in combined.snapshot_entries([self._row()]) if x["line"] == 5][0]
+        assert e["price"] == 1.85
+        assert e["book_name"] == "Bet365"
+        assert e["ev_at_freeze"] == 18.6
+
+    def test_the_old_key_is_kept_so_the_rebuild_still_reads_it(self):
+        # /combined/history and rebuild_from_snapshots both read book_odds. A snapshot
+        # format that changes meaning between versions is what a record cannot survive.
+        e = [x for x in combined.snapshot_entries([self._row()]) if x["line"] == 5][0]
+        assert e["book_odds"] == 1.85
+
+    def test_an_unpriced_line_stays_unpriced_rather_than_becoming_a_zero(self):
+        # The 6+ rung has no angle at all in this row, so there is no quote to freeze.
+        e = [x for x in combined.snapshot_entries([self._row()]) if x["line"] == 6][0]
+        assert e["price"] is None
+        assert e["book_odds"] is None
+
+    def test_a_blank_field_arriving_as_evens_is_refused(self):
+        # 1.0 is how an empty odds field reaches the server; staking a winner at 1.0
+        # returns nothing and would quietly understate the bank.
+        e = [x for x in combined.snapshot_entries([self._row(book=1.0)]) if x["line"] == 5][0]
+        assert e["price"] is None

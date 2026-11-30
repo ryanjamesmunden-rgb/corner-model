@@ -7008,6 +7008,44 @@ def _game_state_for(best: Optional[dict], home: dict, away: dict, league: dict,
         return None
 
 
+@api_router.get("/tools/value-explain")
+async def tools_value_explain(token: Optional[str] = None,
+                              within_days: Optional[int] = None,
+                              user: dict = Depends(get_current_user)):
+    """Why the Value Board has the rows it has — the counts, without the board.
+
+    WHY THIS EXISTS. "The value board doesn't work" has been reported three times and has
+    not once been reproducible from outside, because /value-board is `require_member` and
+    its client turns every failure into the same empty screen. There was no way to ask the
+    question "is it empty because nothing is priced, because nothing joins to a fixture, or
+    because everything fell outside the window" without an account.
+
+    The board's own `explain=true` answers exactly that and is locked behind the same wall
+    as the rows. So this reaches it with the tools token, the gate every other diagnostic
+    in this file already uses, and returns ONLY counts and a handful of ids — never a
+    priced row, never an edge. The paid product is the ranked list of prices the model
+    disagrees with, and none of it is here.
+
+    `within_days` defaults to None rather than to the board's 7, because the first thing
+    worth knowing is how many priced fixtures exist AT ALL. The board's own default is
+    then visible as the difference between this and the same call with within_days=7.
+    """
+    _check_tools_token(token)
+    out = await value_board(within_days=within_days, min_ev=-1000.0, limit=1,
+                            explain=True, user=user)
+    # A count of stored prices alongside the join, because "nothing is priced" and
+    # "plenty is priced and none of it joins" are the two answers this has to separate
+    # and the board's own explain payload cannot tell them apart.
+    out["odds_docs"] = await db.odds.count_documents({})
+    out["feed_docs"] = await db.odds_feed.count_documents({})
+    cutoff = (datetime.now(timezone.utc)
+              - timedelta(hours=odds_feed.PRICE_MAX_AGE_HOURS)).isoformat()
+    out["feed_docs_in_window"] = await db.odds_feed.count_documents(
+        {"fetched_at": {"$gte": cutoff}})
+    out["fixtures"] = await db.fixtures.count_documents({})
+    return out
+
+
 @api_router.get("/value-board")
 async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
                       day: Optional[str] = None,

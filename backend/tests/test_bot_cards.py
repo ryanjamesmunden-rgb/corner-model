@@ -22,6 +22,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pytest  # noqa: E402
 
+import bot_cards  # noqa: E402
+
 from bot_cards import (MAX_COMBINED, MAX_ROWS, TELEGRAM_LIMIT, board_card,  # noqa: E402
                        board_line, combined_card, digest_card, perfect_card, plus_line,
                        results_card, settled_card, stale_warning, units_text,
@@ -569,3 +571,82 @@ class TestTheCombinedCard:
     def test_junk_rows_do_not_crash_it(self):
         assert combined_card([None, "nope", 7]).startswith("🧩")
         assert combined_card(None).startswith("🧩")
+
+
+# ---------------------------------------------------------------------------
+# Context and links on the value card
+#
+# WHAT WAS WRONG. The card was a list of team names, lines and percentages and nothing
+# else: no competition, no kick-off, and no way to reach the game it was talking about.
+# Its one reference to the site — "…and 45 more on the site" — named no way to get there.
+# Every field needed was already on the row and simply never printed.
+# ---------------------------------------------------------------------------
+
+def _angle(**kw):
+    base = {"status": "ok", "match": "Luton v Oxford United", "subject": "Luton",
+            "team": "Luton", "line": 6, "ev": 12.5, "book_odds": 2.0, "fair_odds": 1.78,
+            "fixture_id": "eng-l1-1234", "kickoff": "2026-12-05T15:00:00+00:00",
+            "league_name": "League One", "prob": 56.2}
+    base.update(kw)
+    return base
+
+
+class TestTheCardSaysWhichGameAndWhen:
+    def test_the_league_and_kick_off_are_printed_under_the_fixture(self):
+        text = bot_cards.value_card([_angle()])
+        assert "League One · Sat 15:00" in text
+
+    def test_a_kick_off_is_shown_in_uk_time_not_utc(self):
+        # A 20:00Z game in summer is 21:00 in London, and a card that files it under 20:00
+        # tells somebody the wrong hour for a bet they are about to place.
+        text = bot_cards.value_card([_angle(kickoff="2026-07-04T19:00:00+00:00")])
+        assert "20:00" in text
+
+    def test_an_unreadable_kick_off_prints_no_time_rather_than_a_wrong_one(self):
+        text = bot_cards.value_card([_angle(kickoff="not a date")])
+        assert "League One" in text
+        assert "None" not in text
+
+    def test_a_row_with_neither_prints_no_context_line_at_all(self):
+        text = bot_cards.value_card([_angle(league_name=None, kickoff=None)])
+        assert "·" not in text
+
+
+class TestTheCardLinksToTheSite:
+    def test_each_game_carries_its_own_link(self, monkeypatch):
+        monkeypatch.setattr(bot_cards, "SITE_URL", "https://example.test")
+        text = bot_cards.value_card([_angle()])
+        assert "https://example.test/fixture/eng-l1-1234" in text
+
+    def test_the_more_line_names_where_more_is(self, monkeypatch):
+        monkeypatch.setattr(bot_cards, "SITE_URL", "https://example.test")
+        many = [_angle(match=f"Game {i} v Side {i}", fixture_id=f"f{i}",
+                       ev=20.0 - i, line=5 + (i % 3)) for i in range(20)]
+        text = bot_cards.value_card(many)
+        assert "more angle(s) on the site" in text
+        assert "https://example.test/scanner?view=value" in text
+
+    def test_NO_SITE_URL_MEANS_NO_LINK_RATHER_THAN_A_BROKEN_ONE(self, monkeypatch):
+        # A relative path in a plain-text Telegram message is not a link, it is stray
+        # characters on the end of a line — the same failure billing.py documents for
+        # Stripe's success_url when SITE_URL is unset.
+        monkeypatch.setattr(bot_cards, "SITE_URL", "")
+        text = bot_cards.value_card([_angle()])
+        assert "/fixture/" not in text
+        assert bot_cards.fixture_link("eng-l1-1234") is None
+        assert bot_cards.board_link() is None
+
+    def test_a_missing_fixture_id_drops_only_its_own_link(self, monkeypatch):
+        monkeypatch.setattr(bot_cards, "SITE_URL", "https://example.test")
+        text = bot_cards.value_card([_angle(fixture_id=None)])
+        assert "/fixture/" not in text
+        assert "Luton 6+" in text        # the angle itself still goes out
+
+    def test_the_card_stays_inside_one_telegram_message(self, monkeypatch):
+        # Links and context lines add length, and a card that overruns is TRUNCATED by
+        # send() rather than rejected — so the part that disappears is the end of the
+        # board, silently.
+        monkeypatch.setattr(bot_cards, "SITE_URL", "https://example.test")
+        many = [_angle(match=f"Home Team {i} v Away Team {i}", fixture_id=f"fixture-id-{i}",
+                       ev=30.0 - i * 0.5, line=5 + (i % 4)) for i in range(40)]
+        assert len(bot_cards.value_card(many)) < 4096

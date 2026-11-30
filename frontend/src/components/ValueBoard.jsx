@@ -12,6 +12,7 @@ import CopyAngle from "@/components/CopyAngle";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import CopyDay from "@/components/CopyDay";
 import { dayOptions, boardParams } from "@/lib/valueQuery";
+import { valueErrorMessage } from "@/lib/valueError";
 import { gameStateBadge, gameStateReasons, UNMEASURED_HINT } from "@/lib/gameState";
 
 // Everywhere you have found an edge, on one screen.
@@ -247,15 +248,22 @@ export default function ValueBoard() {
   // Set by the API when the server trimmed this board for a non-member.
   const [preview, setPreview] = useState(null);
   const [open, setOpen] = useState({});          // fixture_id -> alternatives shown
+  // Which of the four things went wrong, or null. See valueError.js.
+  const [error, setError] = useState(null);
 
   useEffect(() => {
     setLoading(true);
+    setError(null);
     api.valueBoard(boardParams(days, floor))
       .then((d) => {
         setRows(Array.isArray(d) ? d : []);
         setPreview(d?.preview ? { total: d.total } : null);
       })
-      .catch(() => { setRows([]); setPreview(null); })
+      // A FAILURE IS NOT AN EMPTY BOARD. This used to be `.catch(() => setRows([]))`,
+      // which sent a 401, a 402, a gateway timeout and a genuinely empty board to the
+      // same screen — the one that says "You haven't priced anything yet", which is a
+      // statement about the reader's own data and was wrong in three of those four cases.
+      .catch((e) => { setRows([]); setPreview(null); setError(valueErrorMessage(e)); })
       .finally(() => setLoading(false));
   }, [days, floor]);
 
@@ -307,9 +315,22 @@ export default function ValueBoard() {
         <div className="px-4 py-12 text-center text-muted-foreground animate-pulse font-mono-data text-sm">
           Checking your prices against the model…
         </div>
+      ) : error ? (
+        // THE REQUEST FAILED, AND THAT IS A DIFFERENT SCREEN FROM AN EMPTY ONE. Three
+        // separate reports of "the value board doesn't work" were not diagnosable from
+        // outside because this case rendered the empty message below, which asserts
+        // something about the reader's prices rather than about the request.
+        <div className="px-4 py-12 text-center text-sm" data-testid="value-error">
+          <p className="text-foreground">{error.title}</p>
+          <p className="mt-1 text-xs text-muted-foreground max-w-md mx-auto leading-relaxed">
+            {error.detail}
+          </p>
+        </div>
       ) : rows.length === 0 ? (
-        // Reached only when nothing at all is stored. Every other reason a game might
-        // not show up now arrives as a row that says so, so this message can be blunt.
+        // Reached only when the request SUCCEEDED and came back with nothing, which is
+        // the one case in which this message is a true statement. Every other reason a
+        // game might not show up arrives either as a row that says so or, now, as the
+        // error block above.
         <div className="px-4 py-12 text-center text-muted-foreground text-sm" data-testid="value-empty">
           <p>You haven't priced anything yet.</p>
           <p className="mt-1 text-xs max-w-md mx-auto leading-relaxed">

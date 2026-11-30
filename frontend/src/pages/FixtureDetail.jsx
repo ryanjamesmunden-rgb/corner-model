@@ -17,6 +17,7 @@ import { FORM_GAMES, formLabel, formRun } from "@/lib/formRun";
 import { anglePanel } from "@/lib/angleFactors";
 import { lineChoices, resolveLine } from "@/lib/lineChoices";
 import { hitsByState, missBreakdown, stateVerdict } from "@/lib/missReasons";
+import { hiddenCardCount, visibleFactors } from "@/lib/cardGate";
 import {
   flipStates, goalRates, matchLambdas, outcomes, scoreGrid, stateChances, topScorelines,
 } from "@/lib/matchSim";
@@ -2463,7 +2464,11 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
     fhFor: venueRates?.fhGf ?? null, fhAgainst: venueRates?.fhGa ?? null,
     currentSeason: team?.current_season, teamName: name,
     oppName: key === "home" ? fixture.away_name : fixture.home_name,
-  }, factors[key] || []);
+  // CARDS AND REFEREES ONLY ON A GAME THAT LOOKS LIKE A CARD GAME. Four of the
+  // eight rows on an ordinary fixture were about discipline, and they fire on every
+  // game — so on most fixtures they pushed the measured rows about goals and corners
+  // off a phone screen. cardGate.js holds the rule and the reasons.
+  }, visibleFactors(factors[key] || []));
 
   // A CARD THAT VANISHES UNDER YOUR FINGER IS A TRAP. Before the picker this returned null
   // whenever the one chosen line had nothing to say, which was fine because there was no
@@ -2481,6 +2486,7 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
   const verdict = stateVerdict(byState, breakdown && breakdown.n
     ? breakdown.hits / breakdown.n : null, htStates);
 
+  const hidden = hiddenCardCount(factors[key] || []);
   const empty = !panel.for.length && !panel.against.length;
   if (empty && choices.length < 2) return null;
 
@@ -2663,6 +2669,15 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
       <p className="px-4 pb-3 text-[11px] text-muted-foreground">
         Reasons, not a verdict — they are not weighed against each other, because an ordering
         of this evidence was measured and did not rank.
+        {/* NOTHING DISAPPEARS WITHOUT SAYING SO. The cards rows are held back on a normal
+            fixture, and a panel that quietly drops evidence is making a judgement in
+            secret — the same reasoning the angle-thread job states for its long rungs. */}
+        {hidden > 0 && (
+          <span data-testid="cards-hidden">
+            {" "}{hidden} card and referee {hidden === 1 ? "row is" : "rows are"} held back:
+            neither side's discipline, nor their last meeting, says this is a card game.
+          </span>
+        )}
       </p>
     </section>
   );

@@ -15,6 +15,7 @@ import { renderFormStory, renderFormWide, renderMismatchStory } from "@/lib/stor
 import { canRecord, extFor, recordStoryVideo } from "@/lib/storyVideo";
 import { FORM_GAMES, formLabel, formRun } from "@/lib/formRun";
 import { anglePanel } from "@/lib/angleFactors";
+import { lineChoices, resolveLine } from "@/lib/lineChoices";
 import { whyItHit } from "@/lib/whyItHit";
 import { kickoffLabel } from "@/lib/kickoff";
 import { FIRE_RUN, fixtureStreaks, streakDetail, streakHeadline, streakSummary } from "@/lib/fixtureStreaks";
@@ -2416,28 +2417,41 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
     ["away", fixture.away_name, awayTeam, homeTeam],
   ];
   const [side, setSide] = useState("home");
+  // WHAT THE READER ASKED FOR, not what is on screen. The effective rung is resolved from
+  // this on every render, so a line the current side cannot price never survives a side
+  // switch — see lineChoices.js for why that mattered.
+  const [wantedLine, setWantedLine] = useState(null);
   const active = sides.find(([k]) => k === side) || sides[0];
   const [key, name, team, opp] = active;
 
-  // THE LINE THE MODEL ITSELF LEADS WITH for this side, so the panel argues about the bet
-  // the page is actually offering rather than one of its own choosing.
-  const market = (model.markets || [])
-    .filter((m) => m.group === key && m.line != null)
-    .sort((a, b) => Math.abs((a.line ?? 0) - (model.lambdas?.[key] ?? 0))
-                  - Math.abs((b.line ?? 0) - (model.lambdas?.[key] ?? 0)))[0];
-  const line = market ? Math.ceil(market.line) : null;
+  // THE RUNGS THIS SIDE PRICES. The panel used to pick one for you — the rung nearest the
+  // projection — and argue about that alone. That is routinely the wrong rung: over the
+  // weekend of 2026-11-28 the sides on the boards cleared 5+ 68% of the time and 6+ 55%,
+  // against books wanting 1.46 and 1.81, so the safe rung was the losing bet and the one
+  // above it was the playable one. The default is unchanged; it is now a starting point.
+  const lambda = model.lambdas?.[key];
+  const choices = lineChoices(model.markets, key);
+  const line = resolveLine(choices, wantedLine, lambda);
+  const market = choices.find((c) => c.rung === line)?.market;
 
   // The venue each side is playing, which is the split the ladder prices and the chart shows.
   const games = (team?.recent || []).filter((m) => m.home === (key === "home"));
   const oppGames = (opp?.recent || []).filter((m) => m.home === (key !== "home"));
 
   const panel = anglePanel({
-    games, oppGames, line, lambda: model.lambdas?.[key],
+    games, oppGames, line, lambda,
     currentSeason: team?.current_season, teamName: name,
     oppName: key === "home" ? fixture.away_name : fixture.home_name,
   }, factors[key] || []);
 
-  if (!panel.for.length && !panel.against.length) return null;
+  // A CARD THAT VANISHES UNDER YOUR FINGER IS A TRAP. Before the picker this returned null
+  // whenever the one chosen line had nothing to say, which was fine because there was no
+  // control to get back with. Now there is: a rung where the evidence is all middling would
+  // take the picker away with it and leave the reader no way to return to a rung that had
+  // something. So the card survives as long as there is a rung to pick, and the empty state
+  // is said in words instead.
+  const empty = !panel.for.length && !panel.against.length;
+  if (empty && choices.length < 2) return null;
 
   const column = (rows, tone, heading, testid) => (
     <div className="flex-1 min-w-0" data-testid={testid}>
@@ -2486,6 +2500,53 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
           ))}
         </div>
       </div>
+
+      {/* THE RUNG, AS A CHOICE. One row, full width, under the side switch rather than
+          beside it: on a phone a second control in that header wrapped into a third line
+          and pushed the evidence below the fold. A rung with no price is still offered —
+          it is still a bet somebody might be arguing about — but it says so, because the
+          whole reason to climb the ladder is the price at the top of it. */}
+      {choices.length > 1 && (
+        <div className="px-4 py-2 border-b border-border flex items-center gap-2 flex-wrap"
+             data-testid="land-lines">
+          <span className="text-[10px] uppercase tracking-wider text-muted-foreground">
+            Line
+          </span>
+          <div className="flex rounded-md bg-secondary p-0.5 flex-wrap">
+            {choices.map((c) => (
+              <button key={c.rung} data-testid={`land-line-${c.rung}`}
+                onClick={() => setWantedLine(c.rung)}
+                title={c.market?.book_odds != null
+                  ? `${c.label} at ${c.market.book_odds.toFixed(2)}`
+                  : `${c.label} — no price on the board`}
+                className={`text-[11px] px-2 py-1 rounded transition-colors font-mono-data ${
+                  line === c.rung ? "bg-primary text-primary-foreground font-medium"
+                                  : "text-muted-foreground"}`}>
+                {c.label}
+              </button>
+            ))}
+          </div>
+          {/* The price of the rung being argued about, so the two halves of the decision —
+              is it likely, and is it paying — are never on separate screens. */}
+          <span className="ml-auto text-[11px] font-mono-data text-muted-foreground">
+            {market?.book_odds != null
+              ? <>book <span className="text-foreground">{market.book_odds.toFixed(2)}</span></>
+              : "no price"}
+            {market?.ev != null && market?.book_odds != null && (
+              <span className={market.ev > 0 ? " text-tone-strong-fg" : " text-tone-under-fg"}>
+                {" "}{market.ev > 0 ? "+" : ""}{market.ev.toFixed(1)}%
+              </span>
+            )}
+          </span>
+        </div>
+      )}
+
+      {empty ? (
+        <p className="px-4 py-3.5 text-xs text-muted-foreground" data-testid="land-empty">
+          Nothing either way at {line}+ — the record, the defence and the projection are all
+          middling at this rung. Try another line.
+        </p>
+      ) : (
       <div className="px-4 py-3.5 flex flex-col sm:flex-row gap-4">
         {column(panel.for,
                 { head: "text-tone-strong-fg",
@@ -2496,6 +2557,7 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
                   box: "border-tone-under/30 bg-tone-under/5" },
                 "Works against it", "land-against")}
       </div>
+      )}
       {/* Said once, on the panel that most invites the opposite reading. */}
       <p className="px-4 pb-3 text-[11px] text-muted-foreground">
         Reasons, not a verdict — they are not weighed against each other, because an ordering

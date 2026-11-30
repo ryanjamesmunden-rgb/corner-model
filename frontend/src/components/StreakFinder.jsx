@@ -9,6 +9,7 @@ import { kickoffLabel } from "@/lib/kickoff";
 import { streakShare } from "@/lib/shareText";
 import { COMFORT, comfortFilter, tightestWin, lastMargin } from "@/lib/cushion";
 import { bestRung, ladderOf, rungText } from "@/lib/ladder";
+import { dayChips, daysNeededFor, onDay } from "@/lib/fixtureDay";
 import TierBadge from "@/components/TierBadge";
 import PreviewWall from "@/components/PreviewWall";
 import { lockClass, lockCounts } from "@/lib/locked";
@@ -69,6 +70,52 @@ const fmtDate = (d) => (d ? new Date(d).toLocaleDateString(undefined, { month: "
  * games that DEFINED the run is a different claim from one that holds either side of it,
  * so the five before the run are counted separately and said out loud.
  */
+// WHAT A PHONE GETS INSTEAD OF TWELVE COLUMNS.
+//
+// The streaks table is twelve columns wide and scrolls sideways on a phone, so the three
+// things a pick is actually made on — how long the run is, who it is against, and what it
+// pays — all sat past the right-hand edge, with the ladder price clipped mid-digit. Every
+// column but the team is now desktop-only and this carries those three instead.
+//
+// ONE LINE, AND IT MUST STAY ONE LINE. The point of the change is density: the rows were
+// four lines tall and about eleven fit on a screen. Anything that wraps here puts that
+// straight back, so the opponent truncates and nothing else is allowed to grow.
+function MobileLine({ row, isUnder, wire, solid }) {
+  const rungs = ladderOf(row);
+  const best = bestRung(row);
+  // The same rung the desktop Ladder column leads with, so the two never disagree about
+  // which bet the row is offering.
+  const show = best || rungs[0] || null;
+  const nf = row.next_fixture;
+  return (
+    <div className="md:hidden flex items-center gap-1.5 text-[11px] font-sans whitespace-nowrap overflow-hidden"
+         data-testid="streak-mobile-line">
+      <span className={`shrink-0 font-mono-data ${solid ? "text-emerald-400" : "text-muted-foreground"}`}>
+        {lineLabel(row.line, row.direction, wire)}
+      </span>
+      {row.streak?.length > 0 && (
+        <span className="shrink-0 text-muted-foreground" title="Games the run is standing on">
+          <span className="text-foreground font-mono-data">{row.streak.length}</span> run
+        </span>
+      )}
+      {nf && (
+        <span className="text-muted-foreground truncate min-w-0">
+          {nf.is_home ? "v" : "@"} {nf.opponent}
+        </span>
+      )}
+      {show && (
+        <span className={`shrink-0 ml-auto font-mono-data ${best ? "text-emerald-400 font-semibold" : "text-foreground"}`}>
+          {show.label}{" "}
+          {/* A dash, never a zero: "no price yet" and "priced at nothing" must not look
+              the same on the one column a phone reader gets. */}
+          {show.book === null ? <span className="text-muted-foreground">—</span> : show.book.toFixed(2)}
+        </span>
+      )}
+    </div>
+  );
+}
+
+
 function LadderCell({ row }) {
   const best = bestRung(row);
   const rungs = ladderOf(row);
@@ -107,6 +154,10 @@ export default function StreakFinder({ leagueId }) {
   const [preset, setPreset] = useState("5-5");
   const [threshold, setThreshold] = useState("auto");
   const [days, setDays] = useState("all");
+  // WHICH DAY, as opposed to how many days ahead. See fixtureDay.js: the
+  // timeframe control answers "what is coming up" and this answers "what am I
+  // betting tonight", which is the question people actually sit down with.
+  const [day, setDay] = useState("all");
   // Applied on the client: the margin of every leg is already in each row, so
   // narrowing by it costs nothing and does not need the scan re-run.
   const [comfort, setComfort] = useState("any");
@@ -138,12 +189,15 @@ export default function StreakFinder({ leagueId }) {
     if (!isUnder) params.min_line = MIN_LINE[wire];
     if (threshold !== "auto") params.threshold = threshold;
     if (days !== "all") params.within_days = days;
+    // The picker can never ask for a day the fetch did not reach.
+    const need = daysNeededFor(day);
+    if (need !== null) params.within_days = Math.max(need, Number(params.within_days) || 0);
     setLoading(true);
     api.streaks(params)
       .then((d) => { setRows(d); setPreview(d?.preview ? { total: d.total } : null); })
       .catch(() => { setRows([]); setPreview(null); })
       .finally(() => setLoading(false));
-  }, [scope, side, direction, wire, preset, threshold, days, leagueId, isUnder]);
+  }, [scope, side, direction, wire, preset, threshold, days, day, leagueId, isUnder]);
 
   // COLOUR MEANS QUALITY, NOT DIRECTION — matching the fixture board and Best Bets.
   // Every row used to be the same colour whether it was 5/5 or 5/10, because the colour
@@ -166,7 +220,10 @@ export default function StreakFinder({ leagueId }) {
   // NARROWED BEFORE ANYTHING ELSE READS IT, the count and the share text included. A
   // post built from the unfiltered rows would advertise teams the screen is no longer
   // showing, which is the drift lib/shareText exists to prevent.
-  const shown = rows.filter(comfortFilter(comfort));
+  const shown = onDay(rows.filter(comfortFilter(comfort)), day);
+  // Counted off the comfort-filtered rows, so a chip's number is what tapping it
+  // will actually show rather than what the raw fetch happened to contain.
+  const chips = dayChips(rows.filter(comfortFilter(comfort)));
   const comfortMeta = COMFORT.find((c) => c.v === comfort) || COMFORT[0];
 
   // What is applied, in words. Only the four that change what you are looking AT are
@@ -293,12 +350,31 @@ export default function StreakFinder({ leagueId }) {
         </div>
       </div>
 
+      {/* THE DAY PICKER. One tap per date, scrolling sideways on a phone where seven
+          chips will not fit — the only thing on this page allowed to scroll sideways,
+          because it is a single row of short labels rather than a twelve-column table.
+          Each chip carries its own count, so a day with nothing on it reads as empty
+          rather than as a tap that broke the screen. */}
+      <div className="flex gap-1.5 overflow-x-auto px-2 py-2 sm:px-4 border-b border-border"
+           data-testid="streak-days">
+        {chips.map((c) => (
+          <button key={c.v} data-testid={`streak-day-${c.v}`} onClick={() => setDay(c.v)}
+            className={`shrink-0 text-[11px] px-2.5 py-1 rounded-md border transition-colors font-sans ${
+              day === c.v ? "bg-primary text-primary-foreground border-primary font-medium"
+                          : "border-border text-muted-foreground hover:text-foreground"}`}>
+            {c.label}
+            <span className={`ml-1 font-mono-data ${day === c.v ? "opacity-80" : "opacity-50"}`}>
+              {c.n}
+            </span>
+          </button>
+        ))}
+      </div>
       <div className="overflow-x-auto sm:max-h-[420px] sm:overflow-y-auto">
         <table className="w-full">
           <thead className="sticky top-0 bg-card z-10">
             <tr className="border-b border-border text-muted-foreground text-xs uppercase tracking-wider">
               <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5 sticky left-0 bg-card z-20">Team</th>
-              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5">Line</th>
+              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5 hidden md:table-cell">Line</th>
               {/* NEXT TO THE LINE, BECAUSE IT IS A COMPARISON WITH IT. A run is measured
                   at the lowest line it never missed, so the line to its left is the one
                   the market prices most easily — 3+ at 1.27, which nobody backs.
@@ -306,33 +382,33 @@ export default function StreakFinder({ leagueId }) {
                   clears its line by one in 61% of games. This is where that is priced.
                   It was the fifteenth column for one version and fell off the right of
                   a table nobody scrolls, which is the same as not building it. */}
-              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5"
+              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5 hidden md:table-cell"
                   title="The line above the run, at the book's price, with this side's own record at it over their last ten">
                 Ladder
               </th>
-              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5">Hit rate</th>
-              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5">Streak</th>
-              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5">Longest</th>
-              <th className="text-right font-medium px-2 py-1.5 sm:px-4 sm:py-2.5">Avg</th>
-              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5"
+              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5 hidden md:table-cell">Hit rate</th>
+              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5 hidden md:table-cell">Streak</th>
+              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5 hidden md:table-cell">Longest</th>
+              <th className="text-right font-medium px-2 py-1.5 sm:px-4 sm:py-2.5 hidden md:table-cell">Avg</th>
+              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5 hidden md:table-cell"
                 title="How much room the run had. The first number is the tightest winning game in this window; 'last' is the newest one.">
                 Cushion
               </th>
               <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5 hidden md:table-cell">Recent ({side})</th>
-              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5">Next</th>
+              <th className="text-left font-medium px-2 py-1.5 sm:px-4 sm:py-2.5 hidden md:table-cell">Next</th>
               {/* The lambda's two inputs are the attacking side's rate and the defence it
                   meets. On a CONCEDED run the attacker is the opponent, so this column
                   is the streaking team's OWN leaky defence — the number the angle is
                   about — and calling it "Opp conc" would name the wrong side. */}
-              <th className="text-right font-medium px-2 py-1.5 sm:px-4 sm:py-2.5"
+              <th className="text-right font-medium px-2 py-1.5 sm:px-4 sm:py-2.5 hidden md:table-cell"
                   title={subject === "conceded"
                     ? "What this team concedes — the defence their next opponent is meeting"
                     : undefined}>
                 {subject === "match" ? "Proj λ" : subject === "conceded" ? "They conc" : "Opp conc"}
               </th>
-              <th className="text-right font-medium px-2 py-1.5 sm:px-4 sm:py-2.5">Model odds</th>
-              <th className="text-right font-medium px-2 py-1.5 sm:px-4 sm:py-2.5">Edge</th>
-              <th className="px-2 py-1.5 sm:px-4 sm:py-2.5"></th>
+              <th className="text-right font-medium px-2 py-1.5 sm:px-4 sm:py-2.5 hidden md:table-cell">Model odds</th>
+              <th className="text-right font-medium px-2 py-1.5 sm:px-4 sm:py-2.5 hidden md:table-cell">Edge</th>
+              <th className="px-2 py-1.5 sm:px-4 sm:py-2.5 hidden md:table-cell"></th>
             </tr>
           </thead>
           <tbody className="font-mono-data text-sm">
@@ -354,17 +430,33 @@ export default function StreakFinder({ leagueId }) {
                 className={lockClass(r, `border-b border-border/50 transition-colors duration-150 ${r.next_fixture ? "hover:bg-white/5 cursor-pointer" : ""}`)}
                 style={{ borderLeft: `2px solid ${isSolid(r) ? "#10B981" : "#3F3F46"}` }}
               >
-                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 sticky left-0 bg-card z-10">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-foreground font-sans font-medium whitespace-nowrap">{r.name}</span>
+                <td className="px-2 py-1 sm:px-4 sm:py-2.5 sticky left-0 bg-card z-10 max-w-0 w-full md:w-auto md:max-w-none">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-foreground font-sans font-medium whitespace-nowrap text-sm md:text-base truncate">{r.name}</span>
                     <TeamStar teamId={r.team_id} teamName={r.name} />
+                    {/* THE LEAGUE RIDES ON THE NAME LINE ON A PHONE. Its own row made every
+                        row three lines tall for one piece of context; beside the name it
+                        costs nothing and the row drops to two. The flag alone carries it at
+                        this size — the competition's name is on the filter above. */}
+                    <span className="md:hidden shrink-0 text-[10px] text-muted-foreground font-sans"
+                          title={r.league_name}>
+                      {withFlag(r.league_id, "")}
+                    </span>
                   </div>
-                  <div className="flex items-center gap-1 text-[10px] text-muted-foreground uppercase tracking-wider font-sans">
+                  <div className="hidden md:flex items-center gap-1 text-[10px] text-muted-foreground uppercase tracking-wider font-sans">
                     <span className="truncate">{withFlag(r.league_id, r.league_name)}</span>
                     <TierBadge tier={r.tier} country={r.league_name} />
                   </div>
+                  {/* THE PHONE ROW. Every other column is desktop-only, so on a phone this
+                      table is one dense column instead of a twelve-column grid scrolled
+                      sideways — the three things a pick is actually made on (how long the
+                      run is, who it is against, what it pays) were all off the right-hand
+                      edge, and the price was clipped mid-digit.
+                      One line, no wrapping, so a row is two lines tall instead of four and
+                      roughly twice as many fit on screen. */}
+                  <MobileLine row={r} isUnder={isUnder} wire={wire} solid={isSolid(r)} />
                 </td>
-                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5">
+                <td className="hidden md:table-cell px-2 py-1.5 sm:px-4 sm:py-2.5">
                   <span className={`inline-flex items-center gap-1 text-xs px-2 py-1 rounded border ${isSolid(r) ? SOLID : THIN}`}
                     title={`${subject === "conceded" ? "Corners conceded — the bet is their opponent's team corners"
                              : subject === "match" ? "Match total corners" : "Team corners"} — ${
@@ -373,10 +465,10 @@ export default function StreakFinder({ leagueId }) {
                     {isUnder ? <TrendingDown className="h-3 w-3" /> : <Target className="h-3 w-3" />} {lineLabel(r.line, r.direction, wire)}
                   </span>
                 </td>
-                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 whitespace-nowrap">
+                <td className="hidden md:table-cell px-2 py-1.5 sm:px-4 sm:py-2.5 whitespace-nowrap">
                   <LadderCell row={r} />
                 </td>
-                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 whitespace-nowrap">
+                <td className="hidden md:table-cell px-2 py-1.5 sm:px-4 sm:py-2.5 whitespace-nowrap">
                   <span className={isSolid(r) ? "text-emerald-400 font-semibold" : "text-muted-foreground/70 font-semibold"}>
                     {r.hits}/{r.settled ?? r.window}
                   </span>
@@ -386,7 +478,7 @@ export default function StreakFinder({ leagueId }) {
                     </span>
                   )}
                 </td>
-                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 whitespace-nowrap">
+                <td className="hidden md:table-cell px-2 py-1.5 sm:px-4 sm:py-2.5 whitespace-nowrap">
                   {r.streak && r.streak.length > 0 ? (
                     <>
                       <span className="text-foreground font-semibold">{r.streak.length}</span>
@@ -398,7 +490,7 @@ export default function StreakFinder({ leagueId }) {
                     <span className="text-muted-foreground" title="Broken — the latest game missed this line">0</span>
                   )}
                 </td>
-                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 whitespace-nowrap">
+                <td className="hidden md:table-cell px-2 py-1.5 sm:px-4 sm:py-2.5 whitespace-nowrap">
                   {r.longest ? (
                     <span className={r.longest.is_current ? "text-foreground" : "text-muted-foreground"}
                       title={r.longest.is_current
@@ -409,11 +501,11 @@ export default function StreakFinder({ leagueId }) {
                     </span>
                   ) : <span className="text-muted-foreground">—</span>}
                 </td>
-                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 text-right text-foreground">{r.avg.toFixed(1)}</td>
+                <td className="hidden md:table-cell px-2 py-1.5 sm:px-4 sm:py-2.5 text-right text-foreground">{r.avg.toFixed(1)}</td>
                 {/* CUSHION: the difference between a 5/5 that was never in doubt and a
                     5/5 that was one corner from broken five times. Both print the same
                     hit rate, and only one of them is a bet. */}
-                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 whitespace-nowrap">
+                <td className="hidden md:table-cell px-2 py-1.5 sm:px-4 sm:py-2.5 whitespace-nowrap">
                   {(() => {
                     const tight = tightestWin(r);
                     const last = lastMargin(r);
@@ -448,7 +540,7 @@ export default function StreakFinder({ leagueId }) {
                     ))}
                   </div>
                 </td>
-                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 text-xs text-muted-foreground whitespace-nowrap">
+                <td className="hidden md:table-cell px-2 py-1.5 sm:px-4 sm:py-2.5 text-xs text-muted-foreground whitespace-nowrap">
                   {r.next_fixture ? (
                     <>
                       <div>{r.next_fixture.is_home ? "vs" : "@"} {r.next_fixture.opponent}</div>
@@ -458,7 +550,7 @@ export default function StreakFinder({ leagueId }) {
                     </>
                   ) : "—"}
                 </td>
-                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 text-right">
+                <td className="hidden md:table-cell px-2 py-1.5 sm:px-4 sm:py-2.5 text-right">
                   {r.projection ? (
                     subject === "match" ? (
                       <span className="text-foreground" title="Projected match total corners">{r.projection.lambda.toFixed(1)}</span>
@@ -471,7 +563,7 @@ export default function StreakFinder({ leagueId }) {
                     )
                   ) : <span className="text-muted-foreground">—</span>}
                 </td>
-                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 text-right whitespace-nowrap">
+                <td className="hidden md:table-cell px-2 py-1.5 sm:px-4 sm:py-2.5 text-right whitespace-nowrap">
                   {r.projection && r.projection.fair_odds ? (
                     <span className="text-foreground font-semibold"
                       title={`Model: ${r.projection.prob.toFixed(1)}% to land ${lineLabel(r.line, r.direction, wire)} (λ ${r.projection.lambda})`
@@ -480,7 +572,7 @@ export default function StreakFinder({ leagueId }) {
                     </span>
                   ) : <span className="text-muted-foreground">—</span>}
                 </td>
-                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 text-right whitespace-nowrap">
+                <td className="hidden md:table-cell px-2 py-1.5 sm:px-4 sm:py-2.5 text-right whitespace-nowrap">
                   {r.projection && r.projection.ev != null ? (
                     <span className={`font-semibold ${r.projection.ev >= 5 ? "text-emerald-400" : r.projection.ev >= 0 ? "text-amber-400" : "text-red-400"}`}
                       title={`Book ${r.projection.book_odds} vs model ${r.projection.fair_odds}`}>
@@ -488,7 +580,7 @@ export default function StreakFinder({ leagueId }) {
                     </span>
                   ) : <span className="text-muted-foreground" title={`Paste ${r.projection?.market_key || "this"} odds on the fixture page`}>—</span>}
                 </td>
-                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 text-right">{r.next_fixture && <ArrowRight className="h-4 w-4 text-muted-foreground inline" />}</td>
+                <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 text-right hidden md:table-cell">{r.next_fixture && <ArrowRight className="h-4 w-4 text-muted-foreground inline" />}</td>
               </tr>
             ))}
           </tbody>

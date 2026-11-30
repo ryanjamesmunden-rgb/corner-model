@@ -9,6 +9,7 @@ import { kickoffLabel } from "@/lib/kickoff";
 import { streakShare } from "@/lib/shareText";
 import { COMFORT, comfortFilter, tightestWin, lastMargin } from "@/lib/cushion";
 import { bestRung, ladderOf, rungText } from "@/lib/ladder";
+import { dayChips, daysNeededFor, onDay } from "@/lib/fixtureDay";
 import TierBadge from "@/components/TierBadge";
 import PreviewWall from "@/components/PreviewWall";
 import { lockClass, lockCounts } from "@/lib/locked";
@@ -153,6 +154,10 @@ export default function StreakFinder({ leagueId }) {
   const [preset, setPreset] = useState("5-5");
   const [threshold, setThreshold] = useState("auto");
   const [days, setDays] = useState("all");
+  // WHICH DAY, as opposed to how many days ahead. See fixtureDay.js: the
+  // timeframe control answers "what is coming up" and this answers "what am I
+  // betting tonight", which is the question people actually sit down with.
+  const [day, setDay] = useState("all");
   // Applied on the client: the margin of every leg is already in each row, so
   // narrowing by it costs nothing and does not need the scan re-run.
   const [comfort, setComfort] = useState("any");
@@ -184,12 +189,15 @@ export default function StreakFinder({ leagueId }) {
     if (!isUnder) params.min_line = MIN_LINE[wire];
     if (threshold !== "auto") params.threshold = threshold;
     if (days !== "all") params.within_days = days;
+    // The picker can never ask for a day the fetch did not reach.
+    const need = daysNeededFor(day);
+    if (need !== null) params.within_days = Math.max(need, Number(params.within_days) || 0);
     setLoading(true);
     api.streaks(params)
       .then((d) => { setRows(d); setPreview(d?.preview ? { total: d.total } : null); })
       .catch(() => { setRows([]); setPreview(null); })
       .finally(() => setLoading(false));
-  }, [scope, side, direction, wire, preset, threshold, days, leagueId, isUnder]);
+  }, [scope, side, direction, wire, preset, threshold, days, day, leagueId, isUnder]);
 
   // COLOUR MEANS QUALITY, NOT DIRECTION — matching the fixture board and Best Bets.
   // Every row used to be the same colour whether it was 5/5 or 5/10, because the colour
@@ -212,7 +220,10 @@ export default function StreakFinder({ leagueId }) {
   // NARROWED BEFORE ANYTHING ELSE READS IT, the count and the share text included. A
   // post built from the unfiltered rows would advertise teams the screen is no longer
   // showing, which is the drift lib/shareText exists to prevent.
-  const shown = rows.filter(comfortFilter(comfort));
+  const shown = onDay(rows.filter(comfortFilter(comfort)), day);
+  // Counted off the comfort-filtered rows, so a chip's number is what tapping it
+  // will actually show rather than what the raw fetch happened to contain.
+  const chips = dayChips(rows.filter(comfortFilter(comfort)));
   const comfortMeta = COMFORT.find((c) => c.v === comfort) || COMFORT[0];
 
   // What is applied, in words. Only the four that change what you are looking AT are
@@ -339,6 +350,25 @@ export default function StreakFinder({ leagueId }) {
         </div>
       </div>
 
+      {/* THE DAY PICKER. One tap per date, scrolling sideways on a phone where seven
+          chips will not fit — the only thing on this page allowed to scroll sideways,
+          because it is a single row of short labels rather than a twelve-column table.
+          Each chip carries its own count, so a day with nothing on it reads as empty
+          rather than as a tap that broke the screen. */}
+      <div className="flex gap-1.5 overflow-x-auto px-2 py-2 sm:px-4 border-b border-border"
+           data-testid="streak-days">
+        {chips.map((c) => (
+          <button key={c.v} data-testid={`streak-day-${c.v}`} onClick={() => setDay(c.v)}
+            className={`shrink-0 text-[11px] px-2.5 py-1 rounded-md border transition-colors font-sans ${
+              day === c.v ? "bg-primary text-primary-foreground border-primary font-medium"
+                          : "border-border text-muted-foreground hover:text-foreground"}`}>
+            {c.label}
+            <span className={`ml-1 font-mono-data ${day === c.v ? "opacity-80" : "opacity-50"}`}>
+              {c.n}
+            </span>
+          </button>
+        ))}
+      </div>
       <div className="overflow-x-auto sm:max-h-[420px] sm:overflow-y-auto">
         <table className="w-full">
           <thead className="sticky top-0 bg-card z-10">

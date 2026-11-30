@@ -6506,6 +6506,20 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
                  "total": m["corners_for"] + m["corners_against"],
                  "gf": m.get("goals_for"), "ga": m.get("goals_against"),
                  "fh": (m["fh_goals_for"] >= 1) if m.get("fh_goals_for") is not None else None,
+                 # THE FIRST-HALF SCORE ITSELF, not just whether they scored in it.
+                 #
+                 # `fh` collapses the half to a boolean and `ht_state` collapses it to one
+                 # of three words, and both throw away the thing a reader asking about game
+                 # state actually needs: HOW MANY. "Trailing at the break" covers 0-1 and
+                 # 0-3, which are different games and produce very different corner counts
+                 # in the second half. The numbers are already on the match document —
+                 # backfill_fh.py put them there and game_state.py reads them server-side —
+                 # so this is the same two fields the state is derived FROM, carried
+                 # alongside the derived label rather than in place of it.
+                 #
+                 # None on rows the backfill has not reached, like every other goal field
+                 # here, so a reader must treat missing as unknown and not as nil-nil.
+                 "fh_gf": m.get("fh_goals_for"), "fh_ga": m.get("fh_goals_against"),
                  "ht_state": HT_LABELS.get(_match_state(m, "ht")),
                  "ft_state": FT_LABELS.get(_match_state(m, "ft")),
                  # goal detail — present only on matches the goal backfill has reached

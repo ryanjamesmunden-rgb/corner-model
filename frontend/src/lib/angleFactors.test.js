@@ -175,3 +175,92 @@ describe("the panel", () => {
     expect(panel.verdict).toBeUndefined();
   });
 });
+
+describe("which game they are likely to be playing", () => {
+  // Ten games averaging 6.6 corners won, so a state split can sit clearly either side.
+  const TEN = STRONG_TEN;
+  const states = (trailing, level, leading) => ({ trailing, level, leading });
+  const splits = (over = {}) => ({
+    played: 10,
+    ht: {
+      trailing: { games: 5, won: 8.4 }, level: { games: 9, won: 6.5 },
+      leading: { games: 6, won: 4.2 }, ...over,
+    },
+  });
+  const run = (htStates, stateSplits, over = {}) => angleFactors({
+    games: TEN, line: 6, teamName: "Grimsby", htStates, stateSplits,
+    fhFor: 0.8, fhAgainst: 1.2, ...over,
+  });
+
+  test("the likeliest state is the one with the highest chance, not the first listed", () => {
+    const { for: f } = run(states(0.52, 0.30, 0.18), splits());
+    expect(f.find((r) => r.key === "likely_state").title)
+      .toBe("Likely to be chasing at the break (52%)");
+  });
+
+  test("it carries the first-half goals that produced it", () => {
+    const row = run(states(0.52, 0.30, 0.18), splits()).for
+      .find((r) => r.key === "likely_state");
+    expect(row.detail).toContain("score 0.8 and concede 1.2 before half-time");
+    expect(row.games).toBe(5);
+  });
+
+  test("THE CONTRADICTION THIS EXISTS TO AVOID: a side that fades when behind", () => {
+    // Chasing produces corners for most sides and not for all, and the live panel already
+    // carries a "they fade when behind" row off the same splits. A blanket chase row would
+    // have sat under WORKS FOR IT directly above one saying the opposite.
+    const fades = splits({ trailing: { games: 5, won: 4.0 } });
+    const { for: f, against } = run(states(0.52, 0.30, 0.18), fades);
+    expect(keys(f)).not.toContain("likely_state");
+    expect(keys(against)).toContain("likely_state");
+  });
+
+  test("a state that barely moves their corners says nothing", () => {
+    const flat = splits({ level: { games: 9, won: 6.7 } });
+    const { for: f, against } = run(states(0.2, 0.6, 0.2), flat);
+    expect(keys(f)).not.toContain("likely_state");
+    expect(keys(against)).not.toContain("likely_state");
+  });
+
+  test("a split too thin to read is left out", () => {
+    const thin = splits({ trailing: { games: 2, won: 9.9 } });
+    expect(keys(run(states(0.52, 0.3, 0.18), thin).for)).not.toContain("likely_state");
+  });
+
+  test("no projection and no splits is the old panel, unchanged", () => {
+    const { for: f, against } = angleFactors({ games: TEN, line: 6 });
+    expect(keys(f)).not.toContain("likely_state");
+    expect(keys(against)).not.toContain("likely_state");
+  });
+});
+
+describe("the baseline the state split is judged against", () => {
+  // Seen on Newcastle v Manchester United: the server builds state_splits over `played`
+  // games (10) while the panel's `values` run to the full venue history (20). Comparing
+  // the two produced a gap that was just the difference between two windows.
+  const RECENT_TEN = Array.from({ length: 10 }, () => g(4, 4));   // last 10: 4 corners
+  const OLDER_TEN = Array.from({ length: 10 }, () => g(8, 4));    // the 10 before: 8
+  const TWENTY = [...RECENT_TEN, ...OLDER_TEN];                   // 20-game mean is 6.0
+
+  const run = (played) => angleFactors({
+    games: TWENTY, line: 4, teamName: "Newcastle",
+    htStates: { trailing: 0.2, level: 0.2, leading: 0.6 },
+    stateSplits: { played, ht: { leading: { games: 6, won: 5.2 } } },
+    fhFor: 0.7, fhAgainst: 0.6,
+  });
+
+  test("THE BUG: the split is compared against the window it was built from", () => {
+    // 5.2 when leading, against 4.0 over the ten games the split covers, is a LIFT of 1.2.
+    // Against the twenty-game mean of 6.0 it reads as a fade of 0.8 — the opposite side of
+    // the panel, from the same numbers.
+    expect(keys(run(10).for)).toContain("likely_state");
+    expect(keys(run(10).against)).not.toContain("likely_state");
+    expect(run(10).for.find((r) => r.key === "likely_state").detail)
+      .toContain("5.2 corners against 4.0");
+  });
+
+  test("with no `played` it falls back to every game rather than crashing", () => {
+    const { against } = run(undefined);
+    expect(keys(against)).toContain("likely_state");   // 5.2 against the 6.0 full mean
+  });
+});

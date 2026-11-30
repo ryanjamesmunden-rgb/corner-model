@@ -32,6 +32,17 @@ export const WEAK = 0.4;
 // Below this a rate is not a rate — the same floor the rest of the site uses for a window.
 export const MIN_SAMPLE = 5;
 
+// A state split needs this many games before its corner average is worth printing. Lower
+// than MIN_SAMPLE on purpose: a side is only ever in one of three states at the break, so
+// a twenty-game record splits three ways and a floor of five would silence the row on the
+// states that matter most — nobody trails at half-time in five of their last twenty.
+export const MIN_STATE_GAMES = 3;
+
+// How far a state's corner average has to sit from the side's overall average before the
+// row is worth a place. Half a corner over a match, which is about a third of the gap the
+// live state factors call a fade. Below it the row would be padding dressed as a finding.
+export const STATE_SWING = 0.5;
+
 const pct = (h, n) => (n ? Math.round((h / n) * 100) : 0);
 
 /**
@@ -44,6 +55,9 @@ const pct = (h, n) => (n ? Math.round((h / n) * 100) : 0);
 export function angleFactors({
   games = [], oppGames = [], line, lambda, currentSeason,
   teamName = "They", oppName = "The opponent",
+  // The projected half-time state for THIS side ({leading, level, trailing}, summing to 1)
+  // and this side's own corner averages in each — see the `likely_state` row below.
+  htStates = null, stateSplits = null, fhFor = null, fhAgainst = null,
 } = {}) {
   const forIt = [];
   const against = [];
@@ -133,6 +147,54 @@ export function angleFactors({
         + " result.",
       games: values.length,
     });
+  }
+
+  // --- WHICH GAME THEY ARE LIKELY TO BE PLAYING. ---
+  //
+  // The panel could already say what a side's corners do when it trails at the break — the
+  // backend's state factor has carried that for months ("they fade when behind", off
+  // state_splits). What nothing could say was whether this side is LIKELY TO BE TRAILING,
+  // so the most useful row on the card was conditional on a state nobody had put a number
+  // on. `htStates` is that number, from the first-half scores the API now carries.
+  //
+  // IT IS JUDGED AGAINST THEIR OWN SPLITS, NEVER ASSUMED. "Chasing means corners" is true
+  // of most sides and false of enough of them to matter: the very fixture this was built
+  // from had a side averaging 5.5 corners behind against 6.4 ahead. A blanket chase row
+  // would have sat on the FOR side of a panel whose next row said the opposite. So the
+  // likeliest state goes on whichever side its own corner average earns, and when the
+  // split is too thin or too close to call it says nothing at all.
+  if (htStates && stateSplits?.ht) {
+    const order = ["trailing", "level", "leading"];
+    const likely = order.reduce((a, b) => ((htStates[b] ?? 0) > (htStates[a] ?? 0) ? b : a));
+    const split = stateSplits.ht[likely];
+    // THE BASELINE MUST BE THE SAME GAMES THE SPLIT WAS BUILT FROM.
+    //
+    // The server computes state_splits over `played` games — ten, on the fixtures checked
+    // — while `values` here runs to the full venue history, twenty or more. Comparing a
+    // ten-game state average against a twenty-game overall average produced gaps that were
+    // simply the difference between two windows: Newcastle's "leading" split read 5.2
+    // against a 5.85 average off twenty games and looked like a fade, when over the ten
+    // games the split actually covers it is nothing of the kind. Slicing to `played` makes
+    // the two numbers answer the same question.
+    const window = values.slice(0, stateSplits.played || values.length);
+    const overall = window.length
+      ? window.reduce((t, v) => t + v, 0) / window.length : null;
+    if (split && split.games >= MIN_STATE_GAMES && overall !== null
+        && typeof split.won === "number") {
+      const gap = split.won - overall;
+      const words = { trailing: "chasing", level: "level", leading: "in front" };
+      const row = {
+        key: "likely_state",
+        title: `Likely to be ${words[likely]} at the break (${Math.round(htStates[likely] * 100)}%)`,
+        detail: `${teamName} score ${fhFor?.toFixed(1) ?? "?"} and concede `
+          + `${fhAgainst?.toFixed(1) ?? "?"} before half-time. ${likely === "level" ? "Level"
+            : likely === "trailing" ? "Behind" : "Ahead"} at the break they have averaged `
+          + `${split.won.toFixed(1)} corners against ${overall.toFixed(1)} across all of them.`,
+        games: split.games,
+      };
+      if (gap >= STATE_SWING) forIt.push(row);
+      else if (gap <= -STATE_SWING) against.push(row);
+    }
   }
 
   const { prior } = splitSeasons(games, currentSeason);

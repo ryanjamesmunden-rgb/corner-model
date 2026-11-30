@@ -286,3 +286,40 @@ class TestTheBookmakerReachesTheMarketRows:
         assert rows["home_over_4.5"]["book_name"] == "Pinnacle"
         assert rows["total_over_9.5"]["book_name"] is None
         assert rows["total_over_9.5"]["typed"] is True
+
+
+class TestTheFeedsBetterPriceIsSurfaced:
+    """A typed price never ages, so without this it suppresses a better one forever.
+
+    merge_prices has worked out `feed_better` since the day fetching landed — a typed
+    price wins and the feed's is kept beside it, precisely so a screen can say a better
+    one exists without switching to it behind your back — and nothing ever read it.
+    """
+    LAMBDAS = {"total": 10.4, "home": 5.6, "away": 4.8}
+
+    def _rows(self, odds, better=None):
+        return {r["key"]: r for r in
+                server.build_markets(self.LAMBDAS, odds, better=better)}
+
+    def test_a_longer_price_on_the_feed_is_carried(self):
+        rows = self._rows({"home_over_4.5": 1.80}, {"home_over_4.5": 1.95})
+        assert rows["home_over_4.5"]["book_odds"] == 1.80     # yours still stands
+        assert rows["home_over_4.5"]["feed_price"] == 1.95    # and the better one shows
+
+    def test_THE_EV_IS_STILL_COMPUTED_AGAINST_THE_PRICE_YOU_HAVE(self):
+        # The nudge must not quietly reprice the row: the edge on screen has to be the
+        # edge on the bet that would actually be placed.
+        mine = self._rows({"home_over_4.5": 1.80}, {"home_over_4.5": 1.95})
+        alone = self._rows({"home_over_4.5": 1.80})
+        assert mine["home_over_4.5"]["ev"] == alone["home_over_4.5"]["ev"]
+
+    def test_nothing_is_shown_when_there_is_no_better_price(self):
+        # A nudge that fires on every row is one nobody reads.
+        assert self._rows({"home_over_4.5": 1.80}, {})["home_over_4.5"]["feed_price"] is None
+        assert self._rows({"home_over_4.5": 1.80})["home_over_4.5"]["feed_price"] is None
+
+    def test_it_rides_only_on_the_market_it_belongs_to(self):
+        rows = self._rows({"home_over_4.5": 1.80, "away_over_4.5": 2.10},
+                          {"home_over_4.5": 1.95})
+        assert rows["home_over_4.5"]["feed_price"] == 1.95
+        assert rows["away_over_4.5"]["feed_price"] is None

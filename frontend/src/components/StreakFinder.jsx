@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { rowOpenProps } from "@/lib/openFixture";
 import { useNavigate } from "react-router-dom";
 import { Flame, ArrowRight, Target, TrendingDown, History, SlidersHorizontal, ChevronDown } from "lucide-react";
 import { api } from "@/lib/api";
@@ -426,7 +427,7 @@ export default function StreakFinder({ leagueId }) {
               <tr
                 key={r.team_id}
                 data-testid="streak-row"
-                onClick={() => r.next_fixture && navigate(`/fixture/${r.next_fixture.fixture_id}`)}
+                {...rowOpenProps(r.next_fixture?.fixture_id, navigate)}
                 className={lockClass(r, `border-b border-border/50 transition-colors duration-150 ${r.next_fixture ? "hover:bg-white/5 cursor-pointer" : ""}`)}
                 style={{ borderLeft: `2px solid ${isSolid(r) ? "#10B981" : "#3F3F46"}` }}
               >

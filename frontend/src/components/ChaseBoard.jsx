@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { rowOpenProps } from "@/lib/openFixture";
 import { useNavigate } from "react-router-dom";
 import { Target, Flame, ArrowRight, Plus, Zap } from "lucide-react";
 import { api, tierMeta } from "@/lib/api";
@@ -64,7 +65,7 @@ export default function ChaseBoard({ leagueId = "all", withinDays = 7, limit = 2
                 <tr
                   key={`${r.team_id}-${i}`}
                   data-testid="chase-row"
-                  onClick={() => nf.fixture_id && navigate(`/fixture/${nf.fixture_id}`)}
+                  {...rowOpenProps(nf.fixture_id, navigate)}
                   className={lockClass(r, "border-b border-border/50 hover:bg-white/5 cursor-pointer transition-colors duration-150")}
                 >
                   <td className="px-2 py-2 sm:px-4 sm:py-3 text-muted-foreground">{i + 1}</td>

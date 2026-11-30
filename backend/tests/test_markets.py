@@ -1,3 +1,4 @@
+import os
 """Unders, and both teams over a line.
 
 MOST OF THIS FILE IS ABOUT ONE NUMBER: the factor that turns two single-side probabilities
@@ -226,3 +227,62 @@ class TestRows:
             k = int(row["line"]) + 1
             assert row["prob"] / 100 <= nb_ge(k, 6.0) + 1e-9
             assert row["prob"] / 100 <= nb_ge(k, 4.8) + 1e-9
+
+
+# ---------------------------------------------------------------------------
+# WHO QUOTED IT
+#
+# `fixture_price_ladder` has carried the bookmaker's name for weeks; `build_markets` had
+# nowhere to put one, and every screen built on it — the fixture page, the value board,
+# the verified card — printed a price with no source. Measured on a live fixture: 34
+# priced markets, nought with a bookmaker against them, while the streak board beside it
+# named every rung.
+#
+# A price nobody can name is a price nobody can check, and an edge measured against a
+# book the reader has no account with is not an edge they can take.
+# ---------------------------------------------------------------------------
+
+# server.py reads its database settings at import time; this file otherwise only needs
+# the pure markets module, so the defaults are set here rather than at the top.
+os.environ.setdefault("MONGO_URL", "mongodb://localhost:27017")
+os.environ.setdefault("DB_NAME", "test_corner_model")
+import server  # noqa: E402
+
+
+class TestTheBookmakerReachesTheMarketRows:
+    LAMBDAS = {"total": 10.4, "home": 5.6, "away": 4.8}
+
+    def _rows(self, odds, books=None):
+        return {r["key"]: r for r in server.build_markets(self.LAMBDAS, odds, books=books)}
+
+    def test_a_fetched_price_carries_the_book_that_quoted_it(self):
+        rows = self._rows({"home_over_4.5": 1.85}, {"home_over_4.5": "Bet365"})
+        assert rows["home_over_4.5"]["book_name"] == "Bet365"
+        assert rows["home_over_4.5"]["typed"] is False
+
+    def test_A_TYPED_PRICE_IS_MARKED_AS_TYPED_not_as_a_missing_name(self):
+        # feed_book_names deliberately keeps only what the feed quoted, so a number a
+        # person entered has no book — and the screen has to tell "you typed this" apart
+        # from "nobody quoted it". Only one of those is worth chasing a better price on.
+        rows = self._rows({"home_over_4.5": 1.85}, {})
+        assert rows["home_over_4.5"]["book_name"] is None
+        assert rows["home_over_4.5"]["typed"] is True
+
+    def test_an_unpriced_market_is_neither_named_nor_typed(self):
+        rows = self._rows({}, {"home_over_4.5": "Bet365"})
+        assert rows["home_over_4.5"]["book_odds"] is None
+        assert rows["home_over_4.5"]["book_name"] is None
+        assert rows["home_over_4.5"]["typed"] is False
+
+    def test_no_books_map_at_all_still_prices_everything(self):
+        # Every existing caller passes no books and must be unaffected.
+        rows = self._rows({"home_over_4.5": 1.85})
+        assert rows["home_over_4.5"]["book_odds"] == 1.85
+        assert rows["home_over_4.5"]["book_name"] is None
+
+    def test_the_name_rides_on_the_market_the_feed_quoted_and_no_other(self):
+        rows = self._rows({"home_over_4.5": 1.85, "total_over_9.5": 1.80},
+                          {"home_over_4.5": "Pinnacle"})
+        assert rows["home_over_4.5"]["book_name"] == "Pinnacle"
+        assert rows["total_over_9.5"]["book_name"] is None
+        assert rows["total_over_9.5"]["typed"] is True

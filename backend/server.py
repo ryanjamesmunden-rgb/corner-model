@@ -825,7 +825,8 @@ def corner_distribution(lam: float, group: str, max_k: int = 30) -> List[dict]:
 
 
 def build_markets(lambdas: dict, odds: Dict[str, float],
-                  home: Optional[dict] = None, away: Optional[dict] = None) -> List[dict]:
+                  home: Optional[dict] = None, away: Optional[dict] = None,
+                  books: Optional[Dict[str, str]] = None) -> List[dict]:
     """Every market this model can price for one fixture.
 
     THE OVERS COME FIRST AND UNCHANGED. Everything downstream — the value board's ladder,
@@ -837,7 +838,21 @@ def build_markets(lambdas: dict, odds: Dict[str, float],
     `home` and `away` are the team documents, needed only for the both-teams lines: their
     stored matches are what the dependence between the two sides is measured from. Without
     them those lines are still priced, under independence, and say so.
+
+    `books` NAMES WHO QUOTED EACH FETCHED PRICE, and without it every screen built on this
+    function printed a price with no source. The streak ladder has carried the name for
+    weeks because it builds its rungs separately; the fixture page, the value board and
+    the verified card all come through here and showed none — thirty-four priced markets
+    on a fixture, nought with a bookmaker against them. A price nobody can name is a price
+    nobody can check.
+
+    A KEY ABSENT FROM `books` IS A HAND-TYPED PRICE, not a missing name. feed_book_names
+    only keeps the ones the feed actually quoted, exactly so a number a person typed is
+    never attributed to a bookmaker who never offered it, and `typed` says which it is so
+    a screen can tell "you entered this" from "nobody quoted it". Those are different
+    facts and only one of them is worth chasing a better price on.
     """
+    books = books or {}
     rows = []
     specs = [("total", "Total", lambdas["total"], TOTAL_LINES),
              ("home", "Home Team", lambdas["home"], TEAM_LINES),
@@ -852,7 +867,10 @@ def build_markets(lambdas: dict, odds: Dict[str, float],
             ev = ev_percent(book, p) if book else None
             rows.append({"key": key, "group": group, "group_label": label, "line": line,
                          "label": f"Over {line}", "prob": round(p * 100, 1), "fair_odds": fo,
-                         "book_odds": book, "ev": ev, "tier": tier_for_ev(ev) if ev is not None else None})
+                         "book_odds": book, "ev": ev,
+                         "book_name": books.get(key) if book else None,
+                         "typed": bool(book) and key not in books,
+                         "tier": tier_for_ev(ev) if ev is not None else None})
     rows.extend(markets.build_extra_markets(
         lambdas, odds, team_ge=nb_ge, total_ge=poisson_ge, fair_odds=fair_odds,
         ev_percent=ev_percent, tier_for_ev=tier_for_ev,
@@ -863,7 +881,8 @@ def build_markets(lambdas: dict, odds: Dict[str, float],
 
 def fixture_model_from(home: dict, away: dict, league: dict, odds: Dict[str, float],
                        with_distribution: bool = False,
-                       away_league: Optional[dict] = None) -> dict:
+                       away_league: Optional[dict] = None,
+                       books: Optional[Dict[str, str]] = None) -> dict:
     """The model for one fixture, from documents ALREADY LOADED.
 
     Split out so a screen that prices many fixtures at once can fetch its teams and
@@ -881,7 +900,7 @@ def fixture_model_from(home: dict, away: dict, league: dict, odds: Dict[str, flo
     lambdas = expected_lambdas(home, away, ls, lb,
                                away_league.get("avg_shots") or REF_SHOTS,
                                away_league.get("avg_blocked") or 0.0)
-    out = {"lambdas": lambdas, "markets": build_markets(lambdas, odds, home, away),
+    out = {"lambdas": lambdas, "markets": build_markets(lambdas, odds, home, away, books),
            "confidence": confidence_for(home, away)}
     # OPT-IN, because it is ~60 rows per fixture and the boards price dozens at a time.
     # Only the single-fixture screens draw the curve, so only they ask for it.
@@ -895,7 +914,8 @@ async def _league_doc(league_id) -> dict:
     return await db.leagues.find_one({"league_id": league_id}, {"_id": 0}) or {}
 
 
-async def get_fixture_model(fixture: dict, odds: Dict[str, float]) -> dict:
+async def get_fixture_model(fixture: dict, odds: Dict[str, float],
+                            books: Optional[Dict[str, str]] = None) -> dict:
     home = await db.teams.find_one({"team_id": fixture["home_team_id"]}, {"_id": 0})
     away = await db.teams.find_one({"team_id": fixture["away_team_id"]}, {"_id": 0})
     # EACH SIDE'S OWN LEAGUE, not the fixture's. They are the same for all 27 domestic
@@ -905,6 +925,7 @@ async def get_fixture_model(fixture: dict, odds: Dict[str, float]) -> dict:
     h_league = await _league_doc((home or {}).get("league_id") or fixture["league_id"])
     a_league = await _league_doc((away or {}).get("league_id") or fixture["league_id"])
     return fixture_model_from(home, away, h_league, odds, with_distribution=True,
+                              books=books,
                               away_league=a_league)
 
 
@@ -5707,6 +5728,29 @@ async def _odds_for(fixture_id: str) -> Dict[str, float]:
     return {k: v["price"] for k, v in _merge_one(doc, feed).items()}
 
 
+async def _odds_and_books_for(fixture_id: str):
+    """One fixture's prices AND who quoted each fetched one.
+
+    `_odds_for` throws the names away — it returns prices alone, and every screen built on
+    `get_fixture_model` therefore printed a price with no source: thirty-four priced
+    markets on a fixture, nought with a bookmaker against them, while the streak board
+    beside it named every one. The streak board builds its rungs through
+    `fixture_price_ladder`, which has taken a `books` map for weeks; everything else comes
+    through `build_markets`, which had nowhere to put one.
+
+    Same two queries as `_odds_for`, so no screen pays for this. Kept as a separate
+    function rather than changing that one's return shape, because five callers read it
+    as a plain price map and a tuple would break every one of them.
+    """
+    doc, feed = await asyncio.gather(
+        db.odds.find_one({"fixture_id": fixture_id}, {"_id": 0}),
+        db.odds_feed.find_one({"fixture_id": fixture_id}, {"_id": 0}))
+    merged = _merge_one(doc, feed)
+    return ({k: v["price"] for k, v in merged.items()},
+            feed_book_names((feed or {}).get("books"),
+                            {k: v["source"] for k, v in merged.items()}))
+
+
 def _merge_one(manual: Optional[dict], feed: Optional[dict]) -> Dict[str, dict]:
     """One fixture's two documents -> per-key prices, each labelled with its source.
 
@@ -6427,8 +6471,8 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
     fx = await db.fixtures.find_one({"fixture_id": fixture_id}, {"_id": 0})
     if not fx:
         raise HTTPException(status_code=404, detail="Fixture not found")
-    odds = await _odds_for(fixture_id)
-    model = await get_fixture_model(fx, odds)
+    odds, books = await _odds_and_books_for(fixture_id)
+    model = await get_fixture_model(fx, odds, books)
     home = await db.teams.find_one({"team_id": fx["home_team_id"]}, {"_id": 0})
     away = await db.teams.find_one({"team_id": fx["away_team_id"]}, {"_id": 0})
 
@@ -7086,8 +7130,10 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
         home, away = teams.get(fx["home_team_id"]), teams.get(fx["away_team_id"])
         if not home or not away:
             continue
+        row_prices = priced.get(fx["fixture_id"]) or {}
         model = fixture_model_from(home, away, leagues.get(fx["league_id"], {}),
-                                   (priced.get(fx["fixture_id"]) or {}).get("odds") or {})
+                                   row_prices.get("odds") or {},
+                                   books=row_prices.get("feed_books") or {})
         hg = verified.venue_games(_src(home), True)
         ag = verified.venue_games(_src(away), False)
         for m in model.get("markets") or []:
@@ -7105,7 +7151,11 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
             row = verified.check(
                 {"subject": subject, "line": math.ceil(m["line"]) if m.get("line") else None,
                  "label": f"{math.ceil(m['line'])}+" if m.get("line") else m.get("label"),
-                 "price": book, "book_name": m.get("book_name"), "ev": ev,
+                 "price": book, "book_name": m.get("book_name"),
+                 # Whether this number came from the feed or was typed here. The card
+                 # shows "yours" rather than an empty slot, because "nobody quoted this"
+                 # and "this is the price you entered" are different facts.
+                 "typed": bool(m.get("typed")), "ev": ev,
                  "prob": m.get("prob"), "fair_odds": m.get("fair_odds"),
                  "market_key": m.get("key")},
                 a, b)

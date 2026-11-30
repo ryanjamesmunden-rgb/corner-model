@@ -826,7 +826,8 @@ def corner_distribution(lam: float, group: str, max_k: int = 30) -> List[dict]:
 
 def build_markets(lambdas: dict, odds: Dict[str, float],
                   home: Optional[dict] = None, away: Optional[dict] = None,
-                  books: Optional[Dict[str, str]] = None) -> List[dict]:
+                  books: Optional[Dict[str, str]] = None,
+                  better: Optional[Dict[str, float]] = None) -> List[dict]:
     """Every market this model can price for one fixture.
 
     THE OVERS COME FIRST AND UNCHANGED. Everything downstream — the value board's ladder,
@@ -853,6 +854,16 @@ def build_markets(lambdas: dict, odds: Dict[str, float],
     facts and only one of them is worth chasing a better price on.
     """
     books = books or {}
+    # WHERE THE FEED IS QUOTING MORE THAN THE PRICE ON THE ROW. merge_prices has worked
+    # this out since the day fetching landed — a hand-typed price wins and the feed's is
+    # kept beside it precisely so a screen can say a better one exists without switching
+    # to it behind your back — and nothing has ever read it.
+    #
+    # It matters because a typed price NEVER AGES. The staleness rule only drops fetched
+    # numbers, on the reasoning that a person chose theirs; so a price entered on Monday
+    # sits on the board all week suppressing a better one the feed found on Tuesday, and
+    # no screen says a word.
+    better = better or {}
     rows = []
     specs = [("total", "Total", lambdas["total"], TOTAL_LINES),
              ("home", "Home Team", lambdas["home"], TEAM_LINES),
@@ -870,6 +881,10 @@ def build_markets(lambdas: dict, odds: Dict[str, float],
                          "book_odds": book, "ev": ev,
                          "book_name": books.get(key) if book else None,
                          "typed": bool(book) and key not in books,
+                         # Only when it is actually bigger — the same number on both
+                         # sides is not news, and a nudge that fires on every row is one
+                         # nobody reads.
+                         "feed_price": better.get(key),
                          "tier": tier_for_ev(ev) if ev is not None else None})
     rows.extend(markets.build_extra_markets(
         lambdas, odds, team_ge=nb_ge, total_ge=poisson_ge, fair_odds=fair_odds,
@@ -882,7 +897,8 @@ def build_markets(lambdas: dict, odds: Dict[str, float],
 def fixture_model_from(home: dict, away: dict, league: dict, odds: Dict[str, float],
                        with_distribution: bool = False,
                        away_league: Optional[dict] = None,
-                       books: Optional[Dict[str, str]] = None) -> dict:
+                       books: Optional[Dict[str, str]] = None,
+                       better: Optional[Dict[str, float]] = None) -> dict:
     """The model for one fixture, from documents ALREADY LOADED.
 
     Split out so a screen that prices many fixtures at once can fetch its teams and
@@ -900,7 +916,8 @@ def fixture_model_from(home: dict, away: dict, league: dict, odds: Dict[str, flo
     lambdas = expected_lambdas(home, away, ls, lb,
                                away_league.get("avg_shots") or REF_SHOTS,
                                away_league.get("avg_blocked") or 0.0)
-    out = {"lambdas": lambdas, "markets": build_markets(lambdas, odds, home, away, books),
+    out = {"lambdas": lambdas,
+           "markets": build_markets(lambdas, odds, home, away, books, better),
            "confidence": confidence_for(home, away)}
     # OPT-IN, because it is ~60 rows per fixture and the boards price dozens at a time.
     # Only the single-fixture screens draw the curve, so only they ask for it.
@@ -915,7 +932,8 @@ async def _league_doc(league_id) -> dict:
 
 
 async def get_fixture_model(fixture: dict, odds: Dict[str, float],
-                            books: Optional[Dict[str, str]] = None) -> dict:
+                            books: Optional[Dict[str, str]] = None,
+                            better: Optional[Dict[str, float]] = None) -> dict:
     home = await db.teams.find_one({"team_id": fixture["home_team_id"]}, {"_id": 0})
     away = await db.teams.find_one({"team_id": fixture["away_team_id"]}, {"_id": 0})
     # EACH SIDE'S OWN LEAGUE, not the fixture's. They are the same for all 27 domestic
@@ -925,7 +943,7 @@ async def get_fixture_model(fixture: dict, odds: Dict[str, float],
     h_league = await _league_doc((home or {}).get("league_id") or fixture["league_id"])
     a_league = await _league_doc((away or {}).get("league_id") or fixture["league_id"])
     return fixture_model_from(home, away, h_league, odds, with_distribution=True,
-                              books=books,
+                              books=books, better=better,
                               away_league=a_league)
 
 
@@ -5748,7 +5766,8 @@ async def _odds_and_books_for(fixture_id: str):
     merged = _merge_one(doc, feed)
     return ({k: v["price"] for k, v in merged.items()},
             feed_book_names((feed or {}).get("books"),
-                            {k: v["source"] for k, v in merged.items()}))
+                            {k: v["source"] for k, v in merged.items()}),
+            {k: v["feed_price"] for k, v in merged.items() if v.get("feed_better")})
 
 
 def _merge_one(manual: Optional[dict], feed: Optional[dict]) -> Dict[str, dict]:
@@ -6471,8 +6490,8 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
     fx = await db.fixtures.find_one({"fixture_id": fixture_id}, {"_id": 0})
     if not fx:
         raise HTTPException(status_code=404, detail="Fixture not found")
-    odds, books = await _odds_and_books_for(fixture_id)
-    model = await get_fixture_model(fx, odds, books)
+    odds, books, better = await _odds_and_books_for(fixture_id)
+    model = await get_fixture_model(fx, odds, books, better)
     home = await db.teams.find_one({"team_id": fx["home_team_id"]}, {"_id": 0})
     away = await db.teams.find_one({"team_id": fx["away_team_id"]}, {"_id": 0})
 
@@ -7133,7 +7152,8 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
         row_prices = priced.get(fx["fixture_id"]) or {}
         model = fixture_model_from(home, away, leagues.get(fx["league_id"], {}),
                                    row_prices.get("odds") or {},
-                                   books=row_prices.get("feed_books") or {})
+                                   books=row_prices.get("feed_books") or {},
+                                   better=row_prices.get("feed_better") or {})
         hg = verified.venue_games(_src(home), True)
         ag = verified.venue_games(_src(away), False)
         for m in model.get("markets") or []:
@@ -7155,7 +7175,11 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
                  # Whether this number came from the feed or was typed here. The card
                  # shows "yours" rather than an empty slot, because "nobody quoted this"
                  # and "this is the price you entered" are different facts.
-                 "typed": bool(m.get("typed")), "ev": ev,
+                 "typed": bool(m.get("typed")),
+                 # A better number the feed is quoting on this exact market, when there
+                 # is one — a typed price never expires, so without this it suppresses
+                 # the feed's silently and forever.
+                 "feed_price": m.get("feed_price"), "ev": ev,
                  "prob": m.get("prob"), "fair_odds": m.get("fair_odds"),
                  "market_key": m.get("key")},
                 a, b)

@@ -539,6 +539,17 @@ export default function FixtureDetail() {
                                 yours
                               </span>
                             )}
+                            {/* A LONGER PRICE ON THE FEED. A typed price never ages, so
+                                without this it suppresses a better quote indefinitely
+                                and nothing says so. The EV on this row stays computed
+                                against the price you have — this reports, it does not
+                                reprice. */}
+                            {m.feed_price && (
+                              <span className="block text-[9px] text-tone-strong-fg font-sans leading-none mt-0.5"
+                                    title="The feed is quoting more than the price on this row">
+                                feed {m.feed_price.toFixed(2)}
+                              </span>
+                            )}
                           </>
                         )}
                       </td>
@@ -992,6 +1003,17 @@ function TotalCorners({ markets, home, away, homeName, awayName,
                               <span className="block text-[9px] text-muted-foreground/70 font-sans leading-none mt-0.5"
                                     title="You entered this price — the feed did not quote this market">
                                 yours
+                              </span>
+                            )}
+                            {/* A LONGER PRICE ON THE FEED. A typed price never ages, so
+                                without this it suppresses a better quote indefinitely
+                                and nothing says so. The EV on this row stays computed
+                                against the price you have — this reports, it does not
+                                reprice. */}
+                            {m.feed_price && (
+                              <span className="block text-[9px] text-tone-strong-fg font-sans leading-none mt-0.5"
+                                    title="The feed is quoting more than the price on this row">
+                                feed {m.feed_price.toFixed(2)}
                               </span>
                             )}
                           </>

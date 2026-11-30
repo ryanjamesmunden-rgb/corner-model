@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { rowOpenProps } from "@/lib/openFixture";
 import { useNavigate } from "react-router-dom";
 import { BadgePercent, ArrowRight, Info, ChevronDown } from "lucide-react";
 import { api, tierMeta } from "@/lib/api";
@@ -123,7 +124,7 @@ function Row({ r, muted = false, open, setOpen, navigate }) {
     <div data-testid="value-row" data-status={r.status || "ok"}
       className={`px-3 py-2.5 sm:px-4 sm:py-3 hover:bg-white/5 transition-colors ${muted ? "opacity-70" : ""}`}>
       <div className="flex items-start gap-3 cursor-pointer"
-        onClick={() => navigate(`/fixture/${r.fixture_id}`)}>
+        {...rowOpenProps(r.fixture_id, navigate)}>
         <div className="min-w-0 flex-1">
           <p className="font-sans font-medium text-sm truncate">
             {named

@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { rowOpenProps } from "@/lib/openFixture";
 import { useNavigate } from "react-router-dom";
 import { Trophy, ArrowRight } from "lucide-react";
 import { api } from "@/lib/api";
@@ -108,7 +109,7 @@ export default function BestTeams({ leagueId }) {
               <tr
                 key={r.team_id}
                 data-testid="best-team-row"
-                onClick={() => r.next_fixture && navigate(`/fixture/${r.next_fixture.fixture_id}`)}
+                {...rowOpenProps(r.next_fixture?.fixture_id, navigate)}
                 className={`border-b border-border/50 transition-colors duration-150 ${r.next_fixture ? "hover:bg-white/5 cursor-pointer" : ""}`}
                 style={{ borderLeft: i < 3 ? "2px solid #22D3EE" : "2px solid transparent" }}
               >

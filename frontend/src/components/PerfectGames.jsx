@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { rowOpenProps } from "@/lib/openFixture";
 import { useNavigate } from "react-router-dom";
 import { Crosshair, ArrowRight, Info } from "lucide-react";
 import { api } from "@/lib/api";
@@ -126,7 +127,7 @@ export default function PerfectGames() {
               return (
                 <tr key={`${r.team_id}-${nf.fixture_id}`} data-testid="perfect-row"
                   className={lockClass(r)}
-                  onClick={() => nf.fixture_id && navigate(`/fixture/${nf.fixture_id}`)}
+                  {...rowOpenProps(nf.fixture_id, navigate)}
                   className="border-b border-border/50 hover:bg-white/5 cursor-pointer transition-colors"
                   style={{ borderLeft: "2px solid #10B981" }}>
                   <td className="px-2 py-1.5 sm:px-4 sm:py-2.5 sticky left-0 bg-card z-10">

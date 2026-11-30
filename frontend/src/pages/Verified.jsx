@@ -17,6 +17,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ShieldCheck, ArrowRight } from "lucide-react";
 import { api } from "@/lib/api";
+import { rowLinkProps } from "@/lib/openFixture";
 
 const DAYS = [
   { v: 1, l: "Today" }, { v: 2, l: "2 days" }, { v: 3, l: "3 days" },
@@ -55,9 +56,13 @@ function Row({ r, navigate }) {
   const tone = r.passes === true ? "border-l-tone-strong"
     : r.passes === false ? "border-l-tone-under" : "border-l-border";
   return (
-    <div className={`border-l-2 ${tone} border-b border-border/50 px-3 py-2.5 cursor-pointer hover:bg-white/5 transition-colors`}
-         data-testid="verified-row"
-         onClick={() => r.fixture_id && navigate(`/fixture/${r.fixture_id}`)}>
+    // A REAL ANCHOR, not a div with a click handler. The href is what gives the row every
+    // native behaviour for nothing: ctrl-click and cmd-click for a new tab, middle-click,
+    // long-press on a phone, and the URL in the status bar on hover. Picking games off a
+    // board means keeping the board — see openFixture.js.
+    <a className={`block border-l-2 ${tone} border-b border-border/50 px-3 py-2.5 cursor-pointer hover:bg-white/5 transition-colors no-underline text-inherit`}
+       data-testid="verified-row"
+       {...rowLinkProps(r.fixture_id, navigate)}>
       <div className="flex items-baseline gap-2 flex-wrap">
         <span className="text-sm text-foreground font-medium">{r.about} {r.label}</span>
         <span className="font-mono-data text-sm text-foreground">{r.price?.toFixed(2)}</span>
@@ -66,6 +71,16 @@ function Row({ r, navigate }) {
             what the feed quoted, so a number nobody offered is never attributed to one.
             Saying "yours" rather than leaving the slot empty is the difference between
             "nobody has this" and "this is the number you typed last week". */}
+        {/* A LONGER PRICE ON THE FEED, when there is one. A typed price never expires,
+            so without this it sits here suppressing a better quote indefinitely and the
+            board says nothing. The EV above is still computed against the price you
+            actually have — the nudge reports, it does not reprice. */}
+        {r.feed_price && (
+          <span className="text-[10px] text-tone-strong-fg"
+                title="The feed is quoting more than the price on this row">
+            feed {r.feed_price.toFixed(2)}
+          </span>
+        )}
         {!r.book_name && r.typed && (
           <span className="text-[10px] text-muted-foreground/70"
                 title="You entered this price — the feed did not quote this market">yours</span>
@@ -105,7 +120,7 @@ function Row({ r, navigate }) {
           </span> in the other {r.blowout.other_games}.
         </p>
       )}
-    </div>
+    </a>
   );
 }
 

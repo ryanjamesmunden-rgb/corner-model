@@ -6068,6 +6068,13 @@ def team_discipline(team: dict) -> Optional[dict]:
             "reds": sum(m.get("red_cards_for") or 0 for m in rows)}
 
 
+#: The tag every card and referee row carries. The fixture panel shows this whole family
+#: only on a game that looks like a card game — see cardGate.js for the rule and why.
+#: Tagged here rather than listed there so adding a sixth card row cannot quietly slip
+#: past the gate and back onto every fixture.
+CARD_FAMILY = "cards"
+
+
 def h2h_cards(team: dict, opp_name: str) -> Optional[dict]:
     """What happened last time these two met, card-wise.
 
@@ -6099,7 +6106,8 @@ def _card_factors(team, opp, venue, team_name, opp_name, league_teams=None) -> L
     if climate is None and disc is None:
         # No card history at all yet. Say what is missing rather than dropping the topic:
         # a sending-off is still the biggest in-play swing there is.
-        out.append({"key": "red_card", "kind": "watch", "title": "A red card either way",
+        out.append({"key": "red_card", "kind": "watch", "family": CARD_FAMILY,
+                    "title": "A red card either way",
                     "detail": f"A sending-off for {opp_name} is the best thing that can happen "
                               f"to a corners-over — ten men defend deeper and concede more. One "
                               f"for {team_name} is the worst. No card history collected yet, so "
@@ -6111,7 +6119,12 @@ def _card_factors(team, opp, venue, team_name, opp_name, league_teams=None) -> L
     if climate:
         share = climate["red_share"] * 100
         out.append({
-            "key": "card_climate", "kind": "watch", "title": "Cards in this league",
+            "key": "card_climate", "kind": "watch", "family": CARD_FAMILY,
+            "title": "Cards in this league",
+            # WHAT THE GATE READS. The panel shows this family only on a game that looks
+            # like a card game, and it must decide that from numbers rather than by
+            # pattern-matching the sentence below.
+            "cards_per_match": climate["cards_per_match"],
             "detail": (f"{climate['cards_per_match']:.1f} cards a match, and a red in "
                        f"{share:.0f}% of them. "
                        + ("Sendings-off are common enough here to be worth watching."
@@ -6139,6 +6152,11 @@ def _card_factors(team, opp, venue, team_name, opp_name, league_teams=None) -> L
         out.append({
             "key": f"discipline_{'team' if mine else 'opp'}",
             "kind": (label if hot else "watch"),
+            "family": CARD_FAMILY,
+            # `hot` is the measured bit: this side fouls enough above the league rate to
+            # be worth a line. The kind already encodes it, but only by being something
+            # other than "watch", which is a fact about rendering rather than about cards.
+            "hot": bool(hot),
             "title": f"{who} and the referee",
             # The two sides get different sentences on purpose. When both fire — which is
             # exactly the card game worth flagging — one shared line reads as boilerplate
@@ -6161,7 +6179,9 @@ def _card_factors(team, opp, venue, team_name, opp_name, league_teams=None) -> L
     if h:
         when = str(h["date"] or "")[:10]
         out.append({
-            "key": "h2h_cards", "kind": "watch", "title": "Last time these two met",
+            "key": "h2h_cards", "kind": "watch", "family": CARD_FAMILY,
+            "title": "Last time these two met",
+            "cards": h["cards"], "reds": h["reds"], "meetings": h["meetings"],
             "detail": (f"{h['cards']} card{'' if h['cards'] == 1 else 's'}"
                        + (f" and {h['reds']} sending{'' if h['reds'] == 1 else 's'}-off"
                           if h["reds"] else "")
@@ -6177,6 +6197,7 @@ def _card_factors(team, opp, venue, team_name, opp_name, league_teams=None) -> L
         out.append({
             "key": "red_card",
             "kind": "risk" if disc["reds"] else "boost",
+            "family": CARD_FAMILY, "reds": disc["reds"],
             "title": f"{team_name} sendings-off",
             "detail": (f"{disc['reds']} in their last {disc['games']} games. "
                        if disc["reds"] else

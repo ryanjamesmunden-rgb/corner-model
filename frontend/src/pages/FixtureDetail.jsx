@@ -16,6 +16,8 @@ import { canRecord, extFor, recordStoryVideo } from "@/lib/storyVideo";
 import { FORM_GAMES, formLabel, formRun } from "@/lib/formRun";
 import { anglePanel } from "@/lib/angleFactors";
 import { lineChoices, resolveLine } from "@/lib/lineChoices";
+import { hitsByState, missBreakdown, stateVerdict } from "@/lib/missReasons";
+import { hiddenCardCount, visibleFactors } from "@/lib/cardGate";
 import {
   flipStates, goalRates, matchLambdas, outcomes, scoreGrid, stateChances, topScorelines,
 } from "@/lib/matchSim";
@@ -2462,7 +2464,11 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
     fhFor: venueRates?.fhGf ?? null, fhAgainst: venueRates?.fhGa ?? null,
     currentSeason: team?.current_season, teamName: name,
     oppName: key === "home" ? fixture.away_name : fixture.home_name,
-  }, factors[key] || []);
+  // CARDS AND REFEREES ONLY ON A GAME THAT LOOKS LIKE A CARD GAME. Four of the
+  // eight rows on an ordinary fixture were about discipline, and they fire on every
+  // game — so on most fixtures they pushed the measured rows about goals and corners
+  // off a phone screen. cardGate.js holds the rule and the reasons.
+  }, visibleFactors(factors[key] || []));
 
   // A CARD THAT VANISHES UNDER YOUR FINGER IS A TRAP. Before the picker this returned null
   // whenever the one chosen line had nothing to say, which was fine because there was no
@@ -2470,6 +2476,17 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
   // take the picker away with it and leave the reader no way to return to a rung that had
   // something. So the card survives as long as there is a rung to pick, and the empty state
   // is said in words instead.
+  // THE RECORD AT THE CHOSEN RUNG, SPLIT TWO WAYS. A bare "6+ in 7 of 12" says nothing
+  // about the five, and read properly the five are usually the same two or three games
+  // over and over — a side three up that stopped chasing, a side pinned in its own half,
+  // a game where nothing happened for anybody. Those repeat at very different rates, and
+  // the second split says which of them this fixture is likely to become.
+  const breakdown = missBreakdown(games, line);
+  const byState = hitsByState(games, line);
+  const verdict = stateVerdict(byState, breakdown && breakdown.n
+    ? breakdown.hits / breakdown.n : null, htStates);
+
+  const hidden = hiddenCardCount(factors[key] || []);
   const empty = !panel.for.length && !panel.against.length;
   if (empty && choices.length < 2) return null;
 
@@ -2561,6 +2578,76 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
         </div>
       )}
 
+      {/* WHAT THE RECORD AT THIS RUNG IS MADE OF. Sits under the picker and above the two
+          columns, because it moves with the rung and the columns argue about it. */}
+      {breakdown && (
+        <div className="px-4 py-3 border-b border-border" data-testid="miss-reasons">
+          <div className="flex items-baseline gap-2 flex-wrap">
+            <span className="font-mono-data text-sm text-foreground">
+              {breakdown.hits}/{breakdown.n}
+            </span>
+            <span className="text-[11px] text-muted-foreground">
+              landed at {line}+ in the games shown above
+            </span>
+          </div>
+
+          {/* THE MISSES, NAMED. A reason that repeats every week and one that needed a
+              3-0 are different risks, and the count is the only way to tell them apart. */}
+          {breakdown.reasons.length > 0 && (
+            <ul className="mt-2 flex flex-col gap-1">
+              {/* ONLY THE LEADING REASON IS EXPLAINED. Five reasons with a sentence each
+                  ran to eleven lines on a phone and pushed the two columns — the actual
+                  argument — off the bottom of the screen. The counts carry the finding;
+                  the sentence is worth one slot, and it goes to the one that happened
+                  most. The rest keep their labels, which are written to stand alone. */}
+              {breakdown.reasons.map((r, i) => (
+                <li key={r.key} className="text-[11px] text-muted-foreground leading-snug"
+                    data-testid={`miss-${r.key}`}>
+                  <span className="font-mono-data text-foreground">{r.n}</span>
+                  {" "}<span className="text-foreground">{r.label}</span>
+                  {i === 0 && <>{" — "}{r.blurb}</>}
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {/* AND THE SPLIT THAT BEARS ON THIS GAME. The panel already projects the chance
+              of each half-time state; beside it, a record by state stops being trivia. */}
+          {byState && (
+            <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1" data-testid="by-state">
+              {byState.map((s) => (
+                <span key={s.state} className="text-[11px] text-muted-foreground"
+                      data-testid={`state-${s.state}`}>
+                  <span className="uppercase tracking-wider text-[10px]">
+                    {s.state === "trailing" ? "behind" : s.state === "leading" ? "ahead" : "level"}
+                  </span>{" "}
+                  {/* n: 0 prints a dash, never 0% — "they have never been behind at the
+                      break" and "they never score from behind" must not render alike. */}
+                  <span className="font-mono-data text-foreground">
+                    {s.n ? `${s.hits}/${s.n}` : "–"}
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {verdict && (
+            <p className="mt-2 text-[11px] leading-relaxed" data-testid="state-verdict">
+              <span className={verdict.direction === "better"
+                ? "text-tone-strong-fg" : "text-tone-under-fg"}>
+                {Math.round(verdict.chance * 100)}% to be{" "}
+                {verdict.state === "trailing" ? "behind"
+                  : verdict.state === "leading" ? "ahead" : "level"} at the break
+              </span>
+              <span className="text-muted-foreground">
+                {" "}— and they have landed {line}+ in {verdict.hits} of {verdict.n} from
+                there, {verdict.direction} than their record overall.
+              </span>
+            </p>
+          )}
+        </div>
+      )}
+
       {empty ? (
         <p className="px-4 py-3.5 text-xs text-muted-foreground" data-testid="land-empty">
           Nothing either way at {line}+ — the record, the defence and the projection are all
@@ -2582,6 +2669,15 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
       <p className="px-4 pb-3 text-[11px] text-muted-foreground">
         Reasons, not a verdict — they are not weighed against each other, because an ordering
         of this evidence was measured and did not rank.
+        {/* NOTHING DISAPPEARS WITHOUT SAYING SO. The cards rows are held back on a normal
+            fixture, and a panel that quietly drops evidence is making a judgement in
+            secret — the same reasoning the angle-thread job states for its long rungs. */}
+        {hidden > 0 && (
+          <span data-testid="cards-hidden">
+            {" "}{hidden} card and referee {hidden === 1 ? "row is" : "rows are"} held back:
+            neither side's discipline, nor their last meeting, says this is a card game.
+          </span>
+        )}
       </p>
     </section>
   );

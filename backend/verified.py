@@ -44,15 +44,56 @@ def _num(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
+#: The two shapes a played match arrives in, and which field means what.
+#:
+#: THE BUG THIS EXISTS TO FIX, caught in production on the first real call. A match
+#: document in the database stores `corners_for` / `corners_against`; the API's `recent`
+#: serializer renames them to `won` / `conceded` before they reach a browser. This module
+#: was written against the second shape — the tests use it, and so did the offline run
+#: over downloaded fixture payloads — and then fed the first. Every lookup missed, every
+#: record came back 0/0, and the whole card rendered as "thin" with sixty rows on it: not
+#: an error, not an empty screen, just a verification that silently verified nothing.
+#:
+#: Accepting both is right rather than merely convenient. The same check has to run
+#: server-side off raw documents and client-side off serialized ones, and a module that
+#: only reads one of them is a module with a silent half.
+_FIELDS = (("won", "corners_for"), ("conceded", "corners_against"),
+           ("gf", "goals_for"), ("ga", "goals_against"))
+
+
+def normalise(m: dict) -> dict:
+    """One played match in the shape this module reads, from either store.
+
+    `total` is derived when it is absent rather than required: the serializer computes it
+    and the raw document does not carry it at all, so a match-total check against raw
+    documents would find nothing without this.
+    """
+    if not isinstance(m, dict):
+        return {}
+    out = {"home": m.get("home")}
+    for canon, raw in _FIELDS:
+        v = m.get(canon)
+        out[canon] = _num(v) if v is not None else _num(m.get(raw))
+    total = _num(m.get("total"))
+    if total is None and out["won"] is not None and out["conceded"] is not None:
+        total = out["won"] + out["conceded"]
+    out["total"] = total
+    return out
+
+
 def venue_games(matches: List[dict], is_home: bool) -> List[dict]:
-    """A side's games at the venue it is about to play at.
+    """A side's games at the venue it is about to play at, in one shape.
 
     The whole check is venue-split because the price is: a team's home corner record and
     its away one are different quantities, and the board, the ladder and the chart all
     split them already. A pooled record here would disagree with every other number on
     the screen about which games it means.
+
+    Normalising HERE rather than at each call site is deliberate: this is the single door
+    every game comes through, so a caller cannot forget and get a silently empty record.
     """
-    return [m for m in (matches or []) if m.get("home") is is_home]
+    return [normalise(m) for m in (matches or [])
+            if bool(m.get("home")) is bool(is_home)]
 
 
 def record_at(games: List[dict], line, key: str = "won") -> Optional[Dict]:

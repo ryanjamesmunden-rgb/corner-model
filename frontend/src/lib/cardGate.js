@@ -50,6 +50,17 @@ export const isCardFactor = (f) =>
 /** Cards in the last meeting at or above this, and the fixture has previous. */
 export const H2H_CARD_BAR = 5;
 
+/**
+ * Sendings-off in a side's recent run before that counts as a card side.
+ *
+ * TWO, NOT ONE, AND THE SERVER SAYS WHY. The red_card row's own words are "too few either
+ * way to turn into a rate — this is the count, not a claim about how likely the next one
+ * is", and it is marked `risk` on any red at all. Gating on one therefore opened the whole
+ * family on a side with a single red in fifteen games, on the strength of a number the row
+ * itself disclaims. Caught on Oviedo v Celta de Vigo II, where exactly that happened.
+ */
+export const RED_RUN_BAR = 2;
+
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
 /**
@@ -71,7 +82,7 @@ export function cardGameSignal(factors = []) {
     if (f.key === "h2h_cards") {
       return (num(f.cards) ?? 0) >= H2H_CARD_BAR || (num(f.reds) ?? 0) >= 1;
     }
-    if (f.key === "red_card") return (num(f.reds) ?? 0) >= 1;
+    if (f.key === "red_card") return (num(f.reds) ?? 0) >= RED_RUN_BAR;
     // card_climate is league-wide and so cannot speak to this fixture — see the note at
     // the top. It is shown once the gate is open and never opens it.
     return false;

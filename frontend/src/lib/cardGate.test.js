@@ -12,7 +12,8 @@
  * about it. That is why the server tags a family and this gates on the tag.
  */
 import {
-  CARD_FAMILY, H2H_CARD_BAR, cardGameSignal, hiddenCardCount, isCardFactor, visibleFactors,
+  CARD_FAMILY, H2H_CARD_BAR, RED_RUN_BAR, cardGameSignal, hiddenCardCount, isCardFactor,
+  visibleFactors,
 } from "./cardGate";
 
 const card = (key, over = {}) =>
@@ -86,8 +87,12 @@ describe("a fixture that really is a card game", () => {
     expect(cardGameSignal([card("h2h_cards", { cards: 1, reds: 1 })])).toBe(true);
   });
 
-  test("a side that has actually been sent off opens it", () => {
-    expect(cardGameSignal([card("red_card", { reds: 1, kind: "risk" })])).toBe(true);
+  test("a side sent off repeatedly opens it — ONE RED DOES NOT", () => {
+    // Seen on Oviedo v Celta de Vigo II: one red in fifteen games opened the whole family,
+    // on the strength of a number whose own row reads "too few either way to turn into a
+    // rate". The server marks any red at all as `risk`, so the count has to be read.
+    expect(cardGameSignal([card("red_card", { reds: RED_RUN_BAR, kind: "risk" })])).toBe(true);
+    expect(cardGameSignal([card("red_card", { reds: 1, kind: "risk" })])).toBe(false);
     expect(cardGameSignal([card("red_card", { reds: 0, kind: "boost" })])).toBe(false);
   });
 

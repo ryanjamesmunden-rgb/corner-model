@@ -81,6 +81,33 @@ const fmtDate = (d) => (d ? new Date(d).toLocaleDateString(undefined, { month: "
 // ONE LINE, AND IT MUST STAY ONE LINE. The point of the change is density: the rows were
 // four lines tall and about eleven fit on a screen. Anything that wraps here puts that
 // straight back, so the opponent truncates and nothing else is allowed to grow.
+/**
+ * The last five, as corner counts rather than dots.
+ *
+ * NUMBERS, NOT A WIN/LOSS SHAPE, and the extra width is the point. "4 4 11 5 7" says the
+ * run is lumpy and one blowout is carrying it; five green dots say nothing a hit rate has
+ * not already said. The desktop column prints the same counts for the same reason — this
+ * is that column shrunk, not a different idea.
+ *
+ * IT RIDES ON THE NAME LINE, which was empty to the right of the flag. Putting it on a
+ * line of its own would take every row from two lines to three and cut what fits on a
+ * screenshot by a third, which is the one thing this panel is not allowed to cost.
+ */
+function MobileForm({ recent }) {
+  const games = (recent || []).slice(0, 5);
+  if (!games.length) return null;
+  const tone = { win: "text-emerald-400", void: "text-zinc-400", loss: "text-red-400/80" };
+  return (
+    <span className="md:hidden shrink-0 ml-auto flex items-center gap-1 font-mono-data text-[10px]"
+          data-testid="streak-mobile-form"
+          title="Corners in the last five, newest first">
+      {games.map((m, i) => (
+        <span key={i} className={tone[m.result] || tone.loss}>{m.corners}</span>
+      ))}
+    </span>
+  );
+}
+
 function MobileLine({ row, isUnder, wire, solid }) {
   const rungs = ladderOf(row);
   const best = bestRung(row);
@@ -88,6 +115,11 @@ function MobileLine({ row, isUnder, wire, solid }) {
   // which bet the row is offering.
   const show = best || rungs[0] || null;
   const nf = row.next_fixture;
+  // THE EDGE IS THE SHOWN RUNG'S, NOT THE ROW'S. row.projection.ev belongs to the line the
+  // RUN is on, and the price beside it is the rung ABOVE that — so reading the row's edge
+  // here would print one bet's number against another bet's price, which is the mismatch
+  // isOwnRung already exists to stop one level down.
+  const ev = show?.ev;
   return (
     <div className="md:hidden flex items-center gap-1.5 text-[11px] font-sans whitespace-nowrap overflow-hidden"
          data-testid="streak-mobile-line">
@@ -100,16 +132,43 @@ function MobileLine({ row, isUnder, wire, solid }) {
         </span>
       )}
       {nf && (
+        // THE ONLY THING ALLOWED TO SHRINK. Everything else on this line is a number that
+        // means nothing truncated; an opponent reading "Peterboro…" still reads.
         <span className="text-muted-foreground truncate min-w-0">
           {nf.is_home ? "v" : "@"} {nf.opponent}
         </span>
       )}
       {show && (
-        <span className={`shrink-0 ml-auto font-mono-data ${best ? "text-emerald-400 font-semibold" : "text-foreground"}`}>
-          {show.label}{" "}
-          {/* A dash, never a zero: "no price yet" and "priced at nothing" must not look
-              the same on the one column a phone reader gets. */}
-          {show.book === null ? <span className="text-muted-foreground">—</span> : show.book.toFixed(2)}
+        <span className="shrink-0 ml-auto flex items-baseline gap-1 font-mono-data">
+          <span className={best ? "text-emerald-400 font-semibold" : "text-foreground"}>
+            {show.label}{" "}
+            {/* A dash, never a zero: "no price yet" and "priced at nothing" must not look
+                the same on the one column a phone reader gets. */}
+            {show.book === null ? <span className="text-muted-foreground">—</span> : show.book.toFixed(2)}
+          </span>
+          {/* THE MODEL'S PRICE, next to the book's, because an edge is a comparison and a
+              reader cannot check one half of it. Muted and smaller: it is the reference,
+              not the number being offered.
+              ON AN UNPRICED RUNG IT CARRIES THE WORD "fair", and that is not decoration.
+              Dropped in bare it rendered as "5+ — 1.59", where the dash says no bookmaker
+              quotes this and the number beside it reads as the one that does — which is
+              the exact confusion the dash above exists to prevent, reintroduced one span
+              to the right. Seen on a phone screenshot, not in a test. */}
+          {show.fair != null && (
+            <span className="text-[10px] text-muted-foreground/70"
+                  title={show.book === null
+                    ? "No bookmaker price yet — this is the model's own"
+                    : "The model's own price"}>
+              {show.book === null ? `fair ${show.fair.toFixed(2)}` : show.fair.toFixed(2)}
+            </span>
+          )}
+          {ev != null && (
+            <span className={`text-[10px] ${ev >= 5 ? "text-emerald-400"
+              : ev >= 0 ? "text-amber-400" : "text-red-400/80"}`}
+              title={`Edge over the book's price at ${show.label}`}>
+              {ev > 0 ? "+" : ""}{ev.toFixed(0)}%
+            </span>
+          )}
         </span>
       )}
     </div>
@@ -443,6 +502,10 @@ export default function StreakFinder({ leagueId }) {
                           title={r.league_name}>
                       {withFlag(r.league_id, "")}
                     </span>
+                    {/* The last five, in the space to the right of the flag that was
+                        empty — see MobileForm for why it goes here and not on a line of
+                        its own. */}
+                    <MobileForm recent={r.recent} />
                   </div>
                   <div className="hidden md:flex items-center gap-1 text-[10px] text-muted-foreground uppercase tracking-wider font-sans">
                     <span className="truncate">{withFlag(r.league_id, r.league_name)}</span>

@@ -36,6 +36,7 @@ on:
           - state_bias      # where the model is wrong, by half-time game state
           - chase_predictor # can that bias be predicted BEFORE kick-off (free)
           - chase_filter    # does the value board's chase-spot / avoid label pick better spots (free)
+          - verified_window # should Verified read 10 venue games or 20 (free)
           - goal_scores     # SPENDS CREDITS — fill half-time scores, needed by state_bias
           - chase_board     # does the chase board's ranking find underrated spots
           - calibration     # is the printed probability honest — ledger, then replay
@@ -199,6 +200,7 @@ jobs:
               chase_board) SCRIPT="measure_chase_board" ;;
               chase_predictor) SCRIPT="measure_chase_predictor" ;;
               chase_filter) SCRIPT="measure_chase_filter" ;;
+              verified_window) SCRIPT="measure_verified_window" ;;
               calibration) SCRIPT="measure_calibration" ;;
               calibration_table) SCRIPT="calibration_report" ;;
               settlement_audit) SCRIPT="audit_settlement" ;;

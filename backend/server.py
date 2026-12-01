@@ -4082,6 +4082,7 @@ TOOL_SCRIPTS = {"backfill_shots": "backfill_shots.py", "measure_features": "meas
                 # Whether game_state's verdict (chase spot / avoid) picks better spots,
                 # replayed walk-forward through the same function the value board calls.
                 "measure_chase_filter": "measure_chase_filter.py",
+                "measure_verified_window": "measure_verified_window.py",
                 "measure_mismatch_board": "measure_mismatch_board.py",
                 "night_results": "night_results.py",
                 "measure_calibration": "measure_calibration.py",
@@ -4127,6 +4128,10 @@ TOOL_COOLDOWN = {"backfill_shots": 600, "measure_features": 120,
                  # One pass over fixture_stats with a 40-game history per team; the
                  # answer only moves when the sync adds finished games.
                  "measure_chase_filter": 120,
+                 # Same shape as chase_filter: one pass over fixture_stats with a 20-game
+                 # venue history per team, and the answer only moves when the sync adds
+                 # finished games.
+                 "measure_verified_window": 120,
                  # One window query and two name lookups; the answer only moves
                  # when a game finishes and the sync catches up.
                  "night_results": 120,
@@ -4188,6 +4193,12 @@ MEASURE_MODES = {
     # walk-forward with a random control; until it separates, the board shows the label
     # and does not sort on it.
     "chase_filter": ("measure_chase_filter", [], False),
+    # SHOULD THE VERIFIED CARD READ 10 VENUE GAMES OR 20. `_src` hands it `real_matches`
+    # (20 games, so ~10 a venue) while the fixture page's own panels read `history_matches`
+    # (40, so ~20), and the two flip verdicts on real rows. Walk-forward, both windows
+    # scored on an IDENTICAL population so the comparison is of the window and not of which
+    # teams each one happened to admit, with a shuffle control.
+    "verified_window": ("measure_verified_window", [], False),
     # IS THE PRINTED PROBABILITY HONEST. Distinct from `chase_board` above, which asks
     # whether the ORDER finds better spots; this asks whether the NUMBER is true. It
     # scores the published ledger against the model_prob frozen into each pick before

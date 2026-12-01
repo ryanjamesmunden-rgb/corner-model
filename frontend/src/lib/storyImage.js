@@ -4248,6 +4248,183 @@ export const renderStatCard = (canvas, {
 };
 
 /**
+ * The daily fact as a 9:16 clip, with the number counting up to itself.
+ *
+ * WHY THIS EXISTS BESIDE renderStatCard. That draws the same fact as a 1920×1080 still for
+ * a timeline, where the whole rectangle is on screen at once and a hero that is simply
+ * there reads fine. A reel is held full-screen and scrolled past in well under a second,
+ * and the thing that stops a thumb is MOVEMENT ON THE NUMBER — so the hero arrives by
+ * counting rather than by already having arrived. Same card data, same denominators,
+ * different medium. Neither reads the other, for the reason oddityCards gives about not
+ * parsing English back into numbers.
+ *
+ * THE COUNT-UP IS ONLY FOR A HERO THAT IS ONE NUMBER, and several of these are not:
+ * `perfect` is "15/15", `futility` is a pair like "6.8 : 0.6", `venue` can be a gap written
+ * with a sign. Counting the first number of a pair would animate one side of a comparison
+ * while the other sat still, which reads as a bug rather than as emphasis — so anything
+ * that is not a bare number reveals instead. Both paths are pinned in the tests.
+ *
+ * IT COUNTS TO THE STRING, NOT TO THE PARSED FLOAT. The hero arrives as text that
+ * oddityCards already formatted — "8.4", "21", "1.9" — and the decimal places are part of
+ * that decision. Counting a float and re-formatting it here would be a second opinion
+ * about precision, and the one time the two disagree the clip shows "8" for a card whose
+ * caption says "8.4". So the digits are read off the string and put back the same way.
+ *
+ * EVERY BEAT LANDS BEFORE PROGRESS REACHES 1. render_story pins progress at 1 through the
+ * hold frames, so the last second of the clip is the finished card — which is also the
+ * frame people screenshot, so the denominator and the site have to be on it rather than
+ * still animating in.
+ */
+export const renderStatReel = (canvas, {
+  card = null, site = "thecornermodel.com", brand = "THE CORNER MODEL",
+  kicker = "", progress = 1,
+} = {}) => {
+  if (!card || !card.hero) return false;
+  const P = clamp01(progress);
+  canvas.width = STORY_W;
+  canvas.height = STORY_H;
+  const ctx = canvas.getContext("2d");
+  const M = 88;
+  const W = STORY_W - M * 2;
+  const CX = STORY_W / 2;
+  const accent = card.tone === "solid" ? C.solid
+    : card.tone === "dim" ? C.muted : C.primary;
+
+  /** How far through a beat that runs `from`→`to` we are, eased. */
+  const at = (from, to) => ease((P - from) / Math.max(0.0001, to - from));
+
+  ctx.fillStyle = C.bg;
+  ctx.fillRect(0, 0, STORY_W, STORY_H);
+  // The wash grows with the hero rather than sitting at full strength from frame one, so
+  // the card lights up as the number lands instead of being lit before there is anything
+  // on it.
+  const lit = at(0.12, 0.62);
+  const wash = ctx.createRadialGradient(CX, 760, 120, CX, 760, 1180);
+  wash.addColorStop(0, `${accent}${Math.round(lit * 38).toString(16).padStart(2, "0")}`);
+  wash.addColorStop(1, `${accent}00`);
+  ctx.fillStyle = wash;
+  ctx.fillRect(0, 0, STORY_W, STORY_H);
+
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "center";
+
+  // --- the brand, immediately. A clip whose first frames are blank reads as a buffer.
+  ctx.globalAlpha = at(0, 0.1);
+  ctx.fillStyle = accent;
+  ctx.font = `700 26px ${FONT_HEAD}`;
+  ctx.letterSpacing = "7px";
+  brandLock(ctx, brand, CX, 150);
+  ctx.letterSpacing = "0px";
+
+  // --- the kicker: what KIND of fact this is ("ON THE SITE TODAY"), not the fact itself.
+  if (kicker) {
+    ctx.globalAlpha = at(0.04, 0.16);
+    ctx.fillStyle = C.muted;
+    ctx.font = `600 28px ${FONT_HEAD}`;
+    ctx.letterSpacing = "4px";
+    ctx.fillText(String(kicker).toUpperCase(), CX, 238);
+    ctx.letterSpacing = "0px";
+  }
+
+  // --- the claim, above the number. A reader who stops for one line stops for this one,
+  // and the figure alone never says what it is a record of.
+  ctx.globalAlpha = at(0.06, 0.24);
+  ctx.fillStyle = C.text;
+  ctx.font = fitFont(ctx, card.headline || "", {
+    size: 66, max: W, weight: 600, family: FONT_HEAD, min: 38,
+  });
+  const headLines = wrapText(ctx, card.headline || "", W).slice(0, 2);
+  headLines.forEach((line, i) => {
+    ctx.fillText(line, CX, 430 + i * 78 - (headLines.length - 1) * 39);
+  });
+
+  // --- THE HERO. One bare number counts; anything else reveals.
+  const heroText = String(card.hero);
+  const bare = /^-?\d+(?:\.\d+)?$/.test(heroText);
+  let shown = heroText;
+  if (bare) {
+    const target = Number(heroText);
+    const dp = (heroText.split(".")[1] || "").length;
+    // Counts from a tenth of the way up rather than from zero: the first frames of a
+    // count that starts at 0.0 are a number nobody can read as the one they are waiting
+    // for, and on a 4.2-second clip they are most of the frames a scroller sees.
+    const from = target * 0.1;
+    shown = (from + (target - from) * at(0.12, 0.62)).toFixed(dp);
+  }
+  ctx.globalAlpha = bare ? at(0.1, 0.2) : at(0.18, 0.5);
+  ctx.fillStyle = accent;
+  // 84% OF THE COLUMN. fitFont shrinks only until the text clears `max`, so a nine-glyph
+  // hero like "6.8 : 0.6" otherwise renders wall to wall and reads as a number that
+  // outgrew the card. Measured on the FINAL string, never the counting one, or the hero
+  // would resize itself mid-count as digits arrive.
+  ctx.font = fitFont(ctx, heroText, {
+    size: 330, max: W * 0.84, weight: 600, family: FONT_DATA, min: 120,
+  });
+  ctx.fillText(shown, CX, 790);
+
+  // --- the unit, then a rule. The rule is what stops the detail reading as a second unit.
+  ctx.globalAlpha = at(0.5, 0.66);
+  ctx.fillStyle = C.muted;
+  ctx.font = fitFont(ctx, card.unit || "", {
+    size: 54, max: W, weight: 500, family: FONT_BODY, min: 30,
+  });
+  ctx.fillText(card.unit || "", CX, 1000);
+
+  ctx.globalAlpha = at(0.56, 0.7);
+  ctx.fillStyle = C.border;
+  ctx.fillRect(CX - 190, 1086, 380, 2);
+
+  // --- the supporting line, which is where the named clubs live.
+  ctx.globalAlpha = at(0.62, 0.8);
+  ctx.fillStyle = C.text;
+  ctx.font = fitFont(ctx, card.detail || "", {
+    size: 46, max: W, weight: 500, family: FONT_BODY, min: 28,
+  });
+  const detailLines = wrapText(ctx, card.detail || "", W).slice(0, 3);
+  detailLines.forEach((line, i) => {
+    ctx.fillText(line, CX, 1190 + i * 62);
+  });
+  // WHERE THE DETAIL ACTUALLY ENDED, because it is one to three lines depending on the
+  // fact. Pinning the denominator to a fixed y left a hand's width of dead space under a
+  // one-line detail and collided with a three-line one — and the collision is silent on a
+  // canvas, so the clip ships with the two overlapping.
+  const afterDetail = 1190 + Math.max(0, detailLines.length - 1) * 62;
+
+  // --- THE DENOMINATOR, LAST AND ALWAYS. "Nobody has a higher floor" is a claim about a
+  // population, and a clip that drops the population makes a bigger claim than the post it
+  // came from — the one way these could be worse than the text they replace.
+  const line = (card.meta || []).filter(Boolean).join("   ·   ");
+  if (line) {
+    ctx.globalAlpha = at(0.74, 0.9);
+    ctx.fillStyle = C.muted;
+    ctx.font = fitFont(ctx, line, {
+      size: 34, max: W, weight: 500, family: FONT_BODY, min: 22,
+    });
+    wrapText(ctx, line, W).slice(0, 2).forEach((l, i) => {
+      ctx.fillText(l, CX, afterDetail + 104 + i * 46);
+    });
+  }
+
+  // --- a backward-looking footer. These are records of games already played, and saying so
+  // on the frame is what keeps a clip with no price on it from reading as a tip. Same rule
+  // oddityPosts enforces in prose; stated here because a picture travels without its
+  // caption.
+  ctx.globalAlpha = at(0.8, 0.95);
+  ctx.fillStyle = C.muted;
+  ctx.font = `500 30px ${FONT_BODY}`;
+  ctx.fillText("Games already played. No selection, no price.", CX, STORY_H - 268);
+
+  ctx.globalAlpha = at(0.84, 1);
+  ctx.fillStyle = accent;
+  ctx.font = `600 38px ${FONT_HEAD}`;
+  ctx.fillText(site, CX, STORY_H - 186);
+
+  ctx.globalAlpha = 1;
+  ctx.textAlign = "left";
+  return true;
+};
+
+/**
  * The weekend's EV+ calls as one clip — the forward-looking twin of renderResultsReel.
  *
  * THE STRUCTURAL DIFFERENCE IS THAT THERE IS NO TALLY. A results reel earns a number at

@@ -5,7 +5,7 @@
  * back (tools/render_story.mjs). What CAN be pinned here is the maths the drawing rests
  * on, and a number that is wrong on a published graphic is wrong everywhere it was shared.
  */
-import { recentRate } from "./storyImage.js";
+import { recentRate, renderStatReel } from "./storyImage.js";
 
 
 describe("the wide card's recency pills", () => {
@@ -33,5 +33,84 @@ describe("the wide card's recency pills", () => {
   test("nonsense in, null out", () => {
     expect(recentRate(null, 4, 5)).toBeNull();
     expect(recentRate([1, 2, 3], 4, 0)).toBeNull();
+  });
+});
+
+
+// ---------------------------------------------------------------------------------------
+// The daily fact reel.
+//
+// Drawing is checked by rendering (tools/render_story.mjs --kind fact), as everything else
+// in this file is. What is pinned here is the ONE piece of arithmetic the drawing rests on
+// — whether the hero counts or reveals — because getting it wrong is silent: a card whose
+// hero is "15/15" would animate to "15" and then snap, and nobody reviewing a 4-second
+// clip catches the frame where it did that.
+describe("renderStatReel's hero", () => {
+  /** A canvas that records what was drawn instead of drawing it. */
+  const spyCanvas = () => {
+    const drawn = [];
+    const ctx = {
+      drawn,
+      fillStyle: "", font: "", textAlign: "", textBaseline: "", letterSpacing: "",
+      globalAlpha: 1,
+      fillRect: () => {},
+      fillText: (t) => drawn.push(String(t)),
+      measureText: (t) => ({ width: String(t).length * 18 }),
+      createRadialGradient: () => ({ addColorStop: () => {} }),
+      createLinearGradient: () => ({ addColorStop: () => {} }),
+      beginPath: () => {}, arc: () => {}, fill: () => {}, moveTo: () => {},
+      lineTo: () => {}, stroke: () => {}, closePath: () => {}, save: () => {},
+      restore: () => {}, translate: () => {}, rotate: () => {}, scale: () => {},
+    };
+    return { width: 0, height: 0, getContext: () => ctx, _ctx: ctx };
+  };
+
+  const draw = (card, progress) => {
+    const c = spyCanvas();
+    const ok = renderStatReel(c, { card, progress });
+    return { ok, drawn: c._ctx.drawn };
+  };
+
+  const haul = { hero: "8.7", unit: "corners a game", headline: "More than anyone",
+                 detail: "Heracles", meta: ["17 games"], tone: "solid" };
+
+  test("a bare number counts UP to itself and arrives exactly", () => {
+    const mid = draw(haul, 0.35).drawn;
+    const end = draw(haul, 1).drawn;
+    // The final frame carries the real figure; a mid frame carries a smaller one.
+    expect(end).toContain("8.7");
+    expect(mid).not.toContain("8.7");
+    const counting = mid.find((t) => /^\d+\.\d$/.test(t));
+    expect(Number(counting)).toBeGreaterThan(0);
+    expect(Number(counting)).toBeLessThan(8.7);
+  });
+
+  test("it keeps the decimal places the card chose, never its own", () => {
+    // "21" must not count through "18.4" — the caption says 21 and the clip has to agree.
+    const mid = draw({ ...haul, hero: "21" }, 0.4).drawn;
+    expect(mid.some((t) => /^\d+$/.test(t) && t !== "21")).toBe(true);
+    expect(mid.some((t) => /^\d+\.\d/.test(t))).toBe(false);
+  });
+
+  test("a hero that is NOT one number reveals whole, never half-counted", () => {
+    // Counting "15/15" or "6.8 : 0.6" would animate one side of a comparison while the
+    // other sat still, which reads as a rendering fault rather than as emphasis.
+    for (const hero of ["15/15", "6.8 : 0.6", "+2.4"]) {
+      for (const p of [0.2, 0.35, 0.6, 1]) {
+        const { drawn } = draw({ ...haul, hero }, p);
+        expect(drawn.filter((t) => t === hero).length).toBe(1);
+      }
+    }
+  });
+
+  test("the denominator is on the finished frame", () => {
+    // A clip that drops the population makes a bigger claim than the post it came from,
+    // and the last frame is the one people screenshot.
+    expect(draw(haul, 1).drawn).toContain("17 games");
+  });
+
+  test("no card is false, not a blank clip", () => {
+    expect(draw(null, 1).ok).toBe(false);
+    expect(draw({ hero: "" }, 1).ok).toBe(false);
   });
 });

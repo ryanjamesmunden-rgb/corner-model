@@ -62,12 +62,16 @@ const KINDS = {
   // The monthly record as a 9:16 clip, for Instagram. Animated because a reel is held
   // full-screen: the months arrive one at a time and the headline figure counts up.
   months: "renderMonthsReel",
+  // The daily fact as a 9:16 clip — the same card data as `stat`, counting up. `stat` is
+  // the 16:9 still for a timeline and this is the reel; both are kept because they are
+  // different crops for different places, not two attempts at one thing.
+  fact: "renderStatReel",
 };
 // WHICH KINDS ANIMATE. The fixture story draws a curve that can grow; the two reels step
 // through picks one at a time, which is the case where the SEQUENCE is the content rather
 // than decoration. The slate and the cards are tables, and a table that assembles itself
 // is motion for its own sake.
-const ANIMATES = ["fixture", "results", "tips", "angle", "months"].includes(KIND);
+const ANIMATES = ["fixture", "results", "tips", "angle", "months", "fact"].includes(KIND);
 // With --video, the same drawing is rendered frame by frame and encoded instead of
 // snapshotted. Timings match recordStoryVideo's defaults so the automated clip and the one
 // the Share button makes are the same length and the same pace.

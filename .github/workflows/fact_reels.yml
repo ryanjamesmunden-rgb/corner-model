@@ -1,0 +1,199 @@
+# Several facts a day, each as its own clip.
+#
+# THIS ONE IS ALLOWED A CRON, and the two other reels are not — which is a difference worth
+# writing down rather than looking like an inconsistency. results_reel and tips_reel are
+# dispatch-only because a week with nothing settled, or a weekend with no prices, still
+# produces a technically valid clip, and the honest output then is no post — a judgement a
+# schedule cannot make. The facts are not like that. /api/oddities answers questions about
+# games ALREADY PLAYED over the whole database, so there is something true to say on any
+# day the sync has run, and tools/fact_reels.mjs exits 3 when there genuinely is not. The
+# schedule is safe precisely because the skip is in the tool.
+#
+# IT BUILDS AND DOES NOT SEND. A clip cannot be unposted, so `send` is an input that
+# defaults to false: the scheduled run renders the day's clips, writes every caption into
+# the run summary and leaves the files as artifacts, where they can be watched before
+# anyone decides to post them. Same rule results_reel follows for the same reason.
+#
+# WHY SEVERAL CLIPS RATHER THAN ONE LONGER ONE. The facts are of genuinely different shapes
+# — a ceiling nobody has cleared, a leaky defence, a second-tier side out-cornering a top
+# flight — and oddityPosts.js exists because stringing those together as one post flattens
+# them into "the same sentence with the number moved". Three short clips posted through the
+# day read as an account that keeps finding things; one clip of three facts reads as a list.
+name: The day in facts
+
+on:
+  schedule:
+    # 08:41 UTC. Off the hour because most schedules run at :00 and queue behind each
+    # other, and outside 14:00–17:00 UTC, which is the 6–9am Pacific window where runs get
+    # delayed. Early enough that the clips are in hand before the day's games.
+    - cron: "41 8 * * *"
+  workflow_dispatch:
+    inputs:
+      max:
+        description: "How many clips (blank = 3)"
+        required: false
+        default: "3"
+        type: string
+      kicker:
+        description: "Small line above the headline (blank = ON THE SITE TODAY)"
+        required: false
+        default: ""
+        type: string
+      send:
+        description: "Also post them to Telegram"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: corner-fact-reels
+
+permissions:
+  contents: read
+
+jobs:
+  facts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Wake the backend
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+        run: |
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$BACKEND/api/" || true)
+            echo "attempt $i: HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 15
+          done
+
+      - name: Pick the day's facts
+        id: pick
+        env:
+          BACKEND_URL: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+          SITE_URL: ${{ vars.SITE_URL || 'https://thecornermodel.com' }}
+        run: |
+          set -- --max "${{ inputs.max || '3' }}"
+          [ -n "${{ inputs.kicker }}" ] && set -- "$@" --kicker "${{ inputs.kicker }}"
+          # EXIT 3 IS "NOTHING TO SAY", NOT A BREAK. The tool uses it when the survey finds
+          # nothing that clears its own sample bar — early in a season that is the expected
+          # answer, and a red run would train everyone to ignore this workflow.
+          set +e
+          node tools/fact_reels.mjs "$@" --manifest facts.json --args-dir .fact_args >/dev/null
+          rc=$?
+          set -e
+          if [ "$rc" = "3" ]; then
+            echo "count=0" >> "$GITHUB_OUTPUT"
+            echo "::notice::the survey found nothing that clears its sample bar — no clips"
+            echo "## No facts today" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          [ "$rc" = "0" ] || exit "$rc"
+          n=$(python3 -c "import json;print(len(json.load(open('facts.json'))))")
+          echo "count=$n" >> "$GITHUB_OUTPUT"
+
+          # THE CAPTIONS, IN THE RUN. The clips are only watchable after a download, and on
+          # a build-only run — which is every scheduled run — the claims would otherwise be
+          # readable nowhere. This is also where they get checked before anyone posts them.
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          print("## The day in facts\n")
+          for m in json.load(open("facts.json")):
+              print(f"### {m['n']}. {m['headline']} — {m['hero']}")
+              print(f"`{m['key']}`\n")
+              print("```")
+              print(m["caption"])
+              print("```\n")
+          PY
+
+      - name: Draw them
+        id: draw
+        if: steps.pick.outputs.count != '0'
+        # A STILL IS MOST OF THE VALUE AND NONE OF THE ENCODING RISK, so a clip that fails
+        # to encode falls back to its final frame rather than costing the post. Per fact,
+        # not per run: one bad encode must not take the other two down with it.
+        run: |
+          can=$(bash tools/install_render.sh | tail -1)
+          echo "renderer: $can"
+          if [ "$can" = "none" ]; then
+            echo "::warning::no renderer available — captions only"
+            echo "made=0" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          mkdir -p out
+          made=0
+          for n in $(python3 -c "import json;print(' '.join(str(m['n']) for m in json.load(open('facts.json'))))"); do
+            args=".fact_args/fact_${n}.json"
+            if command -v ffmpeg >/dev/null 2>&1 \
+               && node tools/render_story.mjs --kind fact --args "$args" \
+                       --video "out/fact_${n}.mp4" --duration 4600 --hold 1400; then
+              echo "fact $n: video"
+              made=$((made + 1))
+            elif node tools/render_story.mjs --kind fact --args "$args" --out "out/fact_${n}.png"; then
+              echo "::warning::fact $n — could not encode; keeping the final frame"
+              made=$((made + 1))
+            else
+              echo "::warning::fact $n — the render failed; caption only"
+            fi
+          done
+          echo "made=$made" >> "$GITHUB_OUTPUT"
+
+      - name: Keep them
+        if: steps.draw.outputs.made != '0' && steps.draw.outputs.made != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: fact-reels
+          path: |
+            out/
+            facts.json
+          retention-days: 14
+
+      - name: Send them
+        if: steps.pick.outputs.count != '0' && inputs.send && env.TG_TOKEN != ''
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_FREE_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          # ONE AT A TIME, WITH A GAP. Three clips arriving in the same second is the thing
+          # that makes a channel look automated; a minute between them is the difference
+          # between a feed and a dump. Telegram also rate-limits bursts of media to a chat.
+          python3 - <<'PY' > plan.json
+          import json
+          print(json.dumps(json.load(open("facts.json"))))
+          PY
+          n_total=$(python3 -c "import json;print(len(json.load(open('plan.json'))))")
+          i=0
+          for n in $(python3 -c "import json;print(' '.join(str(m['n']) for m in json.load(open('plan.json'))))"); do
+            i=$((i + 1))
+            python3 - "$n" <<'PY' > caption.txt
+          import json, sys
+          want = int(sys.argv[1])
+          for m in json.load(open("plan.json")):
+              if m["n"] == want:
+                  sys.stdout.write(m["caption"]); break
+          PY
+            FILE=""
+            [ -s "out/fact_${n}.mp4" ] && FILE="out/fact_${n}.mp4" && METHOD=sendVideo && FIELD=video
+            [ -z "$FILE" ] && [ -s "out/fact_${n}.png" ] && FILE="out/fact_${n}.png" \
+              && METHOD=sendPhoto && FIELD=photo
+            if [ -n "$FILE" ]; then
+              # A caption over 1024 bytes is refused with the media attached, so it goes as
+              # its own message after. These run well under that; the guard is here because
+              # a fact naming three clubs and two leagues can get long.
+              set -- -F "chat_id=$TG_CHAT" -F "$FIELD=@$FILE"
+              if [ "$(wc -c < caption.txt)" -le 1024 ]; then
+                set -- "$@" -F "caption=$(cat caption.txt)"
+              fi
+              code=$(curl -s -o tg.json -w '%{http_code}' --max-time 180 \
+                -X POST "https://api.telegram.org/bot$TG_TOKEN/$METHOD" "$@" || true)
+              echo "fact $n: $METHOD HTTP $code"
+              [ "$code" = "200" ] || { echo "::warning::fact $n failed to send"; head -c 300 tg.json || true; }
+            else
+              echo "::warning::fact $n has no file — skipping"
+            fi
+            [ "$i" -lt "$n_total" ] && sleep 60
+          done

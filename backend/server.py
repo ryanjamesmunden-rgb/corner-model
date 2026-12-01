@@ -34,6 +34,7 @@ import log_redact
 import record_view
 import calibration
 import combined
+import banker
 import markets
 import price_review
 import week_card
@@ -4082,6 +4083,7 @@ TOOL_SCRIPTS = {"backfill_shots": "backfill_shots.py", "measure_features": "meas
                 # Whether game_state's verdict (chase spot / avoid) picks better spots,
                 # replayed walk-forward through the same function the value board calls.
                 "measure_chase_filter": "measure_chase_filter.py",
+                "measure_verified_window": "measure_verified_window.py",
                 "measure_mismatch_board": "measure_mismatch_board.py",
                 "night_results": "night_results.py",
                 "measure_calibration": "measure_calibration.py",
@@ -4127,6 +4129,10 @@ TOOL_COOLDOWN = {"backfill_shots": 600, "measure_features": 120,
                  # One pass over fixture_stats with a 40-game history per team; the
                  # answer only moves when the sync adds finished games.
                  "measure_chase_filter": 120,
+                 # Same shape as chase_filter: one pass over fixture_stats with a 20-game
+                 # venue history per team, and the answer only moves when the sync adds
+                 # finished games.
+                 "measure_verified_window": 120,
                  # One window query and two name lookups; the answer only moves
                  # when a game finishes and the sync catches up.
                  "night_results": 120,
@@ -4188,6 +4194,12 @@ MEASURE_MODES = {
     # walk-forward with a random control; until it separates, the board shows the label
     # and does not sort on it.
     "chase_filter": ("measure_chase_filter", [], False),
+    # SHOULD THE VERIFIED CARD READ 10 VENUE GAMES OR 20. `_src` hands it `real_matches`
+    # (20 games, so ~10 a venue) while the fixture page's own panels read `history_matches`
+    # (40, so ~20), and the two flip verdicts on real rows. Walk-forward, both windows
+    # scored on an IDENTICAL population so the comparison is of the window and not of which
+    # teams each one happened to admit, with a shuffle control.
+    "verified_window": ("measure_verified_window", [], False),
     # IS THE PRINTED PROBABILITY HONEST. Distinct from `chase_board` above, which asks
     # whether the ORDER finds better spots; this asks whether the NUMBER is true. It
     # scores the published ledger against the model_prob frozen into each pick before
@@ -7207,6 +7219,42 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
             "failing": sum(1 for r in out if r.get("passes") is False),
             "unknown": sum(1 for r in out if r.get("passes") is None),
             "fixtures": len(live), "within_days": within, "min_ev": min_ev}
+
+
+@api_router.get("/banker")
+async def banker_of_the_day(within_days: int = 1, min_ev: float = 5.0,
+                            min_odds: float = banker.MIN_ODDS,
+                            max_odds: float = banker.MAX_ODDS,
+                            user: dict = Depends(get_current_user)):
+    """The bet of the day: two corner angles paired, at a price worth opening the site for.
+
+    BUILT OFF /verified RATHER THAN OFF THE PRICES, which is the whole design. The value
+    board would hand this the biggest edges, and the biggest edges are where the model is
+    most wrong — measured on the live board, pairing the two largest produced a +118%
+    double off Peterborough 6+ at 2.40, the row verified.py was written to reject. Pairing
+    multiplies a mistake instead of diversifying it, so the legs come from the screen that
+    ranks on counts of played games and the pairing never looks at EV at all. See banker.py
+    for the four rules and what each one is there to stop.
+
+    PUBLIC ON PURPOSE, where /verified is not. This is the shop window: one pair, both
+    records printed beside it, and the page carries its own settled count underneath. A
+    reader who cannot check the claim has been given an advert.
+
+    Returns `{"banker": null}` on a day no two qualifying legs sit in the band, which is a
+    real answer. A bet of the day that always exists is a tip sheet with a schedule.
+    """
+    card = await verified_card(within_days=max(1, min(within_days, 3)), min_ev=min_ev,
+                               include_fails=False, user=user)
+    pick = banker.build(card.get("rows") or [], min_odds=min_odds, max_odds=max_odds)
+    return {
+        "banker": pick,
+        # SAID EVEN WHEN THERE IS NO PICK, because "nothing qualified" and "nothing was
+        # priced" are different facts and a blank panel cannot tell them apart.
+        "eligible_legs": len(banker.eligible(card.get("rows") or [])),
+        "checked": card.get("checked", 0),
+        "within_days": max(1, min(within_days, 3)),
+        "band": [min_odds, max_odds],
+    }
 
 
 @api_router.get("/tools/value-explain")

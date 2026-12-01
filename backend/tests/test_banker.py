@@ -131,3 +131,53 @@ class TestWhatItReports:
             assert l["record"] == 75.0
             assert len(l["sides"]) == 2
             assert l["price"] and l["margin"]
+
+
+class TestSettlingThePair:
+    """A double settled the way a bookmaker settles one, not a simplification of it."""
+
+    def r(self, result, price=1.75):
+        return {"result": result, "price": price}
+
+    def test_both_legs_win(self):
+        out = banker.settle([self.r("win", 1.77), self.r("win", 1.75)])
+        assert out["result"] == "win"
+        assert out["returns"] == 3.1          # 1.77 * 1.75
+
+    def test_A_LOST_LEG_SETTLES_IT_NOW_even_with_the_other_still_to_play(self):
+        # Waiting would leave a dead bet in `pending` and flatter every rate computed
+        # over settled rows — the slow version of counting the survivors.
+        out = banker.settle([self.r("loss"), self.r("pending")])
+        assert out["result"] == "loss" and out["returns"] == 0.0
+
+    def test_a_void_leg_reduces_it_to_a_single_AT_THE_SURVIVOR_S_PRICE(self):
+        # The flattering bug would be paying the full 3.10 here. Nobody received that.
+        out = banker.settle([self.r("void", 1.77), self.r("win", 1.75)])
+        assert out["result"] == "win"
+        assert out["returns"] == 1.75
+        assert out["voided"] == 1
+
+    def test_a_void_leg_does_not_rescue_a_losing_one(self):
+        out = banker.settle([self.r("void"), self.r("loss")])
+        assert out["result"] == "loss" and out["returns"] == 0.0
+
+    def test_both_void_returns_the_stake(self):
+        out = banker.settle([self.r("void"), self.r("void")])
+        assert out["result"] == "void"
+        assert out["returns"] == 1.0          # stake back, not 0.0 and not the odds
+
+    def test_a_void_plus_a_pending_is_still_pending(self):
+        assert banker.settle([self.r("void"), self.r("pending")])["result"] == "pending"
+
+    def test_one_win_and_one_pending_is_pending(self):
+        out = banker.settle([self.r("win"), self.r("pending")])
+        assert out["result"] == "pending" and out["returns"] is None
+
+    def test_a_WIN_WITH_NO_PRICE_reports_no_return_rather_than_inventing_one(self):
+        # This is the only record in the repo carrying units; a made-up price here is a
+        # made-up number in it.
+        out = banker.settle([self.r("win", None), self.r("win", 1.75)])
+        assert out["result"] == "win" and out["returns"] is None
+
+    def test_nothing_to_settle_is_pending(self):
+        assert banker.settle([])["result"] == "pending"

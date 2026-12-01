@@ -153,6 +153,7 @@ def _leg(r: dict) -> dict:
         "sides": r.get("sides") or [],
         "home_name": r.get("home_name"),
         "away_name": r.get("away_name"),
+        "league_id": r.get("league_id"),
         "league_name": r.get("league_name"),
         "kickoff": r.get("kickoff"),
         "market_key": r.get("market_key"),
@@ -160,4 +161,67 @@ def _leg(r: dict) -> dict:
         # and so the page can link each leg to the fixture it came off.
         "subject": r.get("subject"),
         "line": r.get("line"),
+        # WHICH SIDE'S CORNERS ACTUALLY SETTLE THIS, which `subject` alone cannot say.
+        # "opponent" means the away team's own corners, so a frozen leg needs the ids to
+        # know whose played matches to look in — see banker_snapshot_entry.
+        "group": r.get("group"),
+        "home_team_id": r.get("home_team_id"),
+        "away_team_id": r.get("away_team_id"),
     }
+
+
+# ----------------------------- settling the pair -----------------------------
+
+#: The words a leg settles on. Spelled to match server.py's settle_streak_leg and
+#: _grade_entries exactly — a double graded in a different vocabulary from its own legs
+#: is a bug that only shows up in the record, weeks later.
+WIN, LOSS, VOID, PENDING = "win", "loss", "void", "pending"
+
+
+def settle(legs: List[dict]) -> Dict:
+    """One pair, settled from its legs. Returns the result and what the stake returned.
+
+    THE RULES ARE THE BOOKMAKER'S, NOT A SIMPLIFICATION OF THEM, because the record has to
+    match what actually happened to somebody's money:
+
+    A LOST LEG SETTLES THE DOUBLE IMMEDIATELY, even with the other game still to kick off.
+    Waiting for the second leg would leave yesterday's dead bet sitting in `pending` and
+    quietly flatter every rate computed over settled rows — the slow version of counting
+    the survivors, which is the failure streakResultShare already guards against.
+
+    A VOID LEG REDUCES THE DOUBLE TO A SINGLE on the leg that is left, at that leg's own
+    price. This is the rule that would be easiest to get wrong in the flattering direction:
+    scoring a void pair as a win at the full combined odds would report a return nobody
+    received. A corner line voids when the provider filed no count for the game.
+
+    BOTH LEGS VOID IS A VOID, returning the stake — 1.0, not 0.0 and not the odds.
+
+    `returns` is what one unit came back as, so profit is `returns - 1` on a settled pair
+    and the caller never has to re-derive it from the result word and the price.
+    """
+    rows = list(legs or [])
+    if not rows:
+        return {"result": PENDING, "returns": None, "legs": 0}
+
+    results = [r.get("result") for r in rows]
+    if LOSS in results:
+        return {"result": LOSS, "returns": 0.0, "legs": len(rows)}
+
+    alive = [r for r in rows if r.get("result") != VOID]
+    if not alive:
+        return {"result": VOID, "returns": 1.0, "legs": len(rows), "voided": len(rows)}
+    if any(r.get("result") != WIN for r in alive):
+        return {"result": PENDING, "returns": None, "legs": len(rows)}
+
+    returns = 1.0
+    for r in alive:
+        price = _num(r.get("price"))
+        # A WINNING LEG WITH NO STORED PRICE CANNOT BE PAID OUT, and inventing one would
+        # put a made-up number into the only record that carries units. The result stands;
+        # the return is unknown and says so.
+        if price is None or price <= 1:
+            return {"result": WIN, "returns": None, "legs": len(rows),
+                    "voided": len(rows) - len(alive)}
+        returns *= price
+    return {"result": WIN, "returns": round(returns, 2), "legs": len(rows),
+            "voided": len(rows) - len(alive)}

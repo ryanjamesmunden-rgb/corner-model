@@ -32,6 +32,10 @@ logger = logging.getLogger(__name__)
 
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "").strip()
 STRIPE_PRICE_ID = os.environ.get("STRIPE_PRICE_ID", "").strip()
+#: The weekly price, OPTIONAL. Unset means the site offers monthly only, which is what it
+#: did before this existed and what it must keep doing rather than breaking checkout — a
+#: missing weekly price is a plan nobody can choose, never a 503 on the plan that works.
+STRIPE_PRICE_ID_WEEKLY = os.environ.get("STRIPE_PRICE_ID_WEEKLY", "").strip()
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "").strip()
 # Where Stripe sends people back to. The frontend origin, not the API's.
 SITE_URL = os.environ.get("SITE_URL", "").strip().rstrip("/")
@@ -63,8 +67,49 @@ MEMBER_SOURCE_CODE = "code"
 MEMBER_SOURCE_LEGACY = "legacy"
 
 
+#: The plans a visitor can start, and the environment variable each one's price lives in.
+#:
+#: MONTHLY IS THE DEFAULT AND THE FALLBACK, in that order. Every caller that names no plan
+#: gets monthly, which is what the single-price version of this module did, so nothing that
+#: predates weekly has to know weekly exists.
+PLAN_MONTHLY, PLAN_WEEKLY = "monthly", "weekly"
+
+
+def price_for(plan: Optional[str] = None) -> str:
+    """The Stripe price id for a plan, or "" when that plan is not configured.
+
+    AN UNKNOWN PLAN FALLS BACK TO MONTHLY RATHER THAN RAISING, because this is reached from
+    a query parameter a browser supplies. A visitor who arrives with `?plan=anual` should
+    see the subscription they came for, not a 400 — and `available_plans` is what the page
+    uses to decide which buttons exist, so a bad value can only come from somebody editing
+    the URL.
+    """
+    if plan == PLAN_WEEKLY:
+        return STRIPE_PRICE_ID_WEEKLY
+    return STRIPE_PRICE_ID
+
+
+def available_plans() -> list:
+    """Which plans actually have a price behind them, monthly first.
+
+    The join page builds its buttons from this, so a weekly price that has not been set up
+    in Stripe shows no weekly button — rather than a button that 503s when pressed.
+    """
+    out = []
+    if STRIPE_PRICE_ID:
+        out.append(PLAN_MONTHLY)
+    if STRIPE_PRICE_ID_WEEKLY:
+        out.append(PLAN_WEEKLY)
+    return out
+
+
 def _present() -> bool:
-    """Both variables filled in. Says nothing about whether the values are any good."""
+    """Both variables filled in. Says nothing about whether the values are any good.
+
+    THE WEEKLY PRICE IS NOT PART OF THIS. Checkout is configured when the monthly plan can
+    run; weekly is an addition to a working setup, and making it a condition here would
+    mean that setting STRIPE_PRICE_ID_WEEKLY to a typo takes the whole join page down.
+    """
     return bool(STRIPE_SECRET_KEY and STRIPE_PRICE_ID)
 
 
@@ -299,6 +344,49 @@ def check() -> dict:
                         f"{'live' if out['price']['livemode'] else 'test'} price — they "
                         "must match")
         return out
+
+    # THE WEEKLY PRICE, CHECKED THE SAME WAY, because without it the only way to find out
+    # whether STRIPE_PRICE_ID_WEEKLY is right is to put a real card into checkout. It is
+    # set by hand from a dashboard that shows test and live ids in the same format, so the
+    # two mistakes worth catching are a test id against a live key and an id pasted from
+    # the wrong product.
+    #
+    # IT NEVER SETS `error`, AND THAT IS THE POINT. A broken weekly price must not make
+    # this endpoint report the whole billing setup as broken — monthly still works, and
+    # `configured()` deliberately ignores weekly for the same reason. Its own verdict goes
+    # in its own key, where a reader looking for it finds it and a reader checking whether
+    # checkout works at all is not misled.
+    if STRIPE_PRICE_ID_WEEKLY:
+        weekly = {"id_set": True}
+        try:
+            wp = _as_dict(stripe.Price.retrieve(STRIPE_PRICE_ID_WEEKLY))
+        except Exception as e:
+            weekly.update(valid=False, error=f"Stripe does not have that price: {e}")
+        else:
+            wr = wp.get("recurring") or {}
+            weekly.update(
+                valid=True,
+                amount=_money(wp.get("unit_amount"), wp.get("currency")),
+                interval=wr.get("interval") or "one-off",
+                active=bool(wp.get("active", True)),
+                livemode=bool(wp.get("livemode")),
+            )
+            if out["key"]["mode"] and weekly["livemode"] != (out["key"]["mode"] == "live"):
+                weekly["error"] = (
+                    f"the key is in {out['key']['mode']} mode but the weekly price is a "
+                    f"{'live' if weekly['livemode'] else 'test'} price — they must match")
+            elif weekly["interval"] != "week":
+                # A MONTHLY ID PASTED INTO THE WEEKLY SLOT charges £20 a month to somebody
+                # who pressed a button saying £7 a week, and nothing else here would
+                # notice: the id is real, the price is active, the modes agree.
+                weekly["error"] = (f"this price bills every {weekly['interval']}, not "
+                                   "weekly — it looks like the monthly id")
+            elif not weekly["active"]:
+                weekly["error"] = "this price is archived in Stripe and cannot be sold"
+        out["weekly"] = weekly
+    else:
+        out["weekly"] = {"id_set": False,
+                         "note": "STRIPE_PRICE_ID_WEEKLY is not set — monthly only"}
     if not out["price"]["active"]:
         out["error"] = "that price is archived in Stripe — checkout cannot use it"
         return out
@@ -356,8 +444,21 @@ def checkout_error_message(exc: Exception) -> str:
             "Please try again in a few minutes.")
 
 
-def trial_days_for(user: dict, prior_subscription: Optional[bool] = None) -> int:
+def trial_days_for(user: dict, prior_subscription: Optional[bool] = None,
+                   plan: Optional[str] = None) -> int:
     """How many free days THIS account gets. Zero once they have subscribed before.
+
+    THE WEEKLY PLAN GETS NO TRIAL, and the arithmetic is the whole reason: a seven-day
+    trial on a weekly subscription is the entire first billing period. Somebody takes the
+    week, reads the card, and leaves before a charge is ever attempted — so the plan would
+    cost money to sell and collect none, which is not a trial, it is a giveaway with a
+    payment form attached. On a monthly subscription the same seven days is a quarter of
+    one period and the offer works as intended.
+
+    REFUSED HERE RATHER THAN BY NOT OFFERING IT. The join page already decides what to
+    PROMISE from this same function, so the promise and the charge cannot disagree — which
+    is the failure offerStillStands exists to catch, and the one way this change could
+    have made the page worse.
 
     ONE TRIAL PER CUSTOMER, and the thing that changed is what proves it.
 
@@ -375,6 +476,8 @@ def trial_days_for(user: dict, prior_subscription: Optional[bool] = None) -> int
     account that predates all of this still means what it used to.
     """
     if not TRIAL_DAYS:
+        return 0
+    if plan == PLAN_WEEKLY:
         return 0
     if prior_subscription is None:
         prior_subscription = bool((user or {}).get("had_subscription")
@@ -510,7 +613,8 @@ def is_active(status: Optional[str]) -> bool:
     return status in ACTIVE_STATUSES
 
 
-def create_checkout_session(user: dict, customer_id: str, trial_days: int = 0) -> str:
+def create_checkout_session(user: dict, customer_id: str, trial_days: int = 0,
+                            plan: Optional[str] = None) -> str:
     """A Checkout Session tied to THIS account, and the reason sign-in comes first.
 
     `client_reference_id` carries our user id through Stripe and back on the webhook,
@@ -524,9 +628,13 @@ def create_checkout_session(user: dict, customer_id: str, trial_days: int = 0) -
     disagreeing. `customer_email` is gone with them: it was how Stripe minted a second
     customer for an account whose webhook never landed.
     """
+    # THE PLAN IS RESOLVED TO A PRICE HERE, and an unconfigured one falls back to monthly
+    # rather than sending Stripe an empty `price` — which answers "No such price: ''", a
+    # 502 the visitor reads as the site being broken. See price_for.
+    price_id = price_for(plan) or STRIPE_PRICE_ID
     session = _stripe().checkout.Session.create(
         mode="subscription",
-        line_items=[{"price": STRIPE_PRICE_ID, "quantity": 1}],
+        line_items=[{"price": price_id, "quantity": 1}],
         client_reference_id=user["user_id"],
         customer=customer_id,
         success_url=f"{SITE_URL}/account?checkout=success",
@@ -535,7 +643,12 @@ def create_checkout_session(user: dict, customer_id: str, trial_days: int = 0) -
         # So a cancellation made in the portal reaches us even if the customer never
         # returns to the site.
         subscription_data={
-            "metadata": {"user_id": user["user_id"]},
+            # THE PLAN IS WRITTEN DOWN WITH THE SUBSCRIPTION. Stripe knows the price, but
+            # "which plan did this person take" becomes a lookup through the price
+            # catalogue months later when somebody asks why a renewal is weekly. Recording
+            # the word costs nothing and answers it from the subscription itself.
+            "metadata": {"user_id": user["user_id"],
+                         "plan": plan or PLAN_MONTHLY},
             # Omitted entirely rather than sent as 0, because Stripe rejects
             # trial_period_days=0.
             **({"trial_period_days": trial_days} if trial_days else {}),

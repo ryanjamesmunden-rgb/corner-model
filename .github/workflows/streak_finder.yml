@@ -1,0 +1,175 @@
+# The streak finder, drafted every day.
+#
+# WHY A WORKFLOW OF ITS OWN RATHER THAN A LINE IN THE ROTATION. social_draft.yml asks
+# postPlan.js what each weekday is for — picks on Monday, the game of the day most days,
+# the streak board on Wednesday, silence on Thursday — and that rotation exists so the
+# channel does not post the same shape of thing every morning. The finder is the opposite
+# case: it IS the same shape every morning, deliberately, because it is a leaderboard and a
+# leaderboard is only worth following if it turns up. Putting it in the rotation would mean
+# arguing with the rotation's whole reason for existing, so it gets its own schedule and
+# leaves that file alone.
+#
+# IT DRAFTS AND DOES NOT POST. Everything else here follows the same rule for the same
+# reason: a post cannot be unposted, and the run summary is where the rows can be read
+# before anyone decides they are worth publishing. The finder is also the one board whose
+# rows age — a side that kicks off at lunchtime is no longer a prediction by the evening —
+# so a human seeing the draft before it goes out is doing real work, not ceremony.
+#
+# THE ROWS ARE ALREADY IN THE RIGHT SHAPE. streakFinder.js builds the exact line that went
+# out on 1 December: flag, line, team, run as a fraction, the model's price, the kick-off.
+# Nothing here reformats it, so what this drafts and what the site's own tooling produces
+# cannot drift apart.
+name: Streak finder
+
+on:
+  schedule:
+    # 10:37 UTC. Early enough that the rows are still predictions for most of the day's
+    # games, and an hour clear of social_draft's 11:00 so the two are not competing for a
+    # runner or for attention. Off the hour because most schedules land on :00 and queue.
+    - cron: "37 10 * * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "How far ahead to look (blank = the finder's own window)"
+        required: false
+        default: ""
+        type: string
+      max:
+        description: "Most rows (blank = the finder's own cap)"
+        required: false
+        default: ""
+        type: string
+      send:
+        # BUILDING A POST AND PUBLISHING ONE ARE DIFFERENT ACTS. Off by default so a
+        # manual run can be read before anyone commits to it; the scheduled run is
+        # governed by AUTO_POST_FINDER instead, for the reason on the send step.
+        description: "Also post it to the channel"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: corner-streak-finder
+
+permissions:
+  contents: read
+
+jobs:
+  finder:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Wake the backend
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+        run: |
+          # THE BACKEND SLEEPS. Render's free tier spins it down after about fifteen
+          # minutes idle and the first request back answers 502 for roughly a minute while
+          # it boots. Six tries with a gap is what every other job here uses, and without
+          # it this one would report "no rows" on a backend that was merely asleep.
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$BACKEND/api/" || true)
+            echo "attempt $i: HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 15
+          done
+
+      - name: Build the finder
+        id: build
+        env:
+          BACKEND_URL: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+          SITE_URL: ${{ vars.SITE_URL || 'https://www.thecornermodel.com' }}
+          TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
+        run: |
+          set -uo pipefail
+          set -- --board finder
+          [ -n "${{ inputs.days }}" ] && set -- "$@" --days "${{ inputs.days }}"
+          [ -n "${{ inputs.max }}" ] && set -- "$@" --max "${{ inputs.max }}"
+          node tools/social_draft.mjs "$@" --json-out finder.json --out finder.txt
+          empty=$(python3 -c "import json;print('true' if json.load(open('finder.json')).get('empty') else 'false')" 2>/dev/null || echo true)
+          echo "empty=$empty" >> "$GITHUB_OUTPUT"
+          if [ "$empty" = "true" ]; then
+            # A QUIET DAY IS AN ANSWER. Early in a season, or on an international break,
+            # nothing clears the run and line floors — and the honest output then is no
+            # post rather than the same post with the bar lowered.
+            echo "::notice::nothing cleared the finder's floors — no post today"
+            echo "## No finder today" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # THE POST, IN A FENCE, so it can be copied out of the run in one go rather than
+          # reassembled from a log. This is the whole delivery: there is no send step.
+          {
+            echo "## Streak finder — $(TZ=Europe/London date '+%A %-d %B')"
+            echo
+            echo '```'
+            python3 -c "import json;print(json.load(open('finder.json'))['post'])"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import json
+          d = json.load(open("finder.json"))
+          print("----- copy below -----")
+          print(d["post"])
+          print("----- end -----")
+          print(f"characters: {len(d['post'])}")
+          PY
+
+      - name: Keep the draft
+        if: steps.build.outputs.empty != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: streak-finder
+          path: |
+            finder.txt
+            finder.json
+          retention-days: 7
+
+      - name: Post it
+        # THE SCHEDULED RUN SENDS ONLY IF SOMEBODY TURNED IT ON, which is what the
+        # repository variable AUTO_POST_FINDER is — the same switch AUTO_POST_PICKS is for
+        # the locked card, and here for the same reason. A daily poster that starts
+        # publishing the moment it is merged publishes whatever the board looked like on
+        # the day nobody was watching. Set the variable to "true" when you want it live;
+        # until then every scheduled run drafts and the artifact is the delivery.
+        #
+        # A manual run with `send` ticked posts whatever the variable says, because that
+        # is a person choosing, which is the whole distinction.
+        if: >-
+          steps.build.outputs.empty != 'true'
+          && (inputs.send || vars.AUTO_POST_FINDER == 'true')
+          && env.TG_TOKEN != ''
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_FREE_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -uo pipefail
+          # NO parse_mode, deliberately and for the same reason cardPost gives: the rows
+          # carry club names with underscores, asterisks and brackets in them, and a post
+          # Telegram refuses to parse is a post that did not go out. Plain text cannot
+          # fail that way, and Telegram linkifies a bare domain anyway.
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open("finder.json"))
+          json.dump({"chat_id": os.environ["TG_CHAT"], "text": d["post"],
+                     "disable_web_page_preview": True}, open("payload.json", "w"))
+          PY
+          code=$(curl -s -o tg.json -w '%{http_code}' --max-time 60 \
+            -X POST "https://api.telegram.org/bot$TG_TOKEN/sendMessage" \
+            -H 'content-type: application/json' --data-binary @payload.json || true)
+          echo "sendMessage HTTP $code"
+          if [ "$code" = "200" ]; then
+            echo "::notice::finder posted to the channel"
+            echo "### Posted ✅" >> "$GITHUB_STEP_SUMMARY"
+          else
+            # LOUD, because a silent failure here is a day the channel went quiet and
+            # nobody knew. The draft is still in the artifact either way.
+            echo "::error::Telegram refused the post (HTTP $code)"
+            head -c 400 tg.json || true
+            echo "### Post FAILED — HTTP $code (the draft is in the artifact)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi

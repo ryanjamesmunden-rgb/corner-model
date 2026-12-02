@@ -359,3 +359,101 @@ def test_a_comp_with_two_subscriptions_is_still_never_revoked(monkeypatch):
     rows = [{"user_id": "u1", "member": True, "member_source": "comp"}]
     run(billing.apply_subscription(FakeDb(rows), sub2("canceled", "sub_dead")))
     assert rows[0]["member"] is True
+
+
+class TestTheWeeklyPlan:
+    """A second price, added to a working setup without being able to break it."""
+
+    def test_monthly_is_the_default_and_the_fallback(self, monkeypatch):
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID", "price_monthly123456")
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID_WEEKLY", "price_weekly1234567")
+        assert billing.price_for() == "price_monthly123456"
+        assert billing.price_for("monthly") == "price_monthly123456"
+        assert billing.price_for("weekly") == "price_weekly1234567"
+
+    def test_AN_UNKNOWN_PLAN_FALLS_BACK_rather_than_raising(self, monkeypatch):
+        # This is reached from a query parameter a browser supplies. Somebody who edits
+        # the URL to ?plan=anual should get the subscription they came for, not a 400.
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID", "price_monthly123456")
+        for junk in ("anual", "", None, "WEEKLY", "yearly"):
+            assert billing.price_for(junk) == "price_monthly123456"
+
+    def test_an_unconfigured_weekly_is_empty_not_the_monthly_price(self, monkeypatch):
+        # price_for reports the truth; create_checkout_session is what substitutes. Those
+        # are different jobs and conflating them would hide a missing price from the
+        # diagnostics that exist to find it.
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID", "price_monthly123456")
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID_WEEKLY", "")
+        assert billing.price_for("weekly") == ""
+
+    def test_available_plans_lists_only_what_has_a_price(self, monkeypatch):
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID", "price_monthly123456")
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID_WEEKLY", "")
+        assert billing.available_plans() == ["monthly"]
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID_WEEKLY", "price_weekly1234567")
+        assert billing.available_plans() == ["monthly", "weekly"]
+
+    def test_monthly_is_always_listed_first(self, monkeypatch):
+        # The page renders them in order and the cheaper way to buy a month goes first.
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID", "price_monthly123456")
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID_WEEKLY", "price_weekly1234567")
+        assert billing.available_plans()[0] == "monthly"
+
+    def test_A_BROKEN_WEEKLY_PRICE_CANNOT_TAKE_CHECKOUT_DOWN(self, monkeypatch):
+        # The failure this guards: making weekly part of `configured()` would mean a typo
+        # in one env var 503s the join page for everybody, including the plan that works.
+        monkeypatch.setattr(billing, "STRIPE_SECRET_KEY", "sk_test_" + "a" * 32)
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID", "price_monthly123456")
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID_WEEKLY", "price_")
+        assert billing.configured() is True
+        assert billing.available_plans() == ["monthly", "weekly"]
+
+    def test_no_weekly_price_means_no_weekly_plan_to_offer(self, monkeypatch):
+        monkeypatch.setattr(billing, "STRIPE_SECRET_KEY", "sk_test_" + "a" * 32)
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID", "price_monthly123456")
+        monkeypatch.setattr(billing, "STRIPE_PRICE_ID_WEEKLY", "")
+        assert billing.configured() is True
+        assert "weekly" not in billing.available_plans()
+
+
+class TestWeeklyGetsNoTrial:
+    """A seven-day trial on a weekly subscription is the whole first billing period."""
+
+    def setup_method(self):
+        self._days = billing.TRIAL_DAYS
+
+    def teardown_method(self):
+        billing.TRIAL_DAYS = self._days
+
+    def test_a_new_account_gets_the_trial_on_monthly_and_none_on_weekly(self, monkeypatch):
+        monkeypatch.setattr(billing, "TRIAL_DAYS", 7)
+        new = {"user_id": "u1"}
+        assert billing.trial_days_for(new, prior_subscription=False) == 7
+        assert billing.trial_days_for(new, prior_subscription=False, plan="monthly") == 7
+        assert billing.trial_days_for(new, prior_subscription=False, plan="weekly") == 0
+
+    def test_weekly_is_refused_the_trial_even_for_somebody_who_is_owed_one(self, monkeypatch):
+        # Not "they already had one" — a brand new customer, never subscribed, still gets
+        # nothing on weekly. The arithmetic is the reason, not their history.
+        monkeypatch.setattr(billing, "TRIAL_DAYS", 14)
+        assert billing.trial_days_for({"user_id": "u2"}, prior_subscription=False,
+                                      plan="weekly") == 0
+
+    def test_the_one_trial_per_customer_rule_still_applies_to_monthly(self, monkeypatch):
+        monkeypatch.setattr(billing, "TRIAL_DAYS", 7)
+        returning = {"user_id": "u3", "had_subscription": True}
+        assert billing.trial_days_for(returning, plan="monthly") == 0
+        assert billing.trial_days_for(returning, plan="weekly") == 0
+
+    def test_no_trial_configured_is_still_no_trial_on_either_plan(self, monkeypatch):
+        monkeypatch.setattr(billing, "TRIAL_DAYS", 0)
+        for plan in (None, "monthly", "weekly"):
+            assert billing.trial_days_for({"user_id": "u4"}, prior_subscription=False,
+                                          plan=plan) == 0
+
+    def test_an_unknown_plan_is_treated_as_monthly_HERE_TOO(self, monkeypatch):
+        # price_for falls back to monthly for junk, so the trial has to agree — otherwise
+        # ?plan=anual would buy a monthly subscription and be refused the monthly trial.
+        monkeypatch.setattr(billing, "TRIAL_DAYS", 7)
+        assert billing.trial_days_for({"user_id": "u5"}, prior_subscription=False,
+                                      plan="anual") == 7

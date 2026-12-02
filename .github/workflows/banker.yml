@@ -1,0 +1,149 @@
+# Freeze the day's banker, and grade every one published before it.
+#
+# WHY THE FREEZE IS THE WHOLE POINT. A bet of the day that is published and never settled
+# is an advert, and the pair drops off the board the moment its games kick off — so
+# counting what is still showing would report a perfect run forever. This is the same rule
+# /api/streaks/snapshot was built on, applied to the one card that sits on the front page.
+#
+# IT FREEZES ONCE AND NEVER REWRITES. The board moves as prices arrive, so a second call
+# later in the day finds a different pair; storing that would quietly replace the claim
+# somebody actually read. The endpoint refuses a tag it already holds.
+#
+# A DAY WITH NO BANKER STORES A DOCUMENT SAYING SO. A blank day that writes nothing is
+# indistinguishable from a day the job did not run, and the second one is the excuse that
+# lets a bad week disappear.
+#
+# IT RUNS AFTER THE MORNING ODDS FETCH. odds.yml fires its day-prices cron at 06:41 UTC;
+# freezing before that would pick from a board carrying yesterday's prices, which is a
+# worse claim than no claim.
+name: The banker
+
+on:
+  schedule:
+    # 09:17 UTC — comfortably after the 06:41 odds run, comfortably before the day's
+    # kick-offs. Off the hour because most schedules land on :00 and queue behind each
+    # other, and outside 14:00-17:00 UTC where Actions runs get delayed.
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Date to freeze as (blank = today, UTC)"
+        required: false
+        default: ""
+        type: string
+      within_days:
+        description: "How far ahead to look (blank = 1, today only)"
+        required: false
+        default: ""
+        type: string
+      grade_only:
+        description: "Only grade what is already frozen — freeze nothing"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: corner-banker
+
+permissions:
+  contents: read
+
+jobs:
+  banker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Wake the backend
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+        run: |
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$BACKEND/api/" || true)
+            echo "attempt $i: HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 15
+          done
+
+      - name: Freeze today's banker
+        if: ${{ !inputs.grade_only }}
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+          TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          WITHIN: ${{ inputs.within_days }}
+        run: |
+          set -uo pipefail
+          body='{}'
+          [ -n "${TAG:-}" ] && body=$(python3 -c "import json,os;print(json.dumps({'tag':os.environ['TAG']}))")
+          if [ -n "${WITHIN:-}" ]; then
+            body=$(python3 -c "import json,os;d=json.loads(os.environ['B']);d['within_days']=int(os.environ['WITHIN']);print(json.dumps(d))" B="$body")
+          fi
+          code=$(curl -sS -o freeze.json -w '%{http_code}' --max-time 180 \
+            -X POST -H 'Content-Type: application/json' -d "$body" \
+            "$BACKEND/api/banker/freeze?token=$TOOLS_TOKEN" || echo 000)
+          cat freeze.json; echo
+          python3 - "$code" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          code = sys.argv[1]
+          try:
+              d = json.load(open("freeze.json"))
+          except Exception:
+              print(f"## Banker\n\n⚠️ HTTP {code}, and the body was not JSON")
+              raise SystemExit(0)
+          if code != "200":
+              print(f"## Banker\n\n⚠️ HTTP {code} — {str(d.get('detail'))[:160]}")
+              raise SystemExit(0)
+          s = d.get("status")
+          if s == "created":
+              print(f"## Banker frozen — {d.get('tag')}\n")
+              print(f"**{d.get('odds')}** · weaker leg clears by **{d.get('margin')}**\n")
+          elif s == "no_banker":
+              # NOT A FAILURE AND NOT REPORTED AS ONE. Some days no two qualifying legs
+              # sit in the price band, and a card that always exists is a tip sheet.
+              print(f"## No banker today — {d.get('tag')}\n")
+              print(f"{d.get('eligible_legs', 0)} leg(s) cleared their record; "
+                    "no pair of them landed in the price band.\n")
+          elif s == "unchanged":
+              print(f"## Banker already frozen for {d.get('tag')} — left alone\n")
+          else:
+              print(f"## Banker — {s}\n\n`{json.dumps(d)[:300]}`\n")
+          PY
+
+      - name: Grade every banker published so far
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+        run: |
+          set -uo pipefail
+          # NO TOKEN. /banker/record is public for the same reason the card is: a record
+          # the people being asked to believe it cannot read is not evidence.
+          code=$(curl -sS -o record.json -w '%{http_code}' --max-time 180 \
+            "$BACKEND/api/banker/record" || echo 000)
+          python3 - "$code" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          code = sys.argv[1]
+          if code != "200":
+              print(f"\n### Record\n\n⚠️ HTTP {code}")
+              raise SystemExit(0)
+          d = json.load(open("record.json"))
+          print("\n### The record so far\n")
+          settled, landed = d.get("settled", 0), d.get("landed", 0)
+          if not settled:
+              print(f"{d.get('published', 0)} published, none settled yet "
+                    f"({d.get('blank_days', 0)} day(s) with no banker).\n")
+              raise SystemExit(0)
+          units = d.get("units")
+          # Units are None when any settled winner had no stored price. Saying nothing
+          # beats publishing a total computed over an unstated subset.
+          money = f" · **{units:+.2f}u**" if units is not None else " · units n/a"
+          print(f"**{landed}/{settled}** ({d.get('hit_rate')}%){money}"
+                f" · {d.get('blank_days', 0)} blank day(s)\n")
+          print("| date | odds | result | returns |")
+          print("|---|---|---|---|")
+          for r in d.get("rows", [])[:20]:
+              mark = {"win": "✅", "loss": "❌", "void": "➖"}.get(r.get("result"), "⏳")
+              ret = r.get("returns")
+              print(f"| {r.get('tag')} | {r.get('odds')} | {mark} {r.get('result')} "
+                    f"| {ret if ret is not None else '—'} |")
+          PY

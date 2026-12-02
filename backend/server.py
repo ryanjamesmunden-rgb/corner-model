@@ -1112,7 +1112,8 @@ def _public_user(u: dict) -> dict:
 
 
 @api_router.post("/billing/checkout")
-async def billing_checkout(user: dict = Depends(require_user)):
+async def billing_checkout(plan: Optional[str] = None,
+                           user: dict = Depends(require_user)):
     """Start a subscription for the SIGNED-IN account.
 
     require_user, not get_current_user, and that is the point of the change: the old flow
@@ -1159,7 +1160,12 @@ async def billing_checkout(user: dict = Depends(require_user)):
             # flag, which is right far more often than either guess.
             logger.exception("stripe: could not check prior subscriptions for %s",
                              user["user_id"])
-    trial = billing.trial_days_for(user, prior_subscription=prior)
+    # THE PLAN IS PART OF THE TRIAL DECISION, because weekly gets none — see
+    # trial_days_for. It matters here and not only in Stripe: `signup.blocks` is asked
+    # whether this is a trial, and with SIGNUP_SCOPE=trial somebody paying full price is
+    # let through on a closed day. A weekly subscriber is paying full price, so they
+    # should be let through too, and that follows automatically from the trial being 0.
+    trial = billing.trial_days_for(user, prior_subscription=prior, plan=plan)
     if signup.blocks(is_trial=trial > 0):
         raise HTTPException(status_code=409, detail=signup.closed_message())
     try:
@@ -1179,9 +1185,15 @@ async def billing_checkout(user: dict = Depends(require_user)):
             # the thing this is here to prevent.
             await db.users.update_one({"user_id": user["user_id"]},
                                       {"$set": {"stripe_customer_id": customer_id}})
+        # THE PLAN IS PASSED THROUGH, NOT VALIDATED AGAINST A LIST HERE. billing.price_for
+        # falls back to monthly for anything it does not recognise, which is the right
+        # answer for a query parameter a browser supplies: somebody who edits the URL gets
+        # the subscription they came for rather than a 400. The join page builds its
+        # buttons from billing.available_plans, so a plan with no price behind it has no
+        # button to press in the first place.
         url = await asyncio.to_thread(billing.create_checkout_session,
-                                      user, customer_id, trial)
-        return {"url": url}
+                                      user, customer_id, trial, plan)
+        return {"url": url, "plan": plan or billing.PLAN_MONTHLY}
     except Exception as e:
         logger.exception("stripe: checkout failed for %s", user["user_id"])
         # NOT STRIPE'S OWN WORDS. `detail` is rendered verbatim in a toast on the join
@@ -2768,6 +2780,12 @@ async def public_config():
             # Whether checkout can run. The page falls back to the old payment link when
             # this is false, so the switchover needs no coordinated deploy.
             "stripe_ready": billing.configured(),
+            # WHICH PLANS HAVE A PRICE BEHIND THEM, monthly first. Served rather than
+            # assumed for the same reason `trial_days` is: the page builds a button per
+            # plan, and a weekly button rendered against a backend with no weekly price is
+            # a button that 503s when pressed. Setting STRIPE_PRICE_ID_WEEKLY on Render
+            # makes the button appear at the same moment it makes checkout work.
+            "plans": billing.available_plans(),
             # THE OFFER, from the backend rather than hardcoded in the bundle, so changing
             # TRIAL_DAYS on Render changes what the page PROMISES at the same moment it
             # changes what checkout DOES. A page advertising ten free days against a
@@ -7200,6 +7218,12 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
             row.update({
                 "fixture_id": fx["fixture_id"], "kickoff": fx.get("date"),
                 "home_name": fx["home_name"], "away_name": fx["away_name"],
+                # WHICH SIDE'S CORNERS SETTLE THIS RUNG. `subject` says what kind of claim
+                # it is; only the group plus the ids say whose played matches to grade it
+                # against — "opponent" is the AWAY team's own corners, and a frozen leg
+                # that cannot name that team cannot be settled at all. See banker.py.
+                "group": group,
+                "home_team_id": fx["home_team_id"], "away_team_id": fx["away_team_id"],
                 "league_id": fx.get("league_id"),
                 "league_name": (leagues.get(fx["league_id"]) or {}).get("name"),
                 "about": side,
@@ -7254,6 +7278,182 @@ async def banker_of_the_day(within_days: int = 1, min_ev: float = 5.0,
         "checked": card.get("checked", 0),
         "within_days": max(1, min(within_days, 3)),
         "band": [min_odds, max_odds],
+    }
+
+
+class BankerFreezeBody(BaseModel):
+    """Which pair was on the card, so it can be graded later.
+
+    `tag` defaults to today in the endpoint rather than here, for the reason
+    ValueSnapshotBody spells out at length: a Pydantic class-body default is evaluated at
+    import time, and a name resolved there that is defined later is a NameError on module
+    load — which takes the whole backend down on deploy rather than failing one endpoint.
+    """
+    tag: Optional[str] = None
+    within_days: Optional[int] = None
+    min_ev: Optional[float] = None
+
+
+def banker_snapshot_entry(pick: dict, seen_at: str) -> Optional[dict]:
+    """One banker, frozen in a shape whose legs _grade_entries can settle.
+
+    THE PRICE IS THE CLAIM, so it is frozen with it — the same reason value_snapshot_entry
+    gives. A banker is "these two records beat this combined price", and a record of it
+    without the price is not a record of anything.
+
+    EACH LEG IS NORMALISED TO THE SIDE WHOSE CORNERS SETTLE IT, which is the one piece of
+    translation this needs. `subject` on a verified row says what KIND of claim the rung is
+    — "opponent" means the away side's own corners — and _grade_entries works from
+    `team_id` and a subject it understands. So "opponent" becomes the away team with
+    subject "team", exactly as VALUE_GROUP_SUBJECT maps the value board's groups. A leg
+    that cannot name its team is dropped rather than stored unsettleable.
+    """
+    legs = []
+    for leg in (pick or {}).get("legs") or []:
+        group = leg.get("group")
+        home_id, away_id = leg.get("home_team_id"), leg.get("away_team_id")
+        line = leg.get("line")
+        if not isinstance(line, int) or isinstance(line, bool):
+            return None
+        if group == "away":
+            team_id, subject = away_id, "team"
+            opponent, is_home = leg.get("home_name"), False
+        elif group in ("home", "total"):
+            team_id, subject = home_id, "team" if group == "home" else "match"
+            opponent, is_home = leg.get("away_name"), True
+        else:
+            return None
+        if not team_id or not leg.get("fixture_id"):
+            return None
+        legs.append({
+            "team_id": team_id, "name": leg.get("about"),
+            "league_id": leg.get("league_id"), "league_name": leg.get("league_name"),
+            "line": line, "direction": "over", "subject": subject, "group": group,
+            "market_key": leg.get("market_key"), "label": leg.get("label"),
+            "price": leg.get("price"), "book_name": leg.get("book_name"),
+            # The evidence the pair was chosen on, kept so the record can be read back
+            # against the reasoning rather than only against the result.
+            "record": leg.get("record"), "margin": leg.get("margin"),
+            "break_even": leg.get("break_even"),
+            "fixture_id": leg.get("fixture_id"), "kickoff": leg.get("kickoff"),
+            "opponent": opponent, "is_home": is_home,
+        })
+    if len(legs) != 2:
+        return None
+    return {
+        "pair_id": "::".join(sorted(f"{l['fixture_id']}|{l['market_key']}" for l in legs)),
+        "odds": pick.get("odds"), "records_imply": pick.get("records_imply"),
+        "break_even": pick.get("break_even"), "margin": pick.get("margin"),
+        "stake": 1.0, "seen_at": seen_at, "legs": legs,
+    }
+
+
+@api_router.post("/banker/freeze")
+async def freeze_banker(body: BankerFreezeBody, token: Optional[str] = None):
+    """Freeze today's banker so it can be graded.
+
+    WITHOUT THIS THE CARD IS AN ADVERT. A bet of the day that is published and never
+    settled is a claim nobody can check, and the pair drops off the board the moment the
+    games kick off — so counting what survives would report a perfect week every week, the
+    same failure /api/streaks/snapshot exists to prevent.
+
+    ONE PAIR PER TAG, AND THE FIRST ONE WINS. The board moves as prices come in, so a
+    second call later in the day would find a different pair; storing that would silently
+    replace the claim somebody actually read. A stored banker is immutable, exactly as a
+    stored value claim is.
+
+    Stale-refusing on the same rule as the other snapshots: grading a claim built on a
+    board that has not synced is grading yesterday's football.
+    """
+    _check_tools_token(token)
+    tag = body.tag or datetime.now(timezone.utc).date().isoformat()
+    now_ = datetime.now(timezone.utc)
+    existing = await db.banker_snapshots.find_one({"_id": tag}, {"_id": 0})
+    if existing is not None:
+        return {"status": "unchanged", "tag": tag,
+                "pair_id": (existing.get("pair") or {}).get("pair_id")}
+
+    age_h = await _data_age_hours()
+    if age_h is None or age_h > SNAPSHOT_MAX_AGE_HOURS:
+        return {"status": "stale", "tag": tag, "data_age_hours": age_h,
+                "max_age_hours": SNAPSHOT_MAX_AGE_HOURS}
+
+    card = await banker_of_the_day(
+        within_days=1 if body.within_days is None else int(body.within_days),
+        min_ev=5.0 if body.min_ev is None else float(body.min_ev), user={})
+    pick = card.get("banker")
+    if not pick:
+        # NOTHING IS A RESULT AND IT IS RECORDED AS ONE. A day with no banker that stores
+        # no document is indistinguishable from a day the job did not run, and the second
+        # one is the excuse that lets a bad week disappear.
+        await db.banker_snapshots.insert_one(
+            {"_id": tag, "tag": tag, "created_at": now_.isoformat(),
+             "pair": None, "eligible_legs": card.get("eligible_legs", 0),
+             "checked": card.get("checked", 0)})
+        return {"status": "no_banker", "tag": tag,
+                "eligible_legs": card.get("eligible_legs", 0)}
+
+    entry = banker_snapshot_entry(pick, now_.isoformat())
+    if entry is None:
+        return {"status": "unsettleable", "tag": tag,
+                "note": "a leg could not name the team whose corners settle it"}
+    await db.banker_snapshots.insert_one(
+        {"_id": tag, "tag": tag, "created_at": now_.isoformat(), "pair": entry,
+         "eligible_legs": card.get("eligible_legs", 0), "checked": card.get("checked", 0)})
+    return {"status": "created", "tag": tag, "pair_id": entry["pair_id"],
+            "odds": entry["odds"], "margin": entry["margin"]}
+
+
+@api_router.get("/banker/record")
+async def banker_record(weeks: int = 26, token: Optional[str] = None,
+                        user: dict = Depends(get_current_user)):
+    """Every banker that has been published, and how it settled.
+
+    PUBLIC, like the card itself. The whole proposition is that the pairing rule is
+    checkable; a record behind a sign-in is a claim the people being asked to believe it
+    cannot read.
+
+    GRADED FROM THE FROZEN PAIR, never from today's board — a side that misses drops off
+    the card, so counting the survivors would report a perfect run forever.
+
+    DAYS WITH NO BANKER ARE COUNTED AND REPORTED. They are not failures, but a rule that
+    produces a pair twice a week is a different product from one that produces six, and a
+    record that silently omits the blank days cannot be used to tell them apart.
+    """
+    weeks = max(1, min(weeks, 400))
+    snaps = await db.banker_snapshots.find({}, {"_id": 0}).sort("tag", -1).to_list(weeks)
+    pairs = [s for s in snaps if s.get("pair")]
+    legs = [l for s in pairs for l in (s["pair"].get("legs") or [])]
+    teams = await _teams_for(legs)
+
+    rows, settled, landed, units, unpriced = [], 0, 0, 0.0, 0
+    for snap in pairs:
+        pair = snap["pair"]
+        graded = _grade_entries(pair.get("legs") or [], teams)
+        out = banker.settle(graded)
+        if out["result"] in (WIN, LOSS, VOID):
+            settled += 1
+            if out["result"] == WIN:
+                landed += 1
+            if out["returns"] is None:
+                unpriced += 1
+            else:
+                units += (out["returns"] - 1.0) * float(pair.get("stake") or 1.0)
+        rows.append({**{k: v for k, v in pair.items() if k != "legs"},
+                     "tag": snap.get("tag"), "legs": graded, **out})
+
+    return {
+        "rows": rows,
+        "published": len(pairs),
+        # Named `blank_days` rather than left out: see the docstring.
+        "blank_days": len(snaps) - len(pairs),
+        "settled": settled, "landed": landed,
+        "hit_rate": round(landed / settled * 100, 1) if settled else None,
+        # UNITS ONLY OVER THE PAIRS THAT CAN CARRY THEM, the rule _tally already enforces:
+        # a win at an unknown price has no computable return, and counting it as zero
+        # would understate a winning record while inventing a price would inflate it.
+        "units": round(units, 2) if settled and not unpriced else None,
+        "unpriced": unpriced,
     }
 
 
@@ -8816,6 +9016,30 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
                                             bl_map.get(t["league_id"], 0.0))
             if projection is not None:
                 projection["odds_source"] = odds_src.get(nf["fixture_id"])
+                # WHAT THE OPPONENT ACTUALLY SHIPS AT THIS ROW'S OWN LINE.
+                #
+                # `opp_conceded` beside it is an AVERAGE, and an average cannot answer the
+                # question a run invites: this side has cleared 5+ six times running, but
+                # how often has the defence they are about to meet allowed it? A 5.8
+                # average is consistent with conceding 5+ in nine of ten and with conceding
+                # it in four — those are different bets and the average cannot tell them
+                # apart.
+                #
+                # COUNTED AT `line`, NOT AT A LADDER'S FIXED RUNGS, so the number can never
+                # describe a different bet from the one the row is about. corner_counts
+                # answers a fixed set of lines and a row sitting between them would have to
+                # be shown the nearest, which is the mismatch gameShare already carries a
+                # scar for.
+                #
+                # TEAM OVERS ONLY. On a conceded run the bet is the OTHER side's corners
+                # and "what the opponent ships" would name the wrong defence entirely; on a
+                # match total neither side's conceding is the measurement.
+                if direction == "over" and subject == "team" and opp:
+                    rec = verified.record_at(
+                        verified.venue_games(_src(opp), opp_venue == "home"),
+                        line, "conceded")
+                    if rec:
+                        projection["opp_record"] = rec
                 if direction == "over" and subject == "team":
                     # THE WHOLE FIXTURE, not just this side's own corners. The row used to
                     # carry two rungs and a post built from it could only ever offer those

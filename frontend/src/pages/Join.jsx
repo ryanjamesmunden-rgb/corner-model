@@ -8,6 +8,7 @@ import { supportPhrase } from "@/lib/support";
 import { trialOffer, offerStillStands } from "@/lib/trialOffer";
 import { closedNotice } from "@/lib/signupWindow";
 import { trialAvailable, scarcityNote, capNotice } from "@/lib/trialCap";
+import { priceLabel, periodLabel, planNote } from "@/lib/planPrice";
 import {
   summarise, totalLabel, periodNote, signedUnits, unitsTone,
 } from "@/lib/resultsSummary";
@@ -38,15 +39,17 @@ import { useAuth } from "@/context/AuthContext";
 // The backend value wins; the build-time one is kept only as a fallback so an older
 // deployment does not lose its link.
 const BUILD_JOIN_URL = process.env.REACT_APP_JOIN_URL || "";
+// THE MONTHLY PRICE, STILL A CONSTANT, AND ONLY FOR THE PROSE AROUND THE BUTTONS —
+// the refund promise, the FAQ, the "then £20/month" after a trial headline. The
+// PRICES ON THE PLAN CARDS come from Stripe now, via /api/config's plan_prices.
+//
+// WHY THE SPLIT. This used to carry a weekly price too, under a comment warning that
+// "a mismatch shows a visitor one number and charges another" — and then it did
+// exactly that: Stripe was set up at £7.99 and this page advertised £7. A number
+// typed in two places disagrees eventually, and the half that is wrong is the half
+// nobody redeploys. So the numbers that take money are served, and what is left here
+// is the sentence copy that would read oddly as a bare figure.
 const PRICE = "£20";
-// WEEKLY IS PRICED HERE AND IN STRIPE, and the two have to be set together —
-// this is only the label. The real amount is whatever STRIPE_PRICE_ID_WEEKLY
-// points at, so a mismatch shows a visitor one number and charges another.
-// Kept beside the monthly price so nobody changes one without seeing the other.
-const WEEKLY_PRICE = "£7";
-// Said out loud rather than left for the reader to multiply: four weeks is more
-// than a month, and a page that hides that is selling the dearer option quietly.
-const WEEKLY_PER_MONTH = "about £30";
 
 // Which colour a unit figure wears. Keyed off unitsTone so the rows and the total
 // cannot disagree about what counts as up.
@@ -84,6 +87,10 @@ export default function Join() {
   // to know BEFORE the click, because a spent week changes what the monthly button is
   // allowed to promise.
   const [capState, setCapState] = useState(null);
+  // WHAT STRIPE WILL CHARGE, keyed by plan. Null until the config arrives, and null for
+  // good if Stripe cannot be read — lib/planPrice falls back to its own copy rather than
+  // rendering a blank where a price belongs.
+  const [planPrices, setPlanPrices] = useState(null);
   // Whether this account is on the waiting list, and where. Only fetched for a signed-in
   // non-member looking at a spent week — there is nothing to ask about otherwise.
   const [waitlist, setWaitlist] = useState(null);
@@ -161,6 +168,7 @@ export default function Join() {
         if (Array.isArray(c?.plans) && c.plans.length) setPlans(c.plans);
         setTrialDays(Number(c?.trial_days) || 0);
         setCapState(c?.trial_cap || null);
+        setPlanPrices(c?.plan_prices || null);
         setSignupWin(c?.signup || null);
         setSupport(supportPhrase(c || {}));
       })
@@ -476,10 +484,21 @@ export default function Join() {
               {plans.map((p) => {
                 const weekly = p === "weekly";
                 const po = offerFor(p);
+                // EVERY FIGURE ON THIS CARD IS THE ONE STRIPE WILL CHARGE. `priceLabel`
+                // falls back to its own copy only when the backend could not read Stripe
+                // at all — see lib/planPrice for why none of this is a constant any more.
+                const sp = planPrices?.[p] || null;
+                const amount = priceLabel(sp, p);
+                const period = periodLabel(sp, p);
                 // The waiting list is the free route; a card must not also offer the
                 // trial, or the page offers the same vanished week twice.
+                //
+                // THE BUTTON NAMES ITS OWN PLAN'S PRICE. The shared button this replaced
+                // read "Subscribe — £20/month" while weekly was selected, because its
+                // label came from a constant and its plan came from a toggle somewhere
+                // else. Both now come from the card it sits in.
                 const cta = po.eligible ? po.cta
-                  : `Subscribe — ${weekly ? `${WEEKLY_PRICE}/week` : `${PRICE}/month`}`;
+                  : `Subscribe — ${amount}/${weekly ? "week" : "month"}`;
                 const pressed = intent === p;
                 return (
                   <div key={p} data-testid={`join-plan-${p}`}
@@ -490,11 +509,9 @@ export default function Join() {
                         {weekly ? "Weekly" : "Monthly"}
                       </span>
                       <span className="ml-auto font-head font-bold text-2xl">
-                        {weekly ? WEEKLY_PRICE : PRICE}
+                        {amount}
                       </span>
-                      <span className="text-sm text-muted-foreground">
-                        {weekly ? "per week" : "per month"}
-                      </span>
+                      <span className="text-sm text-muted-foreground">{period}</span>
                     </div>
                     {/* THE TRIAL HEADLINE BELONGS TO THE CARD THAT CARRIES IT. Weekly
                         never has one — a seven-day trial on a weekly plan is the whole
@@ -509,10 +526,7 @@ export default function Join() {
                           </span>
                         </>
                       ) : (
-                        <span className="text-muted-foreground">
-                          {weekly ? `${WEEKLY_PER_MONTH} a month · cancel any week`
-                                  : "Best value · cancel any time"}
-                        </span>
+                        <span className="text-muted-foreground">{planNote(sp, p)}</span>
                       )}
                     </p>
                     {/* SAID HERE RATHER THAN LEFT TO STRIPE'S CHECKOUT. A trial that

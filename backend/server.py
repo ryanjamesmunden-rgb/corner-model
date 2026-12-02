@@ -2924,6 +2924,13 @@ async def public_config():
             # a button that 503s when pressed. Setting STRIPE_PRICE_ID_WEEKLY on Render
             # makes the button appear at the same moment it makes checkout work.
             "plans": billing.available_plans(),
+            # WHAT STRIPE WILL ACTUALLY CHARGE, so the page stops carrying prices of its
+            # own. It carried "£7" against a Stripe price of £7.99 — a number typed in two
+            # places disagreed, and the half that was wrong was the half on the payment
+            # page. Cached for an hour inside billing.plan_prices, so this is a dictionary
+            # lookup rather than a Stripe round trip per visitor. None when Stripe cannot
+            # be read, and the page falls back to its own copy rather than showing blanks.
+            "plan_prices": await asyncio.to_thread(billing.plan_prices),
             # THE OFFER, from the backend rather than hardcoded in the bundle, so changing
             # TRIAL_DAYS on Render changes what the page PROMISES at the same moment it
             # changes what checkout DOES. A page advertising ten free days against a

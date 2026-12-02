@@ -333,6 +333,16 @@ jobs:
 
           days = cfg.get("trial_days")
           row(bool(days), "Free trial", f"{days} days" if days else "off")
+          # ALWAYS A TICK, for the same reason the signup window below it is: uncapped and
+          # capped are both correct settings, and a full week is the cap working rather
+          # than a fault. The row's job is to say what the policy IS and how much of this
+          # week is left — "0 left" is the one state worth spotting at a glance, because
+          # it is also the answer to "why has the trial stopped being offered".
+          tcap = cfg.get("trial_cap") or {}
+          row(True, "Trial cap",
+              (f"{tcap.get('left')} of {tcap.get('cap')} left this week"
+               + (" — WAITING LIST SHOWING" if tcap.get("full") else ""))
+              if tcap.get("enabled") else "uncapped — no weekly limit")
           # ALWAYS A TICK, because both states are correct and only one of them was being
           # shown as one. SIGNUP_DAY=0 is how the window is deliberately turned off, and
           # printing a red cross over "always open" reports a setting somebody had just

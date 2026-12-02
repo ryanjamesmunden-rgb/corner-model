@@ -28,6 +28,8 @@ import os
 from datetime import datetime, timezone
 from typing import Optional
 
+import trial_cap
+
 logger = logging.getLogger(__name__)
 
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "").strip()
@@ -804,6 +806,26 @@ async def apply_subscription(db, sub: dict, user_id: Optional[str] = None) -> di
     # free week. Never unset, for the same reason.
     fields = {**_sub_fields(sub), "stripe_customer_id": customer_id,
               "had_subscription": True}
+
+    # WHEN THIS ACCOUNT'S FREE WEEK BEGAN, written once and never rewritten. It is what
+    # trial_cap counts, so it is the difference between "ten trials this week" being a
+    # fact and being an estimate.
+    #
+    # STRIPE'S OWN `trial_start`, NOT NOW, and the reconcile sweep is why. That sweep runs
+    # every twenty minutes and re-applies every subscription it finds, so it can be the
+    # first thing to see a trial that began days ago — on an instance that was asleep when
+    # the webhook arrived, which this backend normally is. Stamping the moment we noticed
+    # would file last Tuesday's trial under this week and eat a slot from it.
+    #
+    # Never overwritten, for the same reason `had_subscription` is not: the first trial is
+    # the one that counts, and a later event about the same account must not move it into
+    # a week it did not happen in.
+    if trial_cap.started_trial(sub) and not account.get(trial_cap.STARTED_FIELD):
+        began = sub.get("trial_start")
+        fields[trial_cap.STARTED_FIELD] = (
+            datetime.fromtimestamp(began, tz=timezone.utc).isoformat() if began
+            else datetime.now(timezone.utc).isoformat())
+
     active = is_active(sub.get("status"))
 
     if active:

@@ -194,12 +194,33 @@ gone and would have stayed gone silently.
 | Key | Default | What it is |
 |---|---|---|
 | `TRIAL_DAYS` | `7` | Free days on a first subscription. `0` turns the trial off. |
+| `TRIAL_CAP` | `10` | Free trials a week, Monday to Monday, London. `0` turns the cap off. |
 | `SIGNUP_DAY` | `0` (always open) | ISO weekday the door is open, so trials start as a weekly cohort. `0` turns the window off. |
 | `SIGNUP_SCOPE` | `trial` | `trial` gates only checkouts that would start one; `all` gates everybody. |
 
-**Leave all three unset.** Each defaults to the intended policy, and an explicit value only
+**Leave all four unset.** Each defaults to the intended policy, and an explicit value only
 creates something that can drift out of step later. They exist to be changed deliberately,
 not to be set on day one.
+
+**`TRIAL_CAP` rations the free week, not the product.** When the week's allowance is gone the
+join page withdraws the trial copy and offers a waiting list instead — and both plans stay on
+sale at full price the whole time. That is the difference between it and `SIGNUP_DAY`, which
+shut the door entirely and had its default turned off for exactly that reason.
+
+What counts against the allowance is a trial that **started**, stamped on the account as
+`trial_started_at` by `apply_subscription` from Stripe's own `trial_start`. Checkouts that
+were opened and abandoned do not count — if they did, ten people changing their minds would
+hold the door shut against every real buyer behind them, and nothing on the site would say
+why. The cost of that choice is that a burst can overshoot by a few, since the count cannot
+include somebody who has not finished paying yet.
+
+The weekly plan is unaffected: it never carried a trial, so there is nothing to withdraw and
+it is available every day of the week.
+
+The waiting list lives at `GET /api/waitlist/all?token=$TOOLS_TOKEN`, oldest first. **Nothing
+emails the people on it** — there is no mail sender in this backend. Joining notifies the
+owner on Telegram (`TELEGRAM_OWNER_CHAT_ID`), and admitting someone is a manual act. The join
+page says so rather than implying an invite that cannot arrive.
 
 **`SIGNUP_DAY` defaulted to `1` until 28 Sep 2026, and the reason it no longer does is worth
 knowing before you set it back.** `SIGNUP_SCOPE=trial` reads as "anyone willing to pay full

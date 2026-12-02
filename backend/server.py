@@ -15,6 +15,7 @@ import uuid
 
 import auth
 import billing
+import icsfeed
 import signup
 import telegram_bot
 import trial_cap
@@ -1339,6 +1340,117 @@ async def waitlist_all(token: Optional[str] = None, limit: int = 200):
         r["position"] = i
     return {"waiting": await db.waitlist.count_documents({}),
             "trial_cap": await trial_cap.state(db), "rows": rows}
+
+
+# ----------------------------- The calendar feed -----------------------------
+# THE +EV BOARD AS A SUBSCRIBABLE CALENDAR. See backend/icsfeed.py for the shape of the
+# file and why it is one event per game; this is the access rule around it.
+#
+# THE URL IS A BEARER CREDENTIAL FOR THE PAID BOARD, and everything here follows from
+# that. Google fetches a subscribed feed anonymously — no cookie, no header, no sign-in —
+# so the only thing that can identify the subscriber is a secret in the URL itself. That
+# makes the URL equivalent to a password for /api/value-board, which is the product.
+#
+# So: 256 bits of randomness, one per account, revocable in a single call, never written
+# to a log, and MEMBERSHIP IS RE-CHECKED ON EVERY FETCH rather than at the moment the URL
+# was minted. That last one is the difference between a feed and a leak — without it, a
+# member who cancels in March keeps a working private copy of the board forever.
+
+CALENDAR_TOKEN_FIELD = "calendar_token"
+
+
+def _calendar_url(token: str) -> str:
+    """The feed URL to hand somebody. Built from SITE_URL so it is the public address
+    rather than whatever hostname this process happens to answer on."""
+    base = (os.environ.get("BACKEND_PUBLIC_URL")
+            or "https://corner-model.onrender.com").rstrip("/")
+    return f"{base}/api/calendar/value.ics?token={token}"
+
+
+async def _calendar_token_for(user: dict, reset: bool = False) -> str:
+    """This account's feed secret, minting one the first time it is asked for.
+
+    CREATED ON DEMAND rather than for every account at signup: a secret that exists is a
+    secret that can leak, and most members will never use this.
+    """
+    existing = user.get(CALENDAR_TOKEN_FIELD)
+    if existing and not reset:
+        return existing
+    token = icsfeed.feed_token()
+    await db.users.update_one({"user_id": user["user_id"]},
+                              {"$set": {CALENDAR_TOKEN_FIELD: token}})
+    return token
+
+
+@api_router.get("/calendar/feed")
+async def calendar_feed_url(user: dict = Depends(require_member)):
+    """Where to point Google Calendar. Members only — it hands out the credential."""
+    token = await _calendar_token_for(user)
+    return {"url": _calendar_url(token), "subscribed": True}
+
+
+@api_router.post("/calendar/feed/reset")
+async def calendar_feed_reset(user: dict = Depends(require_member)):
+    """Mint a new secret and kill the old URL.
+
+    The only remedy if a feed URL is shared by accident, and the reason the token is a
+    field rather than something derived from the account id — a derived one could not be
+    changed without changing the account.
+    """
+    token = await _calendar_token_for(user, reset=True)
+    return {"url": _calendar_url(token), "reset": True}
+
+
+@api_router.get("/calendar/value.ics")
+async def calendar_value_ics(token: Optional[str] = None,
+                             within_days: int = 14, min_ev: float = 0.0,
+                             download: bool = False):
+    """The +EV board, as a calendar.
+
+    NO `Depends(require_member)`, deliberately and carefully: the caller is Google, which
+    cannot sign in. The token does the identifying and the membership check below does
+    the authorising — both, every time.
+
+    THE REFUSALS ARE PLAIN TEXT, NOT JSON, because the thing reading them is a calendar
+    client that will show a user whatever it got. A 401 body of {"detail": ...} surfaces
+    in Google's UI as unreadable noise; a sentence surfaces as a sentence.
+    """
+    if not token:
+        raise HTTPException(status_code=401, detail="This calendar needs its own link — "
+                            "get one from your account page on the site.")
+    account = await db.users.find_one({CALENDAR_TOKEN_FIELD: token}, {"_id": 0})
+    if not account:
+        # Never says whether the token was wrong or merely unknown, and never logs the
+        # token itself — see icsfeed.token_fingerprint.
+        logger.info("calendar: unknown feed token %s", icsfeed.token_fingerprint(token))
+        raise HTTPException(status_code=401, detail="That calendar link is no longer "
+                            "valid. Get a new one from your account page.")
+    if not account.get("member"):
+        # A LAPSED MEMBER STOPS RECEIVING THE BOARD, which is the whole reason this is
+        # checked here rather than when the link was created. Answering 402 rather than
+        # deleting the token means resubscribing brings the same calendar back.
+        raise HTTPException(status_code=402, detail="Your subscription has ended, so this "
+                            "calendar has stopped updating. Resubscribe and it fills again.")
+
+    # THE SAME BOARD THE SITE SHOWS, called as a function rather than reimplemented. Two
+    # code paths deciding what counts as +EV is two definitions of the product, and the
+    # one nobody looks at is the one that goes wrong.
+    rows = await value_board(within_days=within_days, min_ev=min_ev, limit=200,
+                             response=None, user=account)
+    if not isinstance(rows, list):
+        rows = []
+    body = icsfeed.build(rows, site_url=SITE_URL or "")
+    headers = {
+        # Calendars re-read this constantly; a cached copy would hide a new price for
+        # longer than Google's own polling interval already does.
+        "Cache-Control": "no-cache, must-revalidate",
+        # Serves the one-off import case from the same builder: ?download=1 lands as a
+        # file, without it the feed renders in place for a subscription.
+        **({"Content-Disposition": 'attachment; filename="corner-model-ev.ics"'}
+           if download else {}),
+    }
+    return Response(content=body, media_type="text/calendar; charset=utf-8",
+                    headers=headers)
 
 
 @api_router.post("/billing/portal")

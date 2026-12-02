@@ -33,3 +33,12 @@ stripe>=9.0.0
 # that cover it. Undeclared until CI ran for the first time and quietly skipped every
 # one of them — a green tick over a file nobody was testing.
 openpyxl>=3.1.0
+
+# Used ONLY by the calendar feed's tests, to parse what icsfeed.py writes.
+#
+# A hand-rolled ICS file fails SILENTLY: a client that dislikes the folding, the escaping
+# or the line endings shows an empty calendar and reports nothing anywhere. String
+# assertions over the output would pass on a file no calendar can read, so the tests parse
+# it with a real implementation instead — which is the only check that answers the
+# question actually being asked.
+icalendar>=6.0.0

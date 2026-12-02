@@ -6,6 +6,7 @@ import { api } from "@/lib/api";
 import WelcomeVideo from "@/components/WelcomeVideo";
 import AccountTeams from "@/components/AccountTeams";
 import SupportCard from "@/components/SupportCard";
+import CalendarFeed from "@/components/CalendarFeed";
 import { supportRoutes } from "@/lib/support";
 import { useAuth } from "@/context/AuthContext";
 
@@ -504,6 +505,11 @@ export default function Account() {
           subtitle="Where the value is, how to read a streak, and what the projections mean."
         />
       )}
+
+      {/* MEMBERS ONLY, because the feed it hands out is the paid board. Rendering the
+          card to a non-member would offer a link whose endpoint answers 402 — a button
+          that exists to fail. */}
+      {member && <CalendarFeed />}
 
       {/* Below billing on purpose. Cancelling is self-service and comes first; this is
           for the things a button cannot settle — refunds above all. */}

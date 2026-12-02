@@ -112,6 +112,11 @@ export const api = {
     return axios.post(`${API}/billing/checkout${qs ? `?${qs}` : ""}`).then((r) => r.data);
   },
   // The waiting list, for when the week's free trials have gone.
+  // The calendar feed. These two hand out and revoke a URL that stands in for signing
+  // in, so both are members-only — the .ics endpoint itself is fetched by Google and
+  // carries the token instead.
+  calendarFeed: () => axios.get(`${API}/calendar/feed`).then((r) => r.data),
+  calendarFeedReset: () => axios.post(`${API}/calendar/feed/reset`).then((r) => r.data),
   waitlist: () => axios.get(`${API}/waitlist`).then((r) => r.data),
   waitlistJoin: () => axios.post(`${API}/waitlist`).then((r) => r.data),
   waitlistLeave: () => axios.delete(`${API}/waitlist`).then((r) => r.data),

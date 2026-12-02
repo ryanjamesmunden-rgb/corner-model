@@ -38,6 +38,14 @@ import { useAuth } from "@/context/AuthContext";
 // deployment does not lose its link.
 const BUILD_JOIN_URL = process.env.REACT_APP_JOIN_URL || "";
 const PRICE = "£20";
+// WEEKLY IS PRICED HERE AND IN STRIPE, and the two have to be set together —
+// this is only the label. The real amount is whatever STRIPE_PRICE_ID_WEEKLY
+// points at, so a mismatch shows a visitor one number and charges another.
+// Kept beside the monthly price so nobody changes one without seeing the other.
+const WEEKLY_PRICE = "£7";
+// Said out loud rather than left for the reader to multiply: four weeks is more
+// than a month, and a page that hides that is selling the dearer option quietly.
+const WEEKLY_PER_MONTH = "about £30";
 
 // Which colour a unit figure wears. Keyed off unitsTone so the rows and the total
 // cannot disagree about what counts as up.
@@ -66,6 +74,14 @@ export default function Join() {
   const [joinUrl, setJoinUrl] = useState(BUILD_JOIN_URL);
   const [configReached, setConfigReached] = useState(null);   // null = still asking
   const [stripeReady, setStripeReady] = useState(false);
+  // WHICH PLANS HAVE A PRICE BEHIND THEM. Served by /api/config rather than
+  // assumed, so a weekly button only exists where weekly checkout actually works
+  // — see billing.available_plans. Defaults to monthly alone, which is what this
+  // page offered before weekly existed.
+  const [plans, setPlans] = useState(["monthly"]);
+  // Which one the visitor picked. Monthly stays the default and the thing the
+  // trial copy is written about.
+  const [plan, setPlan] = useState("monthly");
   // How many free days checkout will actually grant. From the backend, so switching the
   // trial off there silences this page in the same moment rather than leaving it
   // advertising an offer Stripe no longer honours.
@@ -106,6 +122,7 @@ export default function Join() {
         setConfigReached(true);
         if (c?.join_url) setJoinUrl(c.join_url);
         setStripeReady(!!c?.stripe_ready);
+        if (Array.isArray(c?.plans) && c.plans.length) setPlans(c.plans);
         setTrialDays(Number(c?.trial_days) || 0);
         setSignupWin(c?.signup || null);
         setSupport(supportPhrase(c || {}));
@@ -143,15 +160,15 @@ export default function Join() {
       return;
     }
     setIntent(false);
-    subscribe();
+    subscribe(plan);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [intent, user, member, stripeReady]);
 
-  const subscribe = async () => {
+  const subscribe = async (plan = "monthly") => {
     if (busy) return;
     setBusy(true);
     try {
-      const { url } = await api.billingCheckout();
+      const { url } = await api.billingCheckout(plan);
       window.location.href = url;
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Couldn't start checkout");
@@ -316,6 +333,38 @@ export default function Join() {
               When Stripe is not configured the old payment link is used instead, and that
               link cannot be tied to an account — so demanding one first would be friction
               buying nothing. Signed-out visitors go straight to it. */}
+          {/* THE PLAN PICKER, and it only exists when the backend says a second plan
+              does — `plans` comes from /api/config, which reads billing.available_plans.
+              One plan means no picker at all, which is the page exactly as it was.
+
+              MONTHLY IS SELECTED AND LISTED FIRST on purpose. It is the cheaper way to
+              buy a month, it is what the trial copy is written about, and a picker that
+              defaulted to the dearer option would be doing something this page should not.
+              The per-month cost of weekly is spelled out rather than left for the reader
+              to multiply. */}
+          {stripeReady && plans.length > 1 && (
+            <div className="mt-4 grid grid-cols-2 gap-2" data-testid="join-plans">
+              {plans.map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => setPlan(p)}
+                  data-testid={`join-plan-${p}`}
+                  aria-pressed={plan === p}
+                  className={`px-3 py-2.5 rounded-md border text-left transition-colors ${
+                    plan === p ? "border-primary bg-primary/10"
+                               : "border-border bg-secondary hover:bg-white/5"}`}>
+                  <span className="block text-sm font-semibold">
+                    {p === "weekly" ? `${WEEKLY_PRICE}/week` : `${PRICE}/month`}
+                  </span>
+                  <span className="block text-[11px] text-muted-foreground mt-0.5">
+                    {p === "weekly" ? `${WEEKLY_PER_MONTH} a month · cancel any week`
+                                    : "Best value · cancel any time"}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
           {!user && stripeReady ? (
             !intent ? (
               <button
@@ -342,7 +391,7 @@ export default function Join() {
             </button>
           ) : user && stripeReady ? (
             <button
-              onClick={subscribe}
+              onClick={() => subscribe(plan)}
               disabled={busy}
               data-testid="join-button"
               className="mt-4 w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-md bg-primary text-black font-semibold hover:opacity-90 transition-opacity disabled:opacity-50">

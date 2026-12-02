@@ -32,6 +32,10 @@ logger = logging.getLogger(__name__)
 
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "").strip()
 STRIPE_PRICE_ID = os.environ.get("STRIPE_PRICE_ID", "").strip()
+#: The weekly price, OPTIONAL. Unset means the site offers monthly only, which is what it
+#: did before this existed and what it must keep doing rather than breaking checkout — a
+#: missing weekly price is a plan nobody can choose, never a 503 on the plan that works.
+STRIPE_PRICE_ID_WEEKLY = os.environ.get("STRIPE_PRICE_ID_WEEKLY", "").strip()
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "").strip()
 # Where Stripe sends people back to. The frontend origin, not the API's.
 SITE_URL = os.environ.get("SITE_URL", "").strip().rstrip("/")
@@ -63,8 +67,49 @@ MEMBER_SOURCE_CODE = "code"
 MEMBER_SOURCE_LEGACY = "legacy"
 
 
+#: The plans a visitor can start, and the environment variable each one's price lives in.
+#:
+#: MONTHLY IS THE DEFAULT AND THE FALLBACK, in that order. Every caller that names no plan
+#: gets monthly, which is what the single-price version of this module did, so nothing that
+#: predates weekly has to know weekly exists.
+PLAN_MONTHLY, PLAN_WEEKLY = "monthly", "weekly"
+
+
+def price_for(plan: Optional[str] = None) -> str:
+    """The Stripe price id for a plan, or "" when that plan is not configured.
+
+    AN UNKNOWN PLAN FALLS BACK TO MONTHLY RATHER THAN RAISING, because this is reached from
+    a query parameter a browser supplies. A visitor who arrives with `?plan=anual` should
+    see the subscription they came for, not a 400 — and `available_plans` is what the page
+    uses to decide which buttons exist, so a bad value can only come from somebody editing
+    the URL.
+    """
+    if plan == PLAN_WEEKLY:
+        return STRIPE_PRICE_ID_WEEKLY
+    return STRIPE_PRICE_ID
+
+
+def available_plans() -> list:
+    """Which plans actually have a price behind them, monthly first.
+
+    The join page builds its buttons from this, so a weekly price that has not been set up
+    in Stripe shows no weekly button — rather than a button that 503s when pressed.
+    """
+    out = []
+    if STRIPE_PRICE_ID:
+        out.append(PLAN_MONTHLY)
+    if STRIPE_PRICE_ID_WEEKLY:
+        out.append(PLAN_WEEKLY)
+    return out
+
+
 def _present() -> bool:
-    """Both variables filled in. Says nothing about whether the values are any good."""
+    """Both variables filled in. Says nothing about whether the values are any good.
+
+    THE WEEKLY PRICE IS NOT PART OF THIS. Checkout is configured when the monthly plan can
+    run; weekly is an addition to a working setup, and making it a condition here would
+    mean that setting STRIPE_PRICE_ID_WEEKLY to a typo takes the whole join page down.
+    """
     return bool(STRIPE_SECRET_KEY and STRIPE_PRICE_ID)
 
 
@@ -510,7 +555,8 @@ def is_active(status: Optional[str]) -> bool:
     return status in ACTIVE_STATUSES
 
 
-def create_checkout_session(user: dict, customer_id: str, trial_days: int = 0) -> str:
+def create_checkout_session(user: dict, customer_id: str, trial_days: int = 0,
+                            plan: Optional[str] = None) -> str:
     """A Checkout Session tied to THIS account, and the reason sign-in comes first.
 
     `client_reference_id` carries our user id through Stripe and back on the webhook,
@@ -524,9 +570,13 @@ def create_checkout_session(user: dict, customer_id: str, trial_days: int = 0) -
     disagreeing. `customer_email` is gone with them: it was how Stripe minted a second
     customer for an account whose webhook never landed.
     """
+    # THE PLAN IS RESOLVED TO A PRICE HERE, and an unconfigured one falls back to monthly
+    # rather than sending Stripe an empty `price` — which answers "No such price: ''", a
+    # 502 the visitor reads as the site being broken. See price_for.
+    price_id = price_for(plan) or STRIPE_PRICE_ID
     session = _stripe().checkout.Session.create(
         mode="subscription",
-        line_items=[{"price": STRIPE_PRICE_ID, "quantity": 1}],
+        line_items=[{"price": price_id, "quantity": 1}],
         client_reference_id=user["user_id"],
         customer=customer_id,
         success_url=f"{SITE_URL}/account?checkout=success",
@@ -535,7 +585,12 @@ def create_checkout_session(user: dict, customer_id: str, trial_days: int = 0) -
         # So a cancellation made in the portal reaches us even if the customer never
         # returns to the site.
         subscription_data={
-            "metadata": {"user_id": user["user_id"]},
+            # THE PLAN IS WRITTEN DOWN WITH THE SUBSCRIPTION. Stripe knows the price, but
+            # "which plan did this person take" becomes a lookup through the price
+            # catalogue months later when somebody asks why a renewal is weekly. Recording
+            # the word costs nothing and answers it from the subscription itself.
+            "metadata": {"user_id": user["user_id"],
+                         "plan": plan or PLAN_MONTHLY},
             # Omitted entirely rather than sent as 0, because Stripe rejects
             # trial_period_days=0.
             **({"trial_period_days": trial_days} if trial_days else {}),

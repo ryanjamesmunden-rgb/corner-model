@@ -55,7 +55,11 @@ export const api = {
   redeemCode: (code) => axios.post(`${API}/membership/redeem`, { code }).then((r) => r.data),
   // Billing. Both return a Stripe-hosted URL to send the browser to — checkout starts a
   // subscription, portal is where cancelling actually happens.
-  billingCheckout: () => axios.post(`${API}/billing/checkout`).then((r) => r.data),
+  // `plan` is omitted for monthly rather than sent explicitly, so a build that
+  // predates weekly keeps calling the endpoint exactly as it always did.
+  billingCheckout: (plan) => axios.post(
+    `${API}/billing/checkout${plan && plan !== "monthly" ? `?plan=${encodeURIComponent(plan)}` : ""}`
+  ).then((r) => r.data),
   billingPortal: () => axios.post(`${API}/billing/portal`).then((r) => r.data),
   vipInvite: () => axios.get(`${API}/telegram/vip-invite`).then((r) => r.data),
   // cancel:false resumes a subscription that was set to end.

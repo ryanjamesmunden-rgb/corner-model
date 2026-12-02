@@ -1112,7 +1112,8 @@ def _public_user(u: dict) -> dict:
 
 
 @api_router.post("/billing/checkout")
-async def billing_checkout(user: dict = Depends(require_user)):
+async def billing_checkout(plan: Optional[str] = None,
+                           user: dict = Depends(require_user)):
     """Start a subscription for the SIGNED-IN account.
 
     require_user, not get_current_user, and that is the point of the change: the old flow
@@ -1179,9 +1180,15 @@ async def billing_checkout(user: dict = Depends(require_user)):
             # the thing this is here to prevent.
             await db.users.update_one({"user_id": user["user_id"]},
                                       {"$set": {"stripe_customer_id": customer_id}})
+        # THE PLAN IS PASSED THROUGH, NOT VALIDATED AGAINST A LIST HERE. billing.price_for
+        # falls back to monthly for anything it does not recognise, which is the right
+        # answer for a query parameter a browser supplies: somebody who edits the URL gets
+        # the subscription they came for rather than a 400. The join page builds its
+        # buttons from billing.available_plans, so a plan with no price behind it has no
+        # button to press in the first place.
         url = await asyncio.to_thread(billing.create_checkout_session,
-                                      user, customer_id, trial)
-        return {"url": url}
+                                      user, customer_id, trial, plan)
+        return {"url": url, "plan": plan or billing.PLAN_MONTHLY}
     except Exception as e:
         logger.exception("stripe: checkout failed for %s", user["user_id"])
         # NOT STRIPE'S OWN WORDS. `detail` is rendered verbatim in a toast on the join
@@ -2768,6 +2775,12 @@ async def public_config():
             # Whether checkout can run. The page falls back to the old payment link when
             # this is false, so the switchover needs no coordinated deploy.
             "stripe_ready": billing.configured(),
+            # WHICH PLANS HAVE A PRICE BEHIND THEM, monthly first. Served rather than
+            # assumed for the same reason `trial_days` is: the page builds a button per
+            # plan, and a weekly button rendered against a backend with no weekly price is
+            # a button that 503s when pressed. Setting STRIPE_PRICE_ID_WEEKLY on Render
+            # makes the button appear at the same moment it makes checkout work.
+            "plans": billing.available_plans(),
             # THE OFFER, from the backend rather than hardcoded in the bundle, so changing
             # TRIAL_DAYS on Render changes what the page PROMISES at the same moment it
             # changes what checkout DOES. A page advertising ten free days against a

@@ -17,6 +17,7 @@ import auth
 import billing
 import signup
 import telegram_bot
+import trial_cap
 from pathlib import Path
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Tuple
@@ -1113,6 +1114,7 @@ def _public_user(u: dict) -> dict:
 
 @api_router.post("/billing/checkout")
 async def billing_checkout(plan: Optional[str] = None,
+                           expect_trial: bool = False,
                            user: dict = Depends(require_user)):
     """Start a subscription for the SIGNED-IN account.
 
@@ -1166,6 +1168,28 @@ async def billing_checkout(plan: Optional[str] = None,
     # let through on a closed day. A weekly subscriber is paying full price, so they
     # should be let through too, and that follows automatically from the trial being 0.
     trial = billing.trial_days_for(user, prior_subscription=prior, plan=plan)
+    # THE WEEK'S TEN FREE TRIALS, SPENT HERE OR NOT AT ALL.
+    #
+    # A FULL WEEK DOES NOT REFUSE THE SALE, it only withdraws the free days. Somebody who
+    # arrives as the eleventh person can still subscribe this minute at full price, and
+    # trial_cap.py's own header says why that distinction is the whole design: a cap that
+    # turned paying customers away would be a worse version of the signup window it
+    # replaces, whose default is off precisely because it did that.
+    #
+    # THE ONE CASE THAT IS REFUSED is somebody who was PROMISED the trial and lost the
+    # last slot between reading the page and pressing the button. `expect_trial` is what
+    # the page promised; charging them £20 instead, with no warning, is the bait and
+    # switch offerStillStands already exists to prevent on the other path — and it would
+    # land on a brand-new visitor during exactly the burst that filled the week. A 409
+    # they can read and act on is recoverable; a card charge is not.
+    capped = False
+    if trial > 0 and await trial_cap.full(db):
+        if expect_trial:
+            raise HTTPException(status_code=409, detail=(
+                "This week's free trials have all gone — the last one went while you were "
+                "signing in. Join the waiting list for next week's, or subscribe now at "
+                "full price and skip the queue."))
+        trial, capped = 0, True
     if signup.blocks(is_trial=trial > 0):
         raise HTTPException(status_code=409, detail=signup.closed_message())
     try:
@@ -1193,7 +1217,12 @@ async def billing_checkout(plan: Optional[str] = None,
         # button to press in the first place.
         url = await asyncio.to_thread(billing.create_checkout_session,
                                       user, customer_id, trial, plan)
-        return {"url": url, "plan": plan or billing.PLAN_MONTHLY}
+        # `trial_days` and `capped` are what was ACTUALLY granted, not what was asked for.
+        # The page does not need them to redirect, but a checkout that silently granted
+        # nothing was previously indistinguishable from one that granted a week, and that
+        # made the cap untestable from outside.
+        return {"url": url, "plan": plan or billing.PLAN_MONTHLY,
+                "trial_days": trial, "capped": capped}
     except Exception as e:
         logger.exception("stripe: checkout failed for %s", user["user_id"])
         # NOT STRIPE'S OWN WORDS. `detail` is rendered verbatim in a toast on the join
@@ -1201,6 +1230,115 @@ async def billing_checkout(plan: Optional[str] = None,
         # sk_live_" over a payment form. The detail is in the log above and in
         # /api/billing/status, which explains it better than Stripe does.
         raise HTTPException(status_code=502, detail=billing.checkout_error_message(e))
+
+
+# ----------------------------- The waiting list -----------------------------
+# WHAT THE ELEVENTH PERSON DOES. trial_cap caps the free week at ten a week, and a cap
+# with nothing behind it is just a closed door — which is the thing signup.py's own default
+# was turned off for avoiding badly. This is the something: a place to leave your name, so
+# the scarcity produces a list of interested people rather than a bounce.
+#
+# SIGNED IN, NOT AN EMAIL BOX, and that is a deliberate trade. It costs a Google button in
+# front of a free action, and it buys three things an email field cannot: the entries are
+# real accounts rather than typos, nobody can fill the list with other people's addresses,
+# and when a slot opens the operator can grant access to an account that already exists
+# instead of emailing a stranger and hoping.
+#
+# THERE IS NO AUTOMATIC INVITE, AND THE COPY MUST NOT IMPLY ONE. This backend cannot send
+# email — there is no SMTP, no provider, nothing — so the only outbound channel is
+# Telegram, to the owner. The list notifies the OPERATOR, who admits people. Promising
+# "we'll email you on Monday" would be promising a thing no code here can do.
+
+
+async def _waitlist_position(uid: str) -> int:
+    """Where in the queue this account sits, 1-based. 0 when it is not on the list.
+
+    Oldest first, by `created_at`, which is the only order a queue can defensibly have.
+    Counting the entries ahead of you rather than storing a number, because a stored
+    position is wrong the moment anybody leaves.
+    """
+    mine = await db.waitlist.find_one({"user_id": uid}, {"_id": 0, "created_at": 1})
+    if not mine:
+        return 0
+    ahead = await db.waitlist.count_documents({"created_at": {"$lt": mine["created_at"]}})
+    return ahead + 1
+
+
+@api_router.get("/waitlist")
+async def waitlist_me(user: dict = Depends(require_user)):
+    """This account's own place in the queue, for the join page to render."""
+    pos = await _waitlist_position(user["user_id"])
+    return {"on_list": bool(pos), "position": pos,
+            "waiting": await db.waitlist.count_documents({}),
+            "trial_cap": await trial_cap.state(db)}
+
+
+@api_router.post("/waitlist")
+async def waitlist_join(user: dict = Depends(require_user)):
+    """Put this account on the list for next week's trials."""
+    if user.get("member"):
+        # They are already in. A waiting list for something you have reads as a bug about
+        # who the site thinks you are.
+        raise HTTPException(status_code=409,
+                            detail="You're already a member — there's nothing to wait for")
+    state = await trial_cap.state(db)
+    if not state["full"]:
+        # REFUSED WHILE A SLOT EXISTS, rather than quietly accepted. Somebody joining a
+        # queue they could walk straight past is a person who will wait a week for
+        # something that was available, and blame the site when they find out.
+        raise HTTPException(status_code=409, detail=(
+            "There's a free trial available right now — no need to wait. "
+            "Start it from the join page."))
+    now = datetime.now(timezone.utc).isoformat()
+    # Upsert on user_id, so pressing twice is one entry and does not move anybody's place:
+    # `created_at` is written on insert only.
+    await db.waitlist.update_one(
+        {"user_id": user["user_id"]},
+        {"$setOnInsert": {"user_id": user["user_id"], "created_at": now},
+         # Refreshed each time, because a name or email can change on the account and the
+         # operator reads these to decide who to admit.
+         "$set": {"name": user.get("name") or "", "email": user.get("email") or "",
+                  "seen_at": now}},
+        upsert=True)
+    pos = await _waitlist_position(user["user_id"])
+    # THE OPERATOR IS TOLD, because nothing else would tell them. The list is only useful
+    # if somebody acts on it, and an unwatched collection in Mongo is not a waiting list.
+    # Wrapped so a Telegram outage cannot fail a join that already succeeded.
+    if telegram_bot.OWNER_CHAT_ID:
+        try:
+            await telegram_bot.send(telegram_bot.OWNER_CHAT_ID, (
+                f"Waiting list: {user.get('name') or 'someone'} joined "
+                f"({user.get('email') or 'no email'}) — #{pos} in the queue. "
+                f"This week's {state['cap']} trials are gone."))
+        except Exception:                               # noqa: BLE001 - reported, not raised
+            logger.exception("waitlist: could not notify the owner")
+    return {"on_list": True, "position": pos,
+            "waiting": await db.waitlist.count_documents({})}
+
+
+@api_router.delete("/waitlist")
+async def waitlist_leave(user: dict = Depends(require_user)):
+    """Come off the list. Cheap to offer, and a list you cannot leave is one people think
+    twice about joining."""
+    res = await db.waitlist.delete_one({"user_id": user["user_id"]})
+    return {"on_list": False, "removed": res.deleted_count}
+
+
+@api_router.get("/waitlist/all")
+async def waitlist_all(token: Optional[str] = None, limit: int = 200):
+    """The whole queue, oldest first — the operator's view.
+
+    BEHIND TOOLS_TOKEN because it is a list of people's names and email addresses. There
+    is no admin account on this site, so the token is the only thing that distinguishes
+    the operator from a visitor who guessed the path.
+    """
+    _check_tools_token(token)
+    rows = await db.waitlist.find({}, {"_id": 0}).sort("created_at", 1).to_list(
+        max(1, min(1000, limit)))
+    for i, r in enumerate(rows, 1):
+        r["position"] = i
+    return {"waiting": await db.waitlist.count_documents({}),
+            "trial_cap": await trial_cap.state(db), "rows": rows}
 
 
 @api_router.post("/billing/portal")
@@ -2786,12 +2924,29 @@ async def public_config():
             # a button that 503s when pressed. Setting STRIPE_PRICE_ID_WEEKLY on Render
             # makes the button appear at the same moment it makes checkout work.
             "plans": billing.available_plans(),
+            # WHAT STRIPE WILL ACTUALLY CHARGE, so the page stops carrying prices of its
+            # own. It carried "£7" against a Stripe price of £7.99 — a number typed in two
+            # places disagreed, and the half that was wrong was the half on the payment
+            # page. Cached for an hour inside billing.plan_prices, so this is a dictionary
+            # lookup rather than a Stripe round trip per visitor. None when Stripe cannot
+            # be read, and the page falls back to its own copy rather than showing blanks.
+            "plan_prices": await asyncio.to_thread(billing.plan_prices),
             # THE OFFER, from the backend rather than hardcoded in the bundle, so changing
             # TRIAL_DAYS on Render changes what the page PROMISES at the same moment it
             # changes what checkout DOES. A page advertising ten free days against a
             # checkout that grants none is the one version of this worth designing against.
             # 0 means no trial is running and the page says nothing about one.
             "trial_days": billing.TRIAL_DAYS,
+            # HOW MANY FREE TRIALS ARE LEFT THIS WEEK, served whole for the same reason
+            # the signup window below it is: the page has to be able to show a waiting
+            # list INSTEAD of a trial it cannot deliver, and the only way the promise and
+            # the checkout cannot drift is for both to read one source. `left` is what the
+            # page counts down; `full` is what swaps the offer for the list.
+            #
+            # Costs one count_documents per /api/config, on an indexed-by-nothing field
+            # with a few hundred documents behind it. Measured at well under a
+            # millisecond, and trial_cap.taken fails open to 0 if it cannot run at all.
+            "trial_cap": await trial_cap.state(db),
             # WHEN THE DOOR IS OPEN. Served whole — open/closed, the day it opens, the
             # next date and the sentence to show — so the page renders the closed state
             # without reimplementing the rule and drifting from what checkout enforces.
@@ -14405,6 +14560,12 @@ async def billing_status(token: Optional[str] = None):
     # billing work" that a valid key and price say nothing about. None means no event has
     # ever been recorded, which after a real checkout is the loudest possible answer.
     out["last_webhook"] = await _last_webhook()
+    # THE WEEK'S FREE-TRIAL ALLOWANCE, beside the thing that grants it. This is the one
+    # URL anybody checks when billing looks wrong, and "why has the trial stopped being
+    # offered" is now a question it can answer — the alternative is reading it off the
+    # public config and working out whether `full` was the cause.
+    out["trial_cap"] = await trial_cap.state(db)
+    out["waitlist"] = await db.waitlist.count_documents({})
     return out
 
 

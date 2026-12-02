@@ -1,12 +1,14 @@
 import { useState, useEffect, useRef } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { CornerDownRight, Check, ExternalLink, ArrowRight, Loader2 } from "lucide-react";
+import { CornerDownRight, Check, ExternalLink, ArrowRight, Loader2, Clock } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import Faq from "@/components/Faq";
 import { supportPhrase } from "@/lib/support";
 import { trialOffer, offerStillStands } from "@/lib/trialOffer";
 import { closedNotice } from "@/lib/signupWindow";
+import { trialAvailable, scarcityNote, capNotice } from "@/lib/trialCap";
+import { priceLabel, periodLabel, planNote } from "@/lib/planPrice";
 import {
   summarise, totalLabel, periodNote, signedUnits, unitsTone,
 } from "@/lib/resultsSummary";
@@ -37,15 +39,17 @@ import { useAuth } from "@/context/AuthContext";
 // The backend value wins; the build-time one is kept only as a fallback so an older
 // deployment does not lose its link.
 const BUILD_JOIN_URL = process.env.REACT_APP_JOIN_URL || "";
+// THE MONTHLY PRICE, STILL A CONSTANT, AND ONLY FOR THE PROSE AROUND THE BUTTONS —
+// the refund promise, the FAQ, the "then £20/month" after a trial headline. The
+// PRICES ON THE PLAN CARDS come from Stripe now, via /api/config's plan_prices.
+//
+// WHY THE SPLIT. This used to carry a weekly price too, under a comment warning that
+// "a mismatch shows a visitor one number and charges another" — and then it did
+// exactly that: Stripe was set up at £7.99 and this page advertised £7. A number
+// typed in two places disagrees eventually, and the half that is wrong is the half
+// nobody redeploys. So the numbers that take money are served, and what is left here
+// is the sentence copy that would read oddly as a bare figure.
 const PRICE = "£20";
-// WEEKLY IS PRICED HERE AND IN STRIPE, and the two have to be set together —
-// this is only the label. The real amount is whatever STRIPE_PRICE_ID_WEEKLY
-// points at, so a mismatch shows a visitor one number and charges another.
-// Kept beside the monthly price so nobody changes one without seeing the other.
-const WEEKLY_PRICE = "£7";
-// Said out loud rather than left for the reader to multiply: four weeks is more
-// than a month, and a page that hides that is selling the dearer option quietly.
-const WEEKLY_PER_MONTH = "about £30";
 
 // Which colour a unit figure wears. Keyed off unitsTone so the rows and the total
 // cannot disagree about what counts as up.
@@ -79,9 +83,18 @@ export default function Join() {
   // — see billing.available_plans. Defaults to monthly alone, which is what this
   // page offered before weekly existed.
   const [plans, setPlans] = useState(["monthly"]);
-  // Which one the visitor picked. Monthly stays the default and the thing the
-  // trial copy is written about.
-  const [plan, setPlan] = useState("monthly");
+  // THE WEEK'S TRIAL ALLOWANCE, whole, from the backend — see lib/trialCap. The page has
+  // to know BEFORE the click, because a spent week changes what the monthly button is
+  // allowed to promise.
+  const [capState, setCapState] = useState(null);
+  // WHAT STRIPE WILL CHARGE, keyed by plan. Null until the config arrives, and null for
+  // good if Stripe cannot be read — lib/planPrice falls back to its own copy rather than
+  // rendering a blank where a price belongs.
+  const [planPrices, setPlanPrices] = useState(null);
+  // Whether this account is on the waiting list, and where. Only fetched for a signed-in
+  // non-member looking at a spent week — there is nothing to ask about otherwise.
+  const [waitlist, setWaitlist] = useState(null);
+  const [waitBusy, setWaitBusy] = useState(false);
   // How many free days checkout will actually grant. From the backend, so switching the
   // trial off there silences this page in the same moment rather than leaving it
   // advertising an offer Stripe no longer honours.
@@ -91,10 +104,14 @@ export default function Join() {
   // Named in the guarantee below and in the FAQ, so "just ask" says who to ask.
   const [support, setSupport] = useState("");
   const [busy, setBusy] = useState(false);
-  // Did they press Subscribe before signing in? Only then does signing in continue
-  // straight to payment. Someone who signs in to look around must not be thrown at a
-  // checkout page they never asked for.
-  const [intent, setIntent] = useState(false);
+  // WHICH PLAN THEY PRESSED before signing in — null when they pressed nothing. Only then
+  // does signing in continue straight to payment. Someone who signs in to look around must
+  // not be thrown at a checkout page they never asked for.
+  //
+  // IT HOLDS THE PLAN NAME RATHER THAN A BOOLEAN, which is what made the separate buttons
+  // possible: the click itself now says which subscription it is for, so there is no
+  // shared selection for the sign-in to carry and no way for the two to disagree.
+  const [intent, setIntent] = useState(null);
   // WHAT THEY WERE PROMISED WHEN THEY PRESSED IT. A signed-out visitor is shown the trial
   // because nothing on the page can tell whether they have had one — see lib/trialOffer.
   // Signing in is where that becomes knowable, and this is what makes the answer matter.
@@ -116,22 +133,25 @@ export default function Join() {
   //
   // DONE BY ZEROING THE DAYS rather than by a second branch inside trialOffer: that
   // function already renders the no-trial copy for 0 days, and it under-promises by
-  // design, so this reuses the path that is already right instead of adding one.
-  const offerDays = plan === "weekly" ? 0 : trialDays;
-  const offer = trialOffer({ trialDays: offerDays, user, member, stripeReady });
-
-  // CHANGING THE PLAN WITHDRAWS THE CLICK. `intentTrial` records what somebody was
-  // promised when they pressed Subscribe, and switching plan afterwards changes that
-  // promise — leaving it set would send a visitor who clicked "Start 7 days free" and then
-  // chose weekly into the withdrawn-offer screen, blaming them for a change they made on
-  // purpose. Resetting puts them back in front of a button whose copy is true.
-  const choosePlan = (p) => {
-    if (p === plan) return;
-    setPlan(p);
-    setIntent(false);
-    setIntentTrial(false);
-    setWithdrawn(false);
-  };
+  // design, so this reuses the path that is already right instead of adding one. The
+  // weekly cap does the same thing for the same reason, which is why one expression
+  // handles both.
+  const capFull = !trialAvailable(capState);
+  const offerFor = (p) => trialOffer({
+    trialDays: p === "weekly" || capFull ? 0 : trialDays,
+    user, member, stripeReady,
+  });
+  // The monthly offer IS the trial offer: it is the only plan that carries one. Kept under
+  // the old name because the withdrawn-offer rule and the signup window both ask about it.
+  const offer = offerFor("monthly");
+  // COULD THIS PERSON HAVE A TRIAL IF THERE WERE ONE LEFT? A different question from
+  // `offer`, and the waiting list turns on it: somebody who has already had their free
+  // week must not be shown a queue for next week's, because they would never have got one
+  // either way. Asked by ignoring the cap and nothing else.
+  const trialIfSlots = trialOffer({ trialDays, user, member, stripeReady });
+  const capNote = member ? null
+    : capNotice({ cap: capState, trialEligible: trialIfSlots.eligible });
+  const scarcity = member ? "" : scarcityNote(capState);
   // Null unless THIS visitor is shut out — a member is never blocked from a
   // page they are already past, and under a trial-only scope somebody paying
   // full price gets through on any day.
@@ -147,6 +167,8 @@ export default function Join() {
         setStripeReady(!!c?.stripe_ready);
         if (Array.isArray(c?.plans) && c.plans.length) setPlans(c.plans);
         setTrialDays(Number(c?.trial_days) || 0);
+        setCapState(c?.trial_cap || null);
+        setPlanPrices(c?.plan_prices || null);
         setSignupWin(c?.signup || null);
         setSupport(supportPhrase(c || {}));
       })
@@ -155,6 +177,21 @@ export default function Join() {
 
   // Google's button draws into a node rather than returning one — same as SignIn.
   useEffect(() => { if (!user) renderButton(signInSlot.current); }, [user, renderButton, clientId, intent]);
+
+  // ARE THEY ALREADY IN THE QUEUE? Asked only when the answer could change the page: a
+  // signed-in non-member, looking at a week whose trials have gone. Everybody else would
+  // be a request whose result is never rendered.
+  useEffect(() => {
+    if (!user || member || !capNote) return;
+    let live = true;
+    api.waitlist()
+      .then((w) => { if (live) setWaitlist(w); })
+      // Silent on purpose. Not knowing their queue position shows them the Join button,
+      // which is the right fallback — pressing it is idempotent on the backend.
+      .catch(() => {});
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, member, Boolean(capNote)]);
 
   // THE DEAD STOP THIS REMOVES. Signing in re-rendered the page with a Subscribe button
   // where the sign-in prompt had been, and the visitor had to notice that and click
@@ -178,25 +215,63 @@ export default function Join() {
     // trialOffer's own note claimed the copy corrects itself before checkout. It does not
     // when the click carries through the sign-in, which is exactly the case this catches.
     if (!offerStillStands({ clickedTrial: intentTrial, offer })) {
-      setIntent(false);
+      setIntent(null);
       setWithdrawn(true);
       return;
     }
-    setIntent(false);
-    subscribe(plan);
+    const chosen = intent;
+    setIntent(null);
+    // The plan comes from the click that started this, not from any shared selection —
+    // which is what makes two separate buttons safe to carry through a sign-in.
+    subscribe(chosen, intentTrial);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [intent, user, member, stripeReady]);
 
-  const subscribe = async (plan = "monthly") => {
+  // `expectTrial` is WHAT THE PRESSED BUTTON SAID, passed on so the backend can refuse
+  // rather than charge if the last free slot went in the meantime. Without it a visitor
+  // who pressed "Start 7 days free" during a busy Monday could land on a £20 payment page
+  // — the bait and switch offerStillStands prevents on the sign-in path, arriving by a
+  // different route.
+  const subscribe = async (chosen = "monthly", expectTrial = false) => {
     if (busy) return;
     setBusy(true);
     try {
-      const { url } = await api.billingCheckout(plan);
+      const { url } = await api.billingCheckout(chosen, expectTrial);
       window.location.href = url;
     } catch (e) {
       toast.error(e?.response?.data?.detail || "Couldn't start checkout");
+      // THE PAGE IS NOW OUT OF DATE, and a 409 is how it found out. Re-reading the config
+      // swaps the trial copy for the waiting list, so the next thing they see is true —
+      // otherwise the same button sits there promising the same vanished free week.
+      api.config().then((c) => setCapState(c?.trial_cap || null)).catch(() => {});
       setBusy(false);
     }
+  };
+
+  // JOIN OR LEAVE THE QUEUE. Both re-read their own result rather than guessing at it,
+  // because the position depends on everybody else's entries too.
+  const joinWaitlist = async () => {
+    if (waitBusy) return;
+    setWaitBusy(true);
+    try {
+      setWaitlist(await api.waitlistJoin());
+      toast.success("You're on the list — I'll be in touch when a slot opens");
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Couldn't join the list");
+    }
+    setWaitBusy(false);
+  };
+
+  const leaveWaitlist = async () => {
+    if (waitBusy) return;
+    setWaitBusy(true);
+    try {
+      await api.waitlistLeave();
+      setWaitlist({ on_list: false, position: 0 });
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Couldn't leave the list");
+    }
+    setWaitBusy(false);
   };
 
   return (
@@ -278,31 +353,64 @@ export default function Join() {
         </section>
 
         <section className="bg-card border border-border rounded-lg p-5" data-testid="join-cta">
-          {/* THE TRIAL LEADS, because it is the thing being offered and the price is the
-              thing being asked. `offer` is false-y whenever there is nothing to promise —
-              trial switched off, already a member, or an account that has subscribed
-              before — so the page falls back to the plain price with no branching here. */}
-          {offer.eligible ? (
-            <div className="flex flex-wrap items-baseline gap-x-2" data-testid="join-trial">
-              <span className="font-head font-bold text-3xl text-primary">{offer.headline}</span>
-              <span className="text-muted-foreground">then {PRICE}/month</span>
-              <span className="ml-auto text-xs text-muted-foreground">cancel any time</span>
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-baseline gap-x-2">
-              <span className="font-head font-bold text-3xl">{PRICE}</span>
-              <span className="text-muted-foreground">per month</span>
-              <span className="ml-auto text-xs text-muted-foreground">cancel any time</span>
-            </div>
-          )}
-          {/* SAID HERE RATHER THAN LEFT TO STRIPE'S CHECKOUT. A trial that mentions the
-              card only once someone is already on the payment page is how a service
-              collects chargebacks and a reputation — the person who felt tricked is the
-              one who tells everybody. */}
-          {offer.eligible && !closed && (
-            <p className="mt-2 text-sm text-muted-foreground" data-testid="join-trial-note">
-              {offer.note}
+          {/* THE SCARCITY LINE, and it only appears when the number is small enough to
+              mean something — see trialCap.scarcityNote. "10 of 10 left" is not scarcity,
+              it is an attendance figure. */}
+          {scarcity && !closed && (
+            <p className="flex items-center gap-2 text-sm font-medium text-primary"
+               data-testid="join-scarcity">
+              <Clock className="h-4 w-4 shrink-0" />{scarcity}
             </p>
+          )}
+          {/* WHAT REPLACES THE TRIAL WHEN THE WEEK'S TEN HAVE GONE. Not a locked door:
+              both plans are still on sale below this, at full price, and this says so.
+              The queue is the free route, and the only thing that is actually unavailable
+              until Monday. */}
+          {capNote && !closed && (
+            <div className={`${scarcity ? "mt-3" : ""} rounded-md border border-border bg-secondary/40 p-4`}
+                 data-testid="join-cap">
+              <p className="font-head font-semibold">{capNote.headline}</p>
+              <p className="mt-1 text-sm text-muted-foreground leading-relaxed">
+                {capNote.reason}
+              </p>
+              {/* SIGNED IN IS WHERE A QUEUE POSITION CAN EXIST. A signed-out visitor is
+                  told what the list is and joins it with the same Google button they
+                  would have used to subscribe — no second contact form, and nothing here
+                  collects an address the backend could not write to anyway. */}
+              {!user ? (
+                <p className="mt-3 text-sm text-muted-foreground">
+                  Sign in below to take a place in the queue, or subscribe now at full
+                  price and skip it.
+                </p>
+              ) : waitlist?.on_list ? (
+                <div className="mt-3 flex flex-wrap items-center gap-3"
+                     data-testid="join-waitlist-on">
+                  <span className="text-sm text-emerald-400 font-medium">
+                    You're #{waitlist.position} in the queue
+                  </span>
+                  <button onClick={leaveWaitlist} disabled={waitBusy}
+                    data-testid="join-waitlist-leave"
+                    className="text-xs text-muted-foreground hover:text-foreground underline disabled:opacity-50">
+                    leave the list
+                  </button>
+                </div>
+              ) : (
+                <button onClick={joinWaitlist} disabled={waitBusy}
+                  data-testid="join-waitlist-join"
+                  className="mt-3 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-secondary border border-border font-semibold hover:bg-white/10 transition-colors disabled:opacity-50">
+                  {waitBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                  Join the waiting list
+                </button>
+              )}
+              {/* NO PROMISE THIS BACKEND CANNOT KEEP. There is no email anywhere in this
+                  service, so the list cannot send anybody anything — it tells the
+                  operator, who admits people by hand. Saying "we'll email you Monday"
+                  would be inventing a mechanism. */}
+              <p className="mt-2 text-xs text-muted-foreground/70">
+                The list reaches me directly. There's no automatic email — I add people as
+                slots open, oldest first.
+              </p>
+            </div>
           )}
           {/* THE TERMS CHANGED BETWEEN THE CLICK AND THE CHECKOUT, so they get told rather
               than carried. Signing in is the first moment the page can know they have had
@@ -356,72 +464,129 @@ export default function Join() {
               When Stripe is not configured the old payment link is used instead, and that
               link cannot be tied to an account — so demanding one first would be friction
               buying nothing. Signed-out visitors go straight to it. */}
-          {/* THE PLAN PICKER, and it only exists when the backend says a second plan
-              does — `plans` comes from /api/config, which reads billing.available_plans.
-              One plan means no picker at all, which is the page exactly as it was.
+          {/* ONE CARD PER PLAN, EACH WITH ITS OWN BUTTON.
 
-              MONTHLY IS SELECTED AND LISTED FIRST on purpose. It is the cheaper way to
-              buy a month, it is what the trial copy is written about, and a picker that
-              defaulted to the dearer option would be doing something this page should not.
-              The per-month cost of weekly is spelled out rather than left for the reader
-              to multiply. */}
-          {stripeReady && plans.length > 1 && (
-            <div className="mt-4 grid grid-cols-2 gap-2" data-testid="join-plans">
-              {plans.map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  onClick={() => choosePlan(p)}
-                  data-testid={`join-plan-${p}`}
-                  aria-pressed={plan === p}
-                  className={`px-3 py-2.5 rounded-md border text-left transition-colors ${
-                    plan === p ? "border-primary bg-primary/10"
-                               : "border-border bg-secondary hover:bg-white/5"}`}>
-                  <span className="block text-sm font-semibold">
-                    {p === "weekly" ? `${WEEKLY_PRICE}/week` : `${PRICE}/month`}
-                  </span>
-                  <span className="block text-[11px] text-muted-foreground mt-0.5">
-                    {p === "weekly" ? `${WEEKLY_PER_MONTH} a month · cancel any week`
-                                    : "Best value · cancel any time"}
-                  </span>
-                </button>
-              ))}
+              IT USED TO BE A PICKER AND ONE SHARED BUTTON, and the shared button was the
+              problem: its copy had to swap between "Start 7 days free" and "Subscribe —
+              £7/week" depending on a selection made elsewhere on the page, so what the
+              button promised depended on something the reader had to remember doing. That
+              is also what `choosePlan` existed for — it had to withdraw a click whenever
+              the selection moved underneath it, because the promise recorded at the press
+              no longer matched the plan. Separate buttons delete that whole class of bug:
+              the click itself names the plan AND the promise, and nothing can change
+              either between the press and the checkout.
+
+              MONTHLY FIRST, because `plans` is served monthly-first and because it is the
+              cheaper way to buy a month — and the per-month cost of weekly is spelled out
+              rather than left for the reader to multiply. */}
+          {stripeReady && !member && (
+            <div className="mt-4 space-y-3" data-testid="join-plans">
+              {plans.map((p) => {
+                const weekly = p === "weekly";
+                const po = offerFor(p);
+                // EVERY FIGURE ON THIS CARD IS THE ONE STRIPE WILL CHARGE. `priceLabel`
+                // falls back to its own copy only when the backend could not read Stripe
+                // at all — see lib/planPrice for why none of this is a constant any more.
+                const sp = planPrices?.[p] || null;
+                const amount = priceLabel(sp, p);
+                const period = periodLabel(sp, p);
+                // The waiting list is the free route; a card must not also offer the
+                // trial, or the page offers the same vanished week twice.
+                //
+                // THE BUTTON NAMES ITS OWN PLAN'S PRICE. The shared button this replaced
+                // read "Subscribe — £20/month" while weekly was selected, because its
+                // label came from a constant and its plan came from a toggle somewhere
+                // else. Both now come from the card it sits in.
+                const cta = po.eligible ? po.cta
+                  : `Subscribe — ${amount}/${weekly ? "week" : "month"}`;
+                const pressed = intent === p;
+                return (
+                  <div key={p} data-testid={`join-plan-${p}`}
+                    className={`rounded-md border p-4 ${
+                      pressed ? "border-primary bg-primary/5" : "border-border bg-secondary/30"}`}>
+                    <div className="flex flex-wrap items-baseline gap-x-2">
+                      <span className="font-head font-semibold text-sm text-muted-foreground uppercase tracking-wide">
+                        {weekly ? "Weekly" : "Monthly"}
+                      </span>
+                      <span className="ml-auto font-head font-bold text-2xl">
+                        {amount}
+                      </span>
+                      <span className="text-sm text-muted-foreground">{period}</span>
+                    </div>
+                    {/* THE TRIAL HEADLINE BELONGS TO THE CARD THAT CARRIES IT. Weekly
+                        never has one — a seven-day trial on a weekly plan is the whole
+                        first billing period — and that is now visible rather than
+                        implied by a button's wording. */}
+                    <p className="mt-1 text-sm">
+                      {po.eligible ? (
+                        <>
+                          <span className="text-primary font-semibold">{po.headline}</span>
+                          <span className="text-muted-foreground">
+                            , then {PRICE}/month · cancel any time
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-muted-foreground">{planNote(sp, p)}</span>
+                      )}
+                    </p>
+                    {/* SAID HERE RATHER THAN LEFT TO STRIPE'S CHECKOUT. A trial that
+                        mentions the card only once someone is already on the payment page
+                        is how a service collects chargebacks and a reputation — the person
+                        who felt tricked is the one who tells everybody. */}
+                    {po.eligible && (
+                      <p className="mt-2 text-xs text-muted-foreground leading-relaxed"
+                         data-testid={`join-trial-note-${p}`}>
+                        {po.note}
+                      </p>
+                    )}
+                    {user ? (
+                      <button
+                        onClick={() => subscribe(p, po.eligible)}
+                        disabled={busy}
+                        data-testid={`join-button-${p}`}
+                        className={`mt-3 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md font-semibold transition-opacity disabled:opacity-50 ${
+                          weekly ? "bg-secondary border border-border hover:bg-white/10"
+                                 : "bg-primary text-black hover:opacity-90"}`}>
+                        {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                        {cta} <ExternalLink className="h-4 w-4" />
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => { setIntentTrial(po.eligible); setIntent(p); }}
+                        data-testid={`join-button-${p}`}
+                        className={`mt-3 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md font-semibold transition-opacity ${
+                          weekly ? "bg-secondary border border-border hover:bg-white/10"
+                                 : "bg-primary text-black hover:opacity-90"}`}>
+                        {cta}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
-          {!user && stripeReady ? (
-            !intent ? (
-              <button
-                onClick={() => { setIntentTrial(offer.eligible); setIntent(true); }}
-                data-testid="join-button"
-                className="mt-4 w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-md bg-primary text-black font-semibold hover:opacity-90 transition-opacity">
-                {offer.eligible ? offer.cta : `Subscribe — ${PRICE}/month`}
-              </button>
-            ) : (
-              <div className="mt-4" data-testid="join-signin">
-                <p className="text-sm text-muted-foreground mb-3">
-                  One step first — sign in, and you'll go straight to payment. It's how
-                  you'll manage or cancel afterwards.
-                </p>
-                <div className="flex justify-center" ref={signInSlot} />
-              </div>
-            )
-          ) : member ? (
+          {/* THE SIGN-IN STEP SITS UNDER BOTH CARDS rather than replacing the one that
+              was pressed, so the plan they chose stays on screen while they do it — the
+              pressed card is outlined. Presented as one action: press, sign in, arrive at
+              payment. The account is a step in buying, not a hurdle in front of it. */}
+          {!user && stripeReady && intent && (
+            <div className="mt-4" data-testid="join-signin">
+              <p className="text-sm text-muted-foreground mb-3">
+                One step first — sign in, and you'll go straight to payment for the{" "}
+                {intent === "weekly" ? "weekly" : "monthly"} plan. It's how you'll manage
+                or cancel afterwards.
+              </p>
+              <div className="flex justify-center" ref={signInSlot} />
+            </div>
+          )}
+          {member ? (
             <button
               onClick={() => navigate("/account")}
               data-testid="join-already-member"
               className="mt-4 w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-md bg-secondary border border-border font-semibold hover:bg-white/10 transition-colors">
               You're already a member — go to your account
             </button>
-          ) : user && stripeReady ? (
-            <button
-              onClick={() => subscribe(plan)}
-              disabled={busy}
-              data-testid="join-button"
-              className="mt-4 w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-md bg-primary text-black font-semibold hover:opacity-90 transition-opacity disabled:opacity-50">
-              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-              Subscribe <ExternalLink className="h-4 w-4" />
-            </button>
-          ) : joinUrl ? (
+          ) : stripeReady ? null : joinUrl ? (
             // Fallback to the old payment link while Stripe keys are not configured, so
             // the page can still take money during the switchover. Anyone arriving this
             // way has no linked subscription and redeems a code as before.

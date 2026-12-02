@@ -28,6 +28,8 @@ import os
 from datetime import datetime, timezone
 from typing import Optional
 
+import trial_cap
+
 logger = logging.getLogger(__name__)
 
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "").strip()
@@ -100,6 +102,76 @@ def available_plans() -> list:
         out.append(PLAN_MONTHLY)
     if STRIPE_PRICE_ID_WEEKLY:
         out.append(PLAN_WEEKLY)
+    return out
+
+
+# THE PRICES, AS STRIPE HOLDS THEM, cached.
+#
+# WHY THIS EXISTS AT ALL. The join page carried the prices as constants in its own bundle,
+# with a comment warning that "a mismatch shows a visitor one number and charges another".
+# That is exactly what then happened: the weekly price was set up in Stripe at £7.99 and
+# the page advertised £7. A number typed in two places is a number that will disagree, and
+# the half that is wrong is always the half nobody redeploys.
+#
+# So the page is told what Stripe will actually charge. There is one source now, and it is
+# the one that takes the money.
+#
+# CACHED BECAUSE /api/config IS EVERY PAGE LOAD. check() carries a note explaining why it
+# is not wired into that endpoint — two live Stripe calls per visitor would put an outage
+# at Stripe in the path of the whole site. The same reasoning applies here, so the answer
+# is fetched at most once an hour and served from memory in between. A price changes when
+# somebody edits it in the dashboard, which is not a thing that needs to be noticed inside
+# a minute.
+_PRICE_TTL = 3600.0
+_price_cache: dict = {"at": 0.0, "plans": None}
+
+
+def _price_summary(price_id: str) -> Optional[dict]:
+    """One price, as the page needs it, or None if Stripe will not say."""
+    if not price_id:
+        return None
+    price = _as_dict(_stripe().Price.retrieve(price_id))
+    recurring = price.get("recurring") or {}
+    amount = price.get("unit_amount")
+    if amount is None:
+        return None
+    return {"amount": amount, "currency": (price.get("currency") or "gbp").lower(),
+            "label": _money(amount, price.get("currency")),
+            "interval": recurring.get("interval") or "",
+            "interval_count": recurring.get("interval_count") or 1}
+
+
+def plan_prices(force: bool = False) -> Optional[dict]:
+    """{"monthly": {...}, "weekly": {...}} — what Stripe will charge, or None.
+
+    FAILS SOFT, DELIBERATELY. None means "ask the page to use its own fallback copy"
+    rather than an error, because a Stripe outage must not blank out the prices on a
+    payment page. The stale cache is preferred over nothing: a price that was right an
+    hour ago is a far better answer than no price at all.
+    """
+    import time
+    now = time.time()
+    if not force and _price_cache["plans"] is not None \
+            and now - _price_cache["at"] < _PRICE_TTL:
+        return _price_cache["plans"]
+    if not configured():
+        return None
+    out = {}
+    for plan, pid in ((PLAN_MONTHLY, STRIPE_PRICE_ID), (PLAN_WEEKLY, STRIPE_PRICE_ID_WEEKLY)):
+        if not pid:
+            continue
+        try:
+            summary = _price_summary(pid)
+        except Exception:                               # noqa: BLE001 - reported, not raised
+            logger.exception("stripe: could not read the %s price", plan)
+            continue
+        if summary:
+            out[plan] = summary
+    if not out:
+        # Nothing came back. Keep whatever was cached rather than replacing good prices
+        # with an empty answer.
+        return _price_cache["plans"]
+    _price_cache.update({"at": now, "plans": out})
     return out
 
 
@@ -804,6 +876,26 @@ async def apply_subscription(db, sub: dict, user_id: Optional[str] = None) -> di
     # free week. Never unset, for the same reason.
     fields = {**_sub_fields(sub), "stripe_customer_id": customer_id,
               "had_subscription": True}
+
+    # WHEN THIS ACCOUNT'S FREE WEEK BEGAN, written once and never rewritten. It is what
+    # trial_cap counts, so it is the difference between "ten trials this week" being a
+    # fact and being an estimate.
+    #
+    # STRIPE'S OWN `trial_start`, NOT NOW, and the reconcile sweep is why. That sweep runs
+    # every twenty minutes and re-applies every subscription it finds, so it can be the
+    # first thing to see a trial that began days ago — on an instance that was asleep when
+    # the webhook arrived, which this backend normally is. Stamping the moment we noticed
+    # would file last Tuesday's trial under this week and eat a slot from it.
+    #
+    # Never overwritten, for the same reason `had_subscription` is not: the first trial is
+    # the one that counts, and a later event about the same account must not move it into
+    # a week it did not happen in.
+    if trial_cap.started_trial(sub) and not account.get(trial_cap.STARTED_FIELD):
+        began = sub.get("trial_start")
+        fields[trial_cap.STARTED_FIELD] = (
+            datetime.fromtimestamp(began, tz=timezone.utc).isoformat() if began
+            else datetime.now(timezone.utc).isoformat())
+
     active = is_active(sub.get("status"))
 
     if active:

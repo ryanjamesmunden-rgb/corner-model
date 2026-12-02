@@ -100,9 +100,21 @@ export const api = {
   // subscription, portal is where cancelling actually happens.
   // `plan` is omitted for monthly rather than sent explicitly, so a build that
   // predates weekly keeps calling the endpoint exactly as it always did.
-  billingCheckout: (plan) => axios.post(
-    `${API}/billing/checkout${plan && plan !== "monthly" ? `?plan=${encodeURIComponent(plan)}` : ""}`
-  ).then((r) => r.data),
+  // `expectTrial` is what the BUTTON PROMISED, not a request for a trial. The backend
+  // refuses rather than charging when it cannot honour it — see the cap check in
+  // billing_checkout. Sending it only when true keeps the old URL byte-identical for
+  // every call that promised nothing.
+  billingCheckout: (plan, expectTrial = false) => {
+    const q = new URLSearchParams();
+    if (plan && plan !== "monthly") q.set("plan", plan);
+    if (expectTrial) q.set("expect_trial", "true");
+    const qs = q.toString();
+    return axios.post(`${API}/billing/checkout${qs ? `?${qs}` : ""}`).then((r) => r.data);
+  },
+  // The waiting list, for when the week's free trials have gone.
+  waitlist: () => axios.get(`${API}/waitlist`).then((r) => r.data),
+  waitlistJoin: () => axios.post(`${API}/waitlist`).then((r) => r.data),
+  waitlistLeave: () => axios.delete(`${API}/waitlist`).then((r) => r.data),
   billingPortal: () => axios.post(`${API}/billing/portal`).then((r) => r.data),
   vipInvite: () => axios.get(`${API}/telegram/vip-invite`).then((r) => r.data),
   // cancel:false resumes a subscription that was set to end.

@@ -225,6 +225,31 @@ export const inWindow = (rows = [], first = null, last = null, tz = FINDER_TZ) =
 };
 
 /** One row: flag, line, team, run, model price, kick-off. */
+/**
+ * "· Emmen ship 5+ in 7/9" — the other half of the bet, where the row carries it.
+ *
+ * WHY THIS IS THE LINE WORTH ADDING. A run is a fact about one side and anybody can post
+ * one. What the DEFENCE has been conceding at the same line is the half nobody else holds,
+ * and it is the half that settles these: a nine-game run into a side that has allowed the
+ * line twice in ten is not the bet the run makes it look like.
+ *
+ * IT STATES THE COUNT, NEVER A RATE. "7/9" can be checked against the games; "78%" hides
+ * whether that was seven of nine or seventy of ninety, and a post whose numbers cannot be
+ * checked is the thing this account is not. Same rule as every other denominator here.
+ *
+ * ABSENT RATHER THAN GUESSED. A row with no opponent record — a conceded run, a match
+ * total, an opponent with too few games at the venue — returns "" and the row prints as it
+ * always did. Half a claim is worse than none.
+ */
+export const opponentShips = (r = {}) => {
+  const rec = r.projection?.opp_record;
+  const opp = r.next_fixture?.opponent;
+  if (!rec || !opp || !rec.games) return "";
+  // `thin` is the backend saying the venue pool was too small to read as a rate. The count
+  // is still true and still worth printing — it is the rate that would be the overclaim.
+  return `· ${opp} ship ${plus(r.line)} in ${rec.hits}/${rec.games}`;
+};
+
 export const finderRow = (r = {}, tz = FINDER_TZ) => {
   const run = runOf(r);
   const fair = num(r.projection?.fair_odds);
@@ -234,6 +259,7 @@ export const finderRow = (r = {}, tz = FINDER_TZ) => {
     plus(r.line),
     r.name || "",
     `${run}/${run}`,
+    opponentShips(r),
     // A run with no priced projection still earns its place — the run is the claim and
     // the price is the extra. Printing "null" or dropping the row would lose both.
     fair !== null && fair > 0 ? fair.toFixed(2) : "",

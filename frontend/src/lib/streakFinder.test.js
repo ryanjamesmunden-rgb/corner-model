@@ -298,3 +298,56 @@ describe("when it goes out and what it covers", () => {
     expect(londonDay("2026-09-25T23:30:00Z")).toBe("2026-09-26");
   });
 });
+
+
+describe("the opponent's half of the row", () => {
+  const row = (opp_record, opponent = "Emmen", line = 5) => ({
+    name: "Heracles", line, league_id: "ned-ed",
+    streak: { length: 17 },
+    next_fixture: { opponent, date: "2026-12-05T19:00:00+00:00", is_home: true },
+    projection: { fair_odds: 1.29, opp_record },
+  });
+
+  test("it states the count, never a rate", () => {
+    // "78%" hides whether that was seven of nine or seventy of ninety. A post whose
+    // numbers cannot be checked against the games is the thing this account is not.
+    const out = finderRow(row({ hits: 7, games: 9, pct: 77.8, thin: false }));
+    expect(out).toContain("Emmen ship 5+ in 7/9");
+    expect(out).not.toContain("77.8");
+    expect(out).not.toContain("%");
+  });
+
+  test("a thin pool still prints its count", () => {
+    // `thin` means the backend would not quote a RATE off it. The count is still true,
+    // and it is the rate that would have been the overclaim.
+    const out = finderRow(row({ hits: 4, games: 5, pct: null, thin: true }));
+    expect(out).toContain("Emmen ship 5+ in 4/5");
+  });
+
+  test("the line quoted is the ROW'S line, not a ladder's nearest rung", () => {
+    const out = finderRow(row({ hits: 3, games: 8, pct: 37.5, thin: false }, "Inter", 7));
+    expect(out).toContain("Inter ship 7+ in 3/8");
+  });
+
+  test("NO RECORD IS SILENCE, not half a claim", () => {
+    // A conceded run, a match total, or an opponent with no games at the venue. The row
+    // prints exactly as it did before the join existed.
+    for (const bad of [undefined, null, {}, { hits: 2, games: 0 }]) {
+      const out = finderRow(row(bad));
+      expect(out).toContain("Heracles");
+      expect(out).not.toContain("ship");
+    }
+  });
+
+  test("it never claims a record for an unnamed opponent", () => {
+    const r = row({ hits: 7, games: 9, pct: 77.8, thin: false });
+    delete r.next_fixture.opponent;
+    expect(finderRow(r)).not.toContain("ship");
+  });
+
+  test("the run and the price survive beside it", () => {
+    const out = finderRow(row({ hits: 7, games: 9, pct: 77.8, thin: false }));
+    expect(out).toContain("5+ Heracles 17/17");
+    expect(out).toContain("1.29");
+  });
+});

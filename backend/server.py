@@ -8998,6 +8998,30 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
                                             bl_map.get(t["league_id"], 0.0))
             if projection is not None:
                 projection["odds_source"] = odds_src.get(nf["fixture_id"])
+                # WHAT THE OPPONENT ACTUALLY SHIPS AT THIS ROW'S OWN LINE.
+                #
+                # `opp_conceded` beside it is an AVERAGE, and an average cannot answer the
+                # question a run invites: this side has cleared 5+ six times running, but
+                # how often has the defence they are about to meet allowed it? A 5.8
+                # average is consistent with conceding 5+ in nine of ten and with conceding
+                # it in four — those are different bets and the average cannot tell them
+                # apart.
+                #
+                # COUNTED AT `line`, NOT AT A LADDER'S FIXED RUNGS, so the number can never
+                # describe a different bet from the one the row is about. corner_counts
+                # answers a fixed set of lines and a row sitting between them would have to
+                # be shown the nearest, which is the mismatch gameShare already carries a
+                # scar for.
+                #
+                # TEAM OVERS ONLY. On a conceded run the bet is the OTHER side's corners
+                # and "what the opponent ships" would name the wrong defence entirely; on a
+                # match total neither side's conceding is the measurement.
+                if direction == "over" and subject == "team" and opp:
+                    rec = verified.record_at(
+                        verified.venue_games(_src(opp), opp_venue == "home"),
+                        line, "conceded")
+                    if rec:
+                        projection["opp_record"] = rec
                 if direction == "over" and subject == "team":
                     # THE WHOLE FIXTURE, not just this side's own corners. The row used to
                     # carry two rungs and a post built from it could only ever offer those

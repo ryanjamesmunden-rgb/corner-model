@@ -108,7 +108,30 @@ export default function Join() {
   // and any of the three can arrive after the first render.
   // stripeReady matters: without it the page falls back to a bare Payment Link,
   // which cannot grant a trial however many days the backend reports.
-  const offer = trialOffer({ trialDays, user, member, stripeReady });
+  // THE WEEKLY PLAN CARRIES NO TRIAL, and the page has to say so before the button is
+  // pressed rather than after. A seven-day trial on a weekly subscription is the whole
+  // first billing period, so the backend refuses it in trial_days_for — and a page that
+  // promised it anyway would be the bait-and-switch offerStillStands exists to catch,
+  // only this time the page would be the thing that was wrong.
+  //
+  // DONE BY ZEROING THE DAYS rather than by a second branch inside trialOffer: that
+  // function already renders the no-trial copy for 0 days, and it under-promises by
+  // design, so this reuses the path that is already right instead of adding one.
+  const offerDays = plan === "weekly" ? 0 : trialDays;
+  const offer = trialOffer({ trialDays: offerDays, user, member, stripeReady });
+
+  // CHANGING THE PLAN WITHDRAWS THE CLICK. `intentTrial` records what somebody was
+  // promised when they pressed Subscribe, and switching plan afterwards changes that
+  // promise — leaving it set would send a visitor who clicked "Start 7 days free" and then
+  // chose weekly into the withdrawn-offer screen, blaming them for a change they made on
+  // purpose. Resetting puts them back in front of a button whose copy is true.
+  const choosePlan = (p) => {
+    if (p === plan) return;
+    setPlan(p);
+    setIntent(false);
+    setIntentTrial(false);
+    setWithdrawn(false);
+  };
   // Null unless THIS visitor is shut out — a member is never blocked from a
   // page they are already past, and under a trial-only scope somebody paying
   // full price gets through on any day.
@@ -348,7 +371,7 @@ export default function Join() {
                 <button
                   key={p}
                   type="button"
-                  onClick={() => setPlan(p)}
+                  onClick={() => choosePlan(p)}
                   data-testid={`join-plan-${p}`}
                   aria-pressed={plan === p}
                   className={`px-3 py-2.5 rounded-md border text-left transition-colors ${

@@ -414,3 +414,46 @@ class TestTheWeeklyPlan:
         monkeypatch.setattr(billing, "STRIPE_PRICE_ID_WEEKLY", "")
         assert billing.configured() is True
         assert "weekly" not in billing.available_plans()
+
+
+class TestWeeklyGetsNoTrial:
+    """A seven-day trial on a weekly subscription is the whole first billing period."""
+
+    def setup_method(self):
+        self._days = billing.TRIAL_DAYS
+
+    def teardown_method(self):
+        billing.TRIAL_DAYS = self._days
+
+    def test_a_new_account_gets_the_trial_on_monthly_and_none_on_weekly(self, monkeypatch):
+        monkeypatch.setattr(billing, "TRIAL_DAYS", 7)
+        new = {"user_id": "u1"}
+        assert billing.trial_days_for(new, prior_subscription=False) == 7
+        assert billing.trial_days_for(new, prior_subscription=False, plan="monthly") == 7
+        assert billing.trial_days_for(new, prior_subscription=False, plan="weekly") == 0
+
+    def test_weekly_is_refused_the_trial_even_for_somebody_who_is_owed_one(self, monkeypatch):
+        # Not "they already had one" — a brand new customer, never subscribed, still gets
+        # nothing on weekly. The arithmetic is the reason, not their history.
+        monkeypatch.setattr(billing, "TRIAL_DAYS", 14)
+        assert billing.trial_days_for({"user_id": "u2"}, prior_subscription=False,
+                                      plan="weekly") == 0
+
+    def test_the_one_trial_per_customer_rule_still_applies_to_monthly(self, monkeypatch):
+        monkeypatch.setattr(billing, "TRIAL_DAYS", 7)
+        returning = {"user_id": "u3", "had_subscription": True}
+        assert billing.trial_days_for(returning, plan="monthly") == 0
+        assert billing.trial_days_for(returning, plan="weekly") == 0
+
+    def test_no_trial_configured_is_still_no_trial_on_either_plan(self, monkeypatch):
+        monkeypatch.setattr(billing, "TRIAL_DAYS", 0)
+        for plan in (None, "monthly", "weekly"):
+            assert billing.trial_days_for({"user_id": "u4"}, prior_subscription=False,
+                                          plan=plan) == 0
+
+    def test_an_unknown_plan_is_treated_as_monthly_HERE_TOO(self, monkeypatch):
+        # price_for falls back to monthly for junk, so the trial has to agree — otherwise
+        # ?plan=anual would buy a monthly subscription and be refused the monthly trial.
+        monkeypatch.setattr(billing, "TRIAL_DAYS", 7)
+        assert billing.trial_days_for({"user_id": "u5"}, prior_subscription=False,
+                                      plan="anual") == 7

@@ -1160,7 +1160,12 @@ async def billing_checkout(plan: Optional[str] = None,
             # flag, which is right far more often than either guess.
             logger.exception("stripe: could not check prior subscriptions for %s",
                              user["user_id"])
-    trial = billing.trial_days_for(user, prior_subscription=prior)
+    # THE PLAN IS PART OF THE TRIAL DECISION, because weekly gets none — see
+    # trial_days_for. It matters here and not only in Stripe: `signup.blocks` is asked
+    # whether this is a trial, and with SIGNUP_SCOPE=trial somebody paying full price is
+    # let through on a closed day. A weekly subscriber is paying full price, so they
+    # should be let through too, and that follows automatically from the trial being 0.
+    trial = billing.trial_days_for(user, prior_subscription=prior, plan=plan)
     if signup.blocks(is_trial=trial > 0):
         raise HTTPException(status_code=409, detail=signup.closed_message())
     try:

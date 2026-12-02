@@ -401,8 +401,21 @@ def checkout_error_message(exc: Exception) -> str:
             "Please try again in a few minutes.")
 
 
-def trial_days_for(user: dict, prior_subscription: Optional[bool] = None) -> int:
+def trial_days_for(user: dict, prior_subscription: Optional[bool] = None,
+                   plan: Optional[str] = None) -> int:
     """How many free days THIS account gets. Zero once they have subscribed before.
+
+    THE WEEKLY PLAN GETS NO TRIAL, and the arithmetic is the whole reason: a seven-day
+    trial on a weekly subscription is the entire first billing period. Somebody takes the
+    week, reads the card, and leaves before a charge is ever attempted — so the plan would
+    cost money to sell and collect none, which is not a trial, it is a giveaway with a
+    payment form attached. On a monthly subscription the same seven days is a quarter of
+    one period and the offer works as intended.
+
+    REFUSED HERE RATHER THAN BY NOT OFFERING IT. The join page already decides what to
+    PROMISE from this same function, so the promise and the charge cannot disagree — which
+    is the failure offerStillStands exists to catch, and the one way this change could
+    have made the page worse.
 
     ONE TRIAL PER CUSTOMER, and the thing that changed is what proves it.
 
@@ -420,6 +433,8 @@ def trial_days_for(user: dict, prior_subscription: Optional[bool] = None) -> int
     account that predates all of this still means what it used to.
     """
     if not TRIAL_DAYS:
+        return 0
+    if plan == PLAN_WEEKLY:
         return 0
     if prior_subscription is None:
         prior_subscription = bool((user or {}).get("had_subscription")

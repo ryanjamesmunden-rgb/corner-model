@@ -26,6 +26,49 @@ axios.interceptors.request.use((cfg) => {
   return cfg;
 });
 
+// THE BACKEND SLEEPS, AND A SLEEPING BACKEND LOOKED LIKE A BROKEN SITE.
+//
+// Render's free tier spins the instance down after about fifteen minutes idle, and the
+// first request back answers 502 for roughly a minute while it boots — measured at five
+// refusals over about 75 seconds. Nothing retried, so the first visitor after a quiet hour
+// got a page that rendered its shell and nothing else: an empty league selector, empty
+// boards, no error anywhere. A trialist reported it as "can't view anything, no games",
+// and the morning before — when the instance happened to be awake — the same page had
+// worked. The backend was never broken on any of those occasions.
+//
+// WHY A RETRY HERE AND NOT AT THE CALL SITES. Six components swallow their own fetch error
+// with `.catch(() => {})`, which is reasonable on its own terms — a board that cannot load
+// should not blow up the page — but it means a cold start renders as blank furniture with
+// nothing to explain it. Patching six call sites would leave the seventh, and the one
+// added next month. One interceptor fixes every call that exists and every call that ever
+// will.
+//
+// ONLY THE REFUSALS THAT MEAN "NOT READY YET": 502, 503, 504 and a network error with no
+// response at all. A 4xx is an answer — gated, missing, refused — and retrying it would
+// turn one honest refusal into four. A 500 is a bug in a handler that will reproduce
+// identically, so retrying buys nothing and delays the error by a minute.
+//
+// GET ONLY. A POST that times out may well have been received, and a retry would subscribe
+// somebody twice or freeze two snapshots. Reads are the ones that are safe to repeat, and
+// reads are what a blank page is made of.
+const WAKE_RETRIES = 4;
+const WAKE_BACKOFF_MS = [1200, 3000, 6000, 10000];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+axios.interceptors.response.use(undefined, async (err) => {
+  const cfg = err?.config;
+  const status = err?.response?.status;
+  const method = String(cfg?.method || "get").toLowerCase();
+  const waking = status === undefined || status === 502 || status === 503 || status === 504;
+  if (!cfg || method !== "get" || !String(cfg.url || "").startsWith(API) || !waking) {
+    throw err;
+  }
+  cfg.__wakeTries = (cfg.__wakeTries || 0) + 1;
+  if (cfg.__wakeTries > WAKE_RETRIES) throw err;
+  await sleep(WAKE_BACKOFF_MS[cfg.__wakeTries - 1] ?? 10000);
+  return axios(cfg);
+});
+
 // Preview metadata rides on the RESPONSE HEADERS, not in the body.
 //
 // The paid boards return a list, and half a dozen components already destructure that

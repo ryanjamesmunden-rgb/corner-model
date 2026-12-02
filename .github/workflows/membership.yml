@@ -1,0 +1,99 @@
+# Ask Stripe who is actually subscribed, on a schedule, from outside the backend.
+#
+# THE GAP THIS CLOSES, and it locked a paying trialist out today.
+#
+# Membership is granted by an inbound webhook. _reconcile_billing exists as the backstop —
+# its own docstring says why: "this backend runs on an instance that SLEEPS, so a cold
+# start can outlast Stripe's delivery timeout, which makes missed webhooks a normal
+# operating condition here rather than an incident." The webhook handler then answers 200
+# even on a failure, explicitly because "a dropped event self-heals inside a quarter of an
+# hour".
+#
+# IT SELF-HEALS ONLY WHILE THE PROCESS IS ALIVE. The sweep is an in-process APScheduler job
+# at :00/:15/:30/:45. Render's free tier spins the instance down after about fifteen
+# minutes idle — so for most of every hour there is no process, no scheduler, and no sweep.
+# The one condition that makes webhooks go missing is the same condition that stops the
+# backstop running. A subscription that arrives into a sleeping instance can therefore sit
+# unapplied indefinitely, and the only external trigger was check_setup.yml, which has no
+# cron and runs when somebody remembers.
+#
+# So the sweep is driven from out here, where the clock does not sleep.
+#
+# IT ALSO KEEPS THE INSTANCE WARM, which is a second bug for free: the value board has been
+# reported broken three times and each time it was a 502 from a cold start — measured today
+# at five refusals over about 75 seconds before the first 200. A request every twenty
+# minutes is inside Render's idle window, so the first visitor of the evening meets a
+# running server rather than a boot screen.
+#
+# SAFE TO RUN REPEATEDLY. /api/billing/reconcile calls the same idempotent
+# apply_subscription the webhook does, and a run that finds nothing wrong changes nothing.
+# apply_subscription owns the revocation rule, so comps and grandfathered accounts are
+# never revoked by this and `past_due` keeps its access.
+name: Membership
+
+on:
+  schedule:
+    # Every twenty minutes. Inside Render's roughly fifteen-minute idle window often enough
+    # to matter, and GitHub runs scheduled jobs late — sometimes much later — so this is a
+    # safety net rather than a guarantee. The in-process sweep is still the primary
+    # mechanism whenever the instance happens to be up.
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  # Never two sweeps at once. They would reach the same conclusion, but one asking Stripe
+  # for every subscription is enough.
+  group: corner-membership
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Reconcile membership against Stripe
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+          TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -z "${TOOLS_TOKEN:-}" ]; then
+            echo "::warning::TOOLS_TOKEN is not set — nothing to do"
+            exit 0
+          fi
+          # THE WAKE IS THE POINT, not preamble. A cold instance answers 502 while it boots,
+          # and the whole reason this job exists is that the backend is usually cold. Giving
+          # up on the first refusal would make it a job that only works when it is not
+          # needed.
+          code=000
+          for i in 1 2 3 4 5 6 7 8; do
+            code=$(curl -s -o rec.json -w '%{http_code}' --max-time 120 \
+              -X POST "$BACKEND/api/billing/reconcile?token=$TOOLS_TOKEN" || echo 000)
+            echo "attempt $i: HTTP $code"
+            [ "$code" = "200" ] && break
+            sleep 20
+          done
+          if [ "$code" != "200" ]; then
+            echo "::error::reconcile never answered 200 (last HTTP $code)"
+            head -c 300 rec.json 2>/dev/null || true
+            exit 1
+          fi
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          d = json.load(open("rec.json"))
+          checked, changed = d.get("checked", 0), d.get("changed", 0)
+          status = d.get("status", "ok")
+          # ONLY A CHANGE IS WORTH A HEADLINE. This runs seventy-two times a day and
+          # almost every run finds nothing, which is the healthy outcome; a summary
+          # shouting about it every twenty minutes would train everyone to ignore the
+          # one run that mattered.
+          if changed:
+              print(f"## Membership changed — {changed} of {checked}\n")
+              print(f"`{json.dumps(d)[:600]}`")
+          else:
+              print(f"Checked {checked} subscription(s) · nothing to change · {status}")
+          PY
+          cat rec.json; echo

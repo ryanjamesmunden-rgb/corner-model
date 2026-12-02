@@ -344,6 +344,49 @@ def check() -> dict:
                         f"{'live' if out['price']['livemode'] else 'test'} price — they "
                         "must match")
         return out
+
+    # THE WEEKLY PRICE, CHECKED THE SAME WAY, because without it the only way to find out
+    # whether STRIPE_PRICE_ID_WEEKLY is right is to put a real card into checkout. It is
+    # set by hand from a dashboard that shows test and live ids in the same format, so the
+    # two mistakes worth catching are a test id against a live key and an id pasted from
+    # the wrong product.
+    #
+    # IT NEVER SETS `error`, AND THAT IS THE POINT. A broken weekly price must not make
+    # this endpoint report the whole billing setup as broken — monthly still works, and
+    # `configured()` deliberately ignores weekly for the same reason. Its own verdict goes
+    # in its own key, where a reader looking for it finds it and a reader checking whether
+    # checkout works at all is not misled.
+    if STRIPE_PRICE_ID_WEEKLY:
+        weekly = {"id_set": True}
+        try:
+            wp = _as_dict(stripe.Price.retrieve(STRIPE_PRICE_ID_WEEKLY))
+        except Exception as e:
+            weekly.update(valid=False, error=f"Stripe does not have that price: {e}")
+        else:
+            wr = wp.get("recurring") or {}
+            weekly.update(
+                valid=True,
+                amount=_money(wp.get("unit_amount"), wp.get("currency")),
+                interval=wr.get("interval") or "one-off",
+                active=bool(wp.get("active", True)),
+                livemode=bool(wp.get("livemode")),
+            )
+            if out["key"]["mode"] and weekly["livemode"] != (out["key"]["mode"] == "live"):
+                weekly["error"] = (
+                    f"the key is in {out['key']['mode']} mode but the weekly price is a "
+                    f"{'live' if weekly['livemode'] else 'test'} price — they must match")
+            elif weekly["interval"] != "week":
+                # A MONTHLY ID PASTED INTO THE WEEKLY SLOT charges £20 a month to somebody
+                # who pressed a button saying £7 a week, and nothing else here would
+                # notice: the id is real, the price is active, the modes agree.
+                weekly["error"] = (f"this price bills every {weekly['interval']}, not "
+                                   "weekly — it looks like the monthly id")
+            elif not weekly["active"]:
+                weekly["error"] = "this price is archived in Stripe and cannot be sold"
+        out["weekly"] = weekly
+    else:
+        out["weekly"] = {"id_set": False,
+                         "note": "STRIPE_PRICE_ID_WEEKLY is not set — monthly only"}
     if not out["price"]["active"]:
         out["error"] = "that price is archived in Stripe — checkout cannot use it"
         return out

@@ -39,6 +39,14 @@ on:
         required: false
         default: ""
         type: string
+      send:
+        # BUILDING A POST AND PUBLISHING ONE ARE DIFFERENT ACTS. Off by default so a
+        # manual run can be read before anyone commits to it; the scheduled run is
+        # governed by AUTO_POST_FINDER instead, for the reason on the send step.
+        description: "Also post it to the channel"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: corner-streak-finder
@@ -120,3 +128,48 @@ jobs:
             finder.txt
             finder.json
           retention-days: 7
+
+      - name: Post it
+        # THE SCHEDULED RUN SENDS ONLY IF SOMEBODY TURNED IT ON, which is what the
+        # repository variable AUTO_POST_FINDER is — the same switch AUTO_POST_PICKS is for
+        # the locked card, and here for the same reason. A daily poster that starts
+        # publishing the moment it is merged publishes whatever the board looked like on
+        # the day nobody was watching. Set the variable to "true" when you want it live;
+        # until then every scheduled run drafts and the artifact is the delivery.
+        #
+        # A manual run with `send` ticked posts whatever the variable says, because that
+        # is a person choosing, which is the whole distinction.
+        if: >-
+          steps.build.outputs.empty != 'true'
+          && (inputs.send || vars.AUTO_POST_FINDER == 'true')
+          && env.TG_TOKEN != ''
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_FREE_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          set -uo pipefail
+          # NO parse_mode, deliberately and for the same reason cardPost gives: the rows
+          # carry club names with underscores, asterisks and brackets in them, and a post
+          # Telegram refuses to parse is a post that did not go out. Plain text cannot
+          # fail that way, and Telegram linkifies a bare domain anyway.
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open("finder.json"))
+          json.dump({"chat_id": os.environ["TG_CHAT"], "text": d["post"],
+                     "disable_web_page_preview": True}, open("payload.json", "w"))
+          PY
+          code=$(curl -s -o tg.json -w '%{http_code}' --max-time 60 \
+            -X POST "https://api.telegram.org/bot$TG_TOKEN/sendMessage" \
+            -H 'content-type: application/json' --data-binary @payload.json || true)
+          echo "sendMessage HTTP $code"
+          if [ "$code" = "200" ]; then
+            echo "::notice::finder posted to the channel"
+            echo "### Posted ✅" >> "$GITHUB_STEP_SUMMARY"
+          else
+            # LOUD, because a silent failure here is a day the channel went quiet and
+            # nobody knew. The draft is still in the artifact either way.
+            echo "::error::Telegram refused the post (HTTP $code)"
+            head -c 400 tg.json || true
+            echo "### Post FAILED — HTTP $code (the draft is in the artifact)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi

@@ -1,0 +1,412 @@
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Weekend Posting Card</title>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600;700&family=Manrope:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+<style>
+  /* Layout: a sticky day-picker over a single scrolling column of copyable posts.
+     Palette and faces are The Corner Model's own, lifted from the site's index.css,
+     so the tool looks like the thing it writes for. Dark-first by design. */
+  :root {
+    --bg: #0B0F14;
+    --card: #11161D;
+    --raised: #1A2028;
+    --line: #282F39;
+    --fg: #F3F5F7;
+    --muted: #98A4B3;
+    --dim: #5A6775;
+    --accent: #14DBF5;
+    --good: #39D0A3;
+    --warn: #E0A657;
+    --head: 'Outfit', 'Manrope', system-ui, sans-serif;
+    --body: 'Manrope', system-ui, sans-serif;
+    --data: 'IBM Plex Mono', ui-monospace, monospace;
+    color-scheme: dark;
+  }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) {
+      --bg: #F4F7F9; --card: #FFFFFF; --raised: #EDF2F5; --line: #D6DEE4;
+      --fg: #0D1419; --muted: #5A6775; --dim: #8A96A3;
+      --accent: #0A8FA3; --good: #1E8F6C; --warn: #A66A14;
+      color-scheme: light;
+    }
+  }
+  :root[data-theme="light"] {
+    --bg: #F4F7F9; --card: #FFFFFF; --raised: #EDF2F5; --line: #D6DEE4;
+    --fg: #0D1419; --muted: #5A6775; --dim: #8A96A3;
+    --accent: #0A8FA3; --good: #1E8F6C; --warn: #A66A14;
+    color-scheme: light;
+  }
+
+  body {
+    background: var(--bg); color: var(--fg);
+    font-family: var(--body); font-size: 16px; line-height: 1.55;
+    -webkit-text-size-adjust: 100%;
+  }
+  body::before {
+    content: ""; position: fixed; inset: 0 0 auto;
+    height: env(safe-area-inset-top, 0px); z-index: 20; background: var(--bg);
+  }
+  .wrap {
+    max-width: 760px; margin: 0 auto;
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+    padding-block: 28px 64px;
+  }
+
+  header h1 {
+    font-family: var(--head); font-weight: 700; font-size: clamp(1.9rem, 7vw, 2.6rem);
+    line-height: 1.05; margin: 0; text-wrap: balance; letter-spacing: -0.02em;
+  }
+  .sub { color: var(--muted); margin: 10px 0 0; max-width: 56ch; }
+  .stamp {
+    font-family: var(--data); font-size: 0.75rem; color: var(--dim);
+    text-transform: uppercase; letter-spacing: 0.1em; margin: 0 0 8px;
+  }
+
+  nav {
+    position: sticky; top: env(safe-area-inset-top, 0px); z-index: 15;
+    background: var(--bg); border-bottom: 1px solid var(--line);
+    margin: 22px 0 0; padding-block: 10px;
+    display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none;
+  }
+  nav::-webkit-scrollbar { display: none; }
+  nav a {
+    flex: 0 0 auto; text-decoration: none; color: var(--muted);
+    font-family: var(--head); font-weight: 600; font-size: 0.86rem;
+    padding: 7px 14px; border: 1px solid var(--line); border-radius: 999px;
+    background: var(--raised); white-space: nowrap;
+  }
+  nav a:hover, nav a:focus-visible { color: var(--fg); border-color: var(--accent); }
+
+  h2 {
+    font-family: var(--head); font-weight: 700; font-size: 1.45rem;
+    margin: 42px 0 4px; scroll-margin-top: 86px; letter-spacing: -0.01em;
+  }
+  h2 .dow { color: var(--accent); }
+  .dayline { color: var(--muted); font-size: 0.92rem; margin: 0 0 18px; }
+
+  .post {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    margin: 0 0 14px; overflow: hidden;
+  }
+  .post > header {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--raised);
+  }
+  .slot {
+    font-family: var(--data); font-size: 0.72rem; letter-spacing: 0.08em;
+    text-transform: uppercase; color: var(--dim);
+  }
+  .where {
+    font-family: var(--head); font-weight: 600; font-size: 0.8rem;
+    padding: 3px 9px; border-radius: 999px; border: 1px solid transparent;
+  }
+  .where.x { color: var(--fg); background: color-mix(in srgb, var(--fg) 12%, transparent); }
+  .where.tg { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  .copy {
+    margin-left: auto; font-family: var(--head); font-weight: 600; font-size: 0.82rem;
+    color: #06222B; background: var(--accent); border: 0; border-radius: 999px;
+    padding: 7px 16px; cursor: pointer;
+  }
+  .copy:hover { filter: brightness(1.08); }
+  .copy.done { background: var(--good); }
+  pre {
+    margin: 0; padding: 16px; font-family: var(--data); font-size: 0.86rem;
+    line-height: 1.65; white-space: pre-wrap; word-wrap: break-word;
+    color: var(--fg); min-width: 0;
+  }
+  .note {
+    padding: 11px 16px; border-top: 1px dashed var(--line);
+    font-size: 0.84rem; color: var(--muted);
+  }
+  .note b { color: var(--warn); font-weight: 600; }
+
+  .callout {
+    border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
+    background: color-mix(in srgb, var(--warn) 9%, transparent);
+    border-radius: 14px; padding: 16px; margin: 0 0 22px;
+  }
+  .callout h3 {
+    font-family: var(--head); font-size: 1rem; margin: 0 0 6px; color: var(--warn);
+  }
+  .callout p { margin: 0; font-size: 0.92rem; color: var(--muted); }
+  .callout p + p { margin-top: 8px; }
+
+  footer {
+    margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--line);
+    color: var(--dim); font-size: 0.84rem;
+  }
+  code { font-family: var(--data); color: var(--accent); font-size: 0.92em; }
+</style>
+
+<div class="wrap">
+  <header>
+    <p class="stamp">Thu 3 Dec · pulled live from your API</p>
+    <h1>Four days of posts, ready to go</h1>
+    <p class="sub">Every figure below came off your own board this morning. Tap Copy, paste, post.
+      Nothing here needs a laptop.</p>
+  </header>
+
+  <nav aria-label="Days">
+    <a href="#fri">Fri 4</a>
+    <a href="#sat">Sat 5</a>
+    <a href="#sun">Sun 6</a>
+    <a href="#mon">Mon 7</a>
+    <a href="#bot">Your bot</a>
+  </nav>
+
+  <h2 id="fri"><span class="dow">Friday</span> 4 December</h2>
+  <p class="dayline">6 priced rows clear the record. Viking are on a run of 40.</p>
+
+  <div class="post">
+    <header><span class="slot">Morning</span><span class="where x">X</span>
+      <button class="copy" type="button">Copy</button></header>
+<pre>Friday's longest corner runs 🗓
+
+🇳🇴 Viking — 3+ in 40 straight (8.0 a game) v Molde
+🇩🇪 Dynamo Dresden — 3+ in 23 straight v Bielefeld
+🇳🇱 Jong Ajax — 3+ in 18 straight v Den Bosch
+🇳🇱 Heracles — 5+ in 17 straight (10.4 a game) v Emmen
+🇳🇱 MVV — 3+ in 15 straight v Dordrecht
+🇫🇷 Annecy — 3+ in 15 straight v Laval
+
+Every run live and unbroken. 227 more on the board.</pre>
+  </div>
+
+  <div class="post">
+    <header><span class="slot">Pick of the day</span><span class="where tg">Telegram free</span>
+      <button class="copy" type="button">Copy</button></header>
+<pre>🎯 FRIDAY'S BEST PRICE
+
+Bologna v AS Roma — over 8.5 match corners @ 1.65 (Betfair)
+
+Bologna have gone over in 7 of their last 10 at home.
+Roma in 7 of their last 9 away.
+
+The price needs 60.6% to break even. Both ends are
+clearing 70%+.
+
+Model makes it 1.35. That's a 22% edge.
+
+Serie A, 19:45.</pre>
+    <div class="note"><b>Check the price before you post.</b> It was 1.65 at Betfair this morning —
+      if it's moved under 1.55 the edge has gone.</div>
+  </div>
+
+  <div class="post">
+    <header><span class="slot">Evening</span><span class="where x">X</span>
+      <button class="copy" type="button">Copy</button></header>
+<pre>The Christmas giveaway is still open.
+
+1 x a month of VIP
+3 x a week of VIP
+
+Retweet the pinned post to enter.
+Drawn Monday 12pm.</pre>
+  </div>
+
+  <h2 id="sat"><span class="dow">Saturday</span> 5 December</h2>
+  <p class="dayline">Your biggest day — 38 priced rows and 61 teams on a run.</p>
+
+  <div class="post">
+    <header><span class="slot">Morning</span><span class="where x">X</span>
+      <button class="copy" type="button">Copy</button></header>
+<pre>Saturday's longest corner runs 🗓
+
+🇵🇹 Benfica — 3+ in 39 straight (8.2 a game) v Nacional
+🇳🇴 Bodø/Glimt — 4+ in 31 straight v Aalesund
+🇳🇱 AZ Alkmaar — 3+ in 24 straight v PSV
+🇳🇴 Vålerenga — 3+ in 24 straight v Rosenborg
+🇩🇪 Bayer Leverkusen — 3+ in 20 straight v Gladbach
+🇩🇪 Hoffenheim — 4+ in 18 straight v Freiburg
+
+61 teams took a run into today's games.</pre>
+  </div>
+
+  <div class="post">
+    <header><span class="slot">Pick of the day</span><span class="where tg">Telegram free</span>
+      <button class="copy" type="button">Copy</button></header>
+<pre>🎯 SATURDAY'S BEST PRICE
+
+Charlton v Birmingham — over 8.5 match corners @ 1.53
+
+Charlton: over in 8 of their last 10 at home.
+Birmingham: over in 8 of their last 10 away.
+
+Break-even is 65.4%. Both ends sit on 80%.
+
+Model makes it 1.27. A 20% edge.
+
+Same game, if you want the shorter one:
+Charlton 3+ corners @ 1.37 — they've managed it in
+9 of 10 at home, and Birmingham have shipped 3+ in
+9 of 10 away.</pre>
+    <div class="note"><b>No bookmaker was attached</b> to these two on the board — they came from the
+      best price available. Check who's actually got 1.53 before you name a book.</div>
+  </div>
+
+  <div class="post">
+    <header><span class="slot">Afternoon</span><span class="where tg">Telegram free</span>
+      <button class="copy" type="button">Copy</button></header>
+<pre>One for the accumulator crowd 👀
+
+AZ Alkmaar have won 3+ corners in 24 games running.
+They're at PSV today.
+
+The model prices them 6+ at 2.43. Betano are 2.72.
+
+That's an 11% edge on a side that hasn't missed
+3+ since the summer.</pre>
+  </div>
+
+  <h2 id="sun"><span class="dow">Sunday</span> 6 December</h2>
+  <p class="dayline">46 teams on a run. Prices are thin this far out — lead with the stats.</p>
+
+  <div class="post">
+    <header><span class="slot">Morning · the big one</span><span class="where x">X</span>
+      <button class="copy" type="button">Copy</button></header>
+<pre>Arsenal have won 3+ corners in 40 consecutive games.
+
+Forty.
+
+They play Tottenham today.
+
+The honest bit: four of the last ten landed on
+exactly 3. The run is real, the cushion isn't.
+That's the difference between a streak and a bet.</pre>
+    <div class="note">This is the post of the weekend. The caveat is what makes it shareable —
+      everyone posts streaks, almost nobody posts the hole in their own stat.</div>
+  </div>
+
+  <div class="post">
+    <header><span class="slot">Midday</span><span class="where x">X</span>
+      <button class="copy" type="button">Copy</button></header>
+<pre>Sunday's longest corner runs 🗓
+
+🏴 Arsenal — 3+ in 40 straight v Tottenham
+🇩🇪 VfB Stuttgart — 3+ in 23 straight v Elversberg
+🇳🇴 Brann — 3+ in 21 straight v Sarpsborg
+🇮🇹 Juventus — 3+ in 19 straight (8.4 a game) v Udinese
+🇵🇹 Benfica B — 3+ in 18 straight v Lusitânia
+🇳🇴 Start — 3+ in 16 straight v Tromsø
+
+46 teams carried a run into today.</pre>
+  </div>
+
+  <div class="post">
+    <header><span class="slot">Evening</span><span class="where x">X</span>
+      <button class="copy" type="button">Copy</button></header>
+<pre>Last day to enter the Christmas giveaway.
+
+1 x a month of VIP
+3 x a week of VIP
+
+Retweet the pinned post. Drawn tomorrow at 12pm.</pre>
+  </div>
+
+  <h2 id="mon"><span class="dow">Monday</span> 7 December</h2>
+  <p class="dayline">Draw day. Only 9 teams on a run — keep it short and make it about the winners.</p>
+
+  <div class="post">
+    <header><span class="slot">Morning</span><span class="where x">X</span>
+      <button class="copy" type="button">Copy</button></header>
+<pre>Giveaway closes at 12pm today.
+
+1 x a month of VIP
+3 x a week of VIP
+
+Last retweets count. Winners posted this afternoon.</pre>
+  </div>
+
+  <div class="post">
+    <header><span class="slot">Afternoon · fill in the names</span><span class="where x">X</span>
+      <button class="copy" type="button">Copy</button></header>
+<pre>Christmas giveaway — your winners 🎁
+
+A month of VIP: @____
+
+A week of VIP:
+@____
+@____
+@____
+
+Check your DMs. Everyone else — the free week is
+open again from today, first come first served.</pre>
+    <div class="note"><b>Only promise the free week if you've raised the cap.</b> It's set to 10 a week
+      and it was full by Wednesday.</div>
+  </div>
+
+  <div class="post">
+    <header><span class="slot">Filler · any day it goes quiet</span><span class="where tg">Telegram free</span>
+      <button class="copy" type="button">Copy</button></header>
+<pre>Two teams, same game, both on a run 👇
+
+Córdoba — 3+ corners in 14 straight
+Las Palmas — 3+ corners in 7 straight
+
+They play each other tonight in the Segunda.
+
+Somebody's run ends. Probably.</pre>
+  </div>
+
+  <h2 id="bot">Why your bot keeps repeating itself</h2>
+  <div class="callout">
+    <h3>Most likely: it has nothing to pick from</h3>
+    <p>Your rotation posts a <em>game</em> on Tuesday, Friday, Saturday and Sunday, and that board
+      needs a priced row to build a pick from. When it finds none it goes silent by design —
+      there are no fallbacks on those days — so the only thing left firing is the stats reel,
+      which is what you're seeing on repeat.</p>
+    <p>The evidence fits. Across the next five days your board has <strong>174 passing rows</strong>,
+      but they're bunched: 38 on Saturday, 6 on Friday, <strong>1 on Sunday and none on Monday</strong>.
+      Prices arrive close to kick-off, so the further ahead it looks the less it finds.</p>
+    <p>I haven't proved it yet — that needs the run logs, and it isn't a weekend job.
+      Say the word on Monday and I'll go through it properly.</p>
+  </div>
+
+  <footer>
+    <p>Every record, run and price above came from <code>/api/streaks</code> and
+      <code>/api/verified</code> on Thursday 3 December. Prices move — check before you name one.
+      Nothing here is a guarantee. 18+ · begambleaware.org</p>
+  </footer>
+</div>
+
+<script>
+  // Copy-to-clipboard. The clipboard API is refused often enough — an embedded webview, a
+  // browser setting — that a failure has to leave the text selected instead of silently
+  // doing nothing, since selecting by hand is the fallback on a phone.
+  document.querySelectorAll(".post").forEach(function (post) {
+    var btn = post.querySelector(".copy");
+    var pre = post.querySelector("pre");
+    if (!btn || !pre) return;
+    btn.addEventListener("click", function () {
+      var text = pre.textContent;
+      var ok = function () {
+        btn.textContent = "Copied";
+        btn.classList.add("done");
+        setTimeout(function () {
+          btn.textContent = "Copy";
+          btn.classList.remove("done");
+        }, 1600);
+      };
+      try {
+        navigator.clipboard.writeText(text).then(ok, function () { select(pre, btn); });
+      } catch (e) {
+        select(pre, btn);
+      }
+    });
+  });
+
+  function select(pre, btn) {
+    try {
+      var r = document.createRange();
+      r.selectNodeContents(pre);
+      var s = window.getSelection();
+      s.removeAllRanges();
+      s.addRange(r);
+      btn.textContent = "Selected — copy it";
+      setTimeout(function () { btn.textContent = "Copy"; }, 2600);
+    } catch (e) {
+      btn.textContent = "Select it by hand";
+    }
+  }
+</script>

@@ -181,6 +181,74 @@ def vector(subject: dict, opponent: dict, lg_avg: float) -> Optional[Tuple[float
     )
 
 
+#: The four quantities a prior slice is averaged over, in the order `rates` reports them.
+_RATE_KEYS = ("corners_for", "corners_against", "goals_for", "goals_against")
+
+
+class _Venue:
+    """One side's games at one venue, date-sorted, with running sums.
+
+    WHY THIS EXISTS AND WHAT IT IS NOT ALLOWED TO CHANGE. `prior_slice` + `rates` are the
+    readable definition of a prior slice and stay the reference implementation — every
+    rule about leakage is stated there. But build_corpus calls them once per match-side
+    for both teams, and each call walks the whole list: teams x matches x matches work.
+
+    WHAT THAT ACTUALLY COSTS, MEASURED RATHER THAN ASSERTED, because the first version of
+    this comment claimed "tens of seconds" and the benchmark did not support it. At the
+    shape this database is really in — real_matches keeps the last 20 per side — 3000
+    teams build in 0.21s here against 0.44s for the slow path, so roughly 2x and about
+    two seconds on a tenth of a CPU. Both are survivable. The compute was never the
+    frightening part; the read of every team document is, which is why _similar_corpus
+    projects to seven fields.
+
+    So this is kept for the margin rather than because it rescued the feature: the
+    quadratic term is in matches-per-side, and the day real_matches keeps 50 instead of
+    20 the slow path grows with the square while this one does not.
+
+    The result must be IDENTICAL to the slow path, not merely close, and a test asserts
+    that over randomised records — including records with holes and duplicate dates —
+    rather than trusting this comment.
+
+    PER-KEY COUNTS, because `rates` averages each quantity over the games that carry it
+    and refuses the slice if any of the four has nothing — so a single shared denominator
+    would quietly change the answer on a record with patchy goal data.
+    """
+
+    __slots__ = ("dates", "sums", "counts", "n")
+
+    def __init__(self, matches: List[dict], home: bool):
+        rows = sorted(
+            [m for m in matches if m.get("date") and bool(m.get("home")) == home],
+            key=lambda m: str(m["date"]))
+        self.dates = [str(m["date"]) for m in rows]
+        self.n = len(rows)
+        self.sums = {k: [0.0] * (self.n + 1) for k in _RATE_KEYS}
+        self.counts = {k: [0] * (self.n + 1) for k in _RATE_KEYS}
+        for i, m in enumerate(rows):
+            for k in _RATE_KEYS:
+                v = _num(m.get(k))
+                self.sums[k][i + 1] = self.sums[k][i] + (v or 0.0)
+                self.counts[k][i + 1] = self.counts[k][i] + (1 if v is not None else 0)
+
+    def before(self, date: str) -> int:
+        """How many games fall strictly before `date` — the same cut prior_slice makes."""
+        import bisect
+        return bisect.bisect_left(self.dates, str(date))
+
+    def rates_before(self, date: str):
+        """(rates dict, games) for the prior slice, matching `rates` exactly."""
+        i = self.before(date)
+        if i == 0:
+            return None, 0
+        out = {"n": i}
+        for k in _RATE_KEYS:
+            c = self.counts[k][i]
+            if not c:
+                return None, i          # `rates` refuses a slice missing a quantity
+            out[k] = self.sums[k][i] / c
+        return out, i
+
+
 def build_corpus(teams: List[dict], league_avgs: Dict[str, float]) -> List[dict]:
     """Every historical match-side that can be described without looking at its own result.
 
@@ -207,47 +275,51 @@ def build_corpus(teams: List[dict], league_avgs: Dict[str, float]) -> List[dict]
         if prev is None or len(t.get("real_matches") or []) > len(prev.get("real_matches") or []):
             by_name[key] = t
 
-    sorted_cache: Dict[str, List[dict]] = {}
+    # Two running-sum views per side, built once and reused by every match-side that asks
+    # about this team — including the ones where it is the OPPONENT, which is most of them.
+    venue_cache: Dict[str, Dict[bool, _Venue]] = {}
 
-    def sorted_matches(team: dict) -> List[dict]:
-        key = str((team or {}).get("name") or "").strip().lower()
-        if key not in sorted_cache:
-            sorted_cache[key] = sorted(
-                [m for m in ((team or {}).get("real_matches") or []) if (m or {}).get("date")],
-                key=lambda m: str(m.get("date")))
-        return sorted_cache[key]
+    def venues(key: str, team: dict) -> Dict[bool, _Venue]:
+        got = venue_cache.get(key)
+        if got is None:
+            ms = [m for m in ((team or {}).get("real_matches") or []) if (m or {}).get("date")]
+            got = {True: _Venue(ms, True), False: _Venue(ms, False)}
+            venue_cache[key] = got
+        return got
 
     corpus: List[dict] = []
-    for team in by_name.values():
+    for key, team in by_name.items():
         lid = (team or {}).get("league_id")
         lg_avg = league_avgs.get(lid)
         if not lg_avg:
             continue
-        own = sorted_matches(team)
-        for m in own:
+        own = venues(key, team)
+        for m in ((team or {}).get("real_matches") or []):
+            if not (m or {}).get("date"):
+                continue
             realised = _num(m.get("corners_for"))
             if realised is None:
                 continue
             date, is_home = str(m.get("date")), bool(m.get("home"))
-            opp = by_name.get(str(m.get("opponent") or "").strip().lower())
+            opp_key = str(m.get("opponent") or "").strip().lower()
+            opp = by_name.get(opp_key)
             if not opp:
                 continue
-            subj_prior = prior_slice(own, date, home=is_home)
-            if len(subj_prior) < MIN_SUBJECT_PRIOR:
+            subj_rates, subj_n = own[is_home].rates_before(date)
+            if subj_n < MIN_SUBJECT_PRIOR or subj_rates is None:
                 continue
             # The opponent at the OPPOSITE venue: it was away if the subject was home.
-            opp_prior = prior_slice(sorted_matches(opp), date, home=not is_home)
-            if len(opp_prior) < MIN_OPPONENT_PRIOR:
+            opp_rates, opp_n = venues(opp_key, opp)[not is_home].rates_before(date)
+            if opp_n < MIN_OPPONENT_PRIOR or opp_rates is None:
                 continue
-            subj_rates, opp_rates = rates(subj_prior), rates(opp_prior)
             vec = vector(subj_rates, opp_rates, lg_avg)
             if vec is None:
                 continue
             corpus.append({
                 "vector": vec, "corners": realised, "is_home": is_home,
                 "date": date, "team": team.get("name"), "opponent": m.get("opponent"),
-                "league_id": lid, "subject_prior": len(subj_prior),
-                "opponent_prior": len(opp_prior),
+                "league_id": lid, "subject_prior": subj_n,
+                "opponent_prior": opp_n,
                 "goals_for": _num(m.get("goals_for")),
                 "goals_against": _num(m.get("goals_against")),
             })

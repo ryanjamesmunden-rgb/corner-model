@@ -372,6 +372,162 @@ def test_the_sheffield_united_west_ham_shape_comes_back():
     assert table[3]["pct"] == 100.0
 
 
+def _slow_corpus(teams, league_avgs):
+    """The reference implementation build_corpus used to BE, kept here as the thing the
+    running-sum version is checked against.
+
+    prior_slice + rates are still the readable definition of a prior slice — every rule
+    about leakage is stated on them — so the fast path is only legitimate if it agrees
+    with them exactly. This is that comparison, written out rather than asserted in prose.
+    """
+    by_name = {}
+    for t in teams or []:
+        key = str((t or {}).get("name") or "").strip().lower()
+        if not key:
+            continue
+        prev = by_name.get(key)
+        if prev is None or len(t.get("real_matches") or []) > len(prev.get("real_matches") or []):
+            by_name[key] = t
+
+    def sorted_matches(team):
+        return sorted([m for m in ((team or {}).get("real_matches") or []) if (m or {}).get("date")],
+                      key=lambda m: str(m.get("date")))
+
+    out = []
+    for team in by_name.values():
+        lid = (team or {}).get("league_id")
+        lg_avg = league_avgs.get(lid)
+        if not lg_avg:
+            continue
+        own = sorted_matches(team)
+        for mm in own:
+            realised = sg._num(mm.get("corners_for"))
+            if realised is None:
+                continue
+            date, is_home = str(mm.get("date")), bool(mm.get("home"))
+            opp = by_name.get(str(mm.get("opponent") or "").strip().lower())
+            if not opp:
+                continue
+            sp = sg.prior_slice(own, date, home=is_home)
+            if len(sp) < sg.MIN_SUBJECT_PRIOR:
+                continue
+            op = sg.prior_slice(sorted_matches(opp), date, home=not is_home)
+            if len(op) < sg.MIN_OPPONENT_PRIOR:
+                continue
+            vec = sg.vector(sg.rates(sp), sg.rates(op), lg_avg)
+            if vec is None:
+                continue
+            out.append({"vector": vec, "corners": realised, "is_home": is_home,
+                        "date": date, "team": team.get("name"),
+                        "subject_prior": len(sp), "opponent_prior": len(op)})
+    return out
+
+
+def _key(rows):
+    return sorted((r["team"], r["date"], r["is_home"], r["corners"],
+                   r["subject_prior"], r["opponent_prior"],
+                   tuple(round(v, 12) for v in r["vector"])) for r in rows)
+
+
+def test_the_running_sum_build_agrees_with_the_slow_definition():
+    """An optimisation that changes an answer is a bug wearing a performance badge."""
+    import random
+    rnd = random.Random(20261206)
+    names = [f"Club{i}" for i in range(9)]
+    teams = []
+    for i, name in enumerate(names):
+        dates = days(34, offset=i)
+        ms = []
+        for j, d in enumerate(dates):
+            opp = names[(i + 1 + (j % 5)) % len(names)]
+            if opp == name:
+                opp = names[(i + 3) % len(names)]
+            ms.append({
+                "date": d, "opponent": opp, "home": (j % 2 == 0),
+                "corners_for": rnd.choice([0, 2, 4, 5, 6, 7, 9, 12]),
+                "corners_against": rnd.choice([1, 3, 4, 5, 8]),
+                "goals_for": rnd.choice([0, 1, 2, 3]),
+                "goals_against": rnd.choice([0, 1, 2]),
+            })
+        teams.append(team(name, ms))
+    avgs = {"L1": 5.0}
+    fast, slow = sg.build_corpus(teams, avgs), _slow_corpus(teams, avgs)
+    assert fast, "the fixture should produce rows at all"
+    assert _key(fast) == _key(slow)
+
+
+def test_they_agree_when_the_record_has_holes_in_it():
+    """The case a single shared denominator would get wrong: `rates` averages each
+    quantity over the games that carry it, and refuses a slice where any one of the four
+    has nothing at all."""
+    import random
+    rnd = random.Random(7)
+    names = ["A", "B", "C", "D", "E", "F"]
+    teams = []
+    for i, name in enumerate(names):
+        ms = []
+        for j, d in enumerate(days(30, offset=i)):
+            opp = names[(i + 1 + (j % 3)) % len(names)]
+            if opp == name:
+                opp = names[(i + 2) % len(names)]
+            row = {"date": d, "opponent": opp, "home": (j % 2 == 0),
+                   "corners_for": rnd.choice([3, 5, 7, None]),
+                   "corners_against": rnd.choice([2, 4, 6, None]),
+                   "goals_for": rnd.choice([0, 1, 2, None]),
+                   "goals_against": rnd.choice([0, 1, None])}
+            ms.append(row)
+        teams.append(team(name, ms))
+    avgs = {"L1": 4.5}
+    assert _key(sg.build_corpus(teams, avgs)) == _key(_slow_corpus(teams, avgs))
+
+
+def test_they_agree_when_two_games_share_a_date():
+    """bisect_left and `>=` must make the same cut, including on a duplicate date."""
+    names = ["A", "B", "C", "D", "E", "F"]
+    teams = []
+    for i, name in enumerate(names):
+        ms = []
+        ds = days(28, offset=i)
+        ds[10] = ds[9]                     # a double-header
+        for j, d in enumerate(ds):
+            opp = names[(i + 1 + (j % 3)) % len(names)]
+            if opp == name:
+                opp = names[(i + 2) % len(names)]
+            ms.append({"date": d, "opponent": opp, "home": (j % 2 == 0),
+                       "corners_for": 4 + (j % 5), "corners_against": 3 + (j % 4),
+                       "goals_for": j % 3, "goals_against": (j + 1) % 3})
+        teams.append(team(name, ms))
+    avgs = {"L1": 5.0}
+    assert _key(sg.build_corpus(teams, avgs)) == _key(_slow_corpus(teams, avgs))
+
+
+def test_the_build_is_fast_enough_for_the_backend_it_runs_on():
+    """A guard against a reintroduced inner scan, not a benchmark.
+
+    The honest figures, since an unmeasured claim here would be worse than none: at the
+    shape this database is really in — 20 matches a side — the running-sum build is about
+    twice the slow path, roughly two seconds on the tenth of a CPU this deploys to.
+    Survivable either way. The ceiling below is deliberately far above both, because what
+    it is actually protecting against is somebody putting a full scan back inside the
+    per-match loop, which is quadratic and would not be survivable.
+    """
+    import time
+    names = [f"T{i}" for i in range(140)]
+    teams = []
+    for i, name in enumerate(names):
+        ms = [{"date": d, "opponent": names[(i + 1 + (j % 7)) % len(names)],
+               "home": (j % 2 == 0), "corners_for": 4 + (j % 6),
+               "corners_against": 3 + (j % 5), "goals_for": j % 3,
+               "goals_against": (j + 1) % 3}
+              for j, d in enumerate(days(40, offset=i % 20))]
+        teams.append(team(name, ms))
+    started = time.perf_counter()
+    corpus = sg.build_corpus(teams, {"L1": 5.0})
+    elapsed = time.perf_counter() - started
+    assert len(corpus) > 1000
+    assert elapsed < 2.0, f"corpus build took {elapsed:.2f}s for {len(teams)} teams"
+
+
 def test_the_cap_is_what_keeps_the_quiet_games_out():
     """Why MAX_DISTANCE exists, demonstrated.
 

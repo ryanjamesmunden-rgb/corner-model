@@ -5591,6 +5591,45 @@ async def provider_budget_status(token: Optional[str] = None):
     return provider_budget.plan(provider_budget.read_status(payload))
 
 
+@api_router.post("/possession/backfill")
+async def possession_backfill(limit: int = 300, league_id: Optional[str] = None,
+                              dry_run: bool = False, project: bool = True,
+                              token: Optional[str] = None):
+    """Fill possession onto fixtures synced before it was captured, then project it.
+
+    Possession is free on a FRESH sync — it rides in the statistics block already being
+    paid for. This is for everything already on file, which sync_real will never ask
+    about again. Without it the panel shows nothing for about six weeks; see
+    backfill_possession.py.
+
+    `project` copies what is cached onto team.real_matches, which is what the fixture page
+    actually reads. It makes no API calls and is the half that makes the panel appear, so
+    it defaults on — but it walks every team, so a caller running the fetch in several
+    passes should send project=false until the last one.
+    """
+    _check_tools_token(token)
+    try:
+        import backfill_possession
+        import backfill_shots
+    except KeyError as e:
+        raise HTTPException(status_code=503,
+                            detail=f"{e.args[0] if e.args else 'an environment variable'} "
+                                   "is not set on the backend")
+    except Exception as e:
+        logger.exception("could not load the possession backfill")
+        raise HTTPException(status_code=503,
+                            detail=f"the possession backfill could not be loaded: "
+                                   f"{type(e).__name__}")
+    import httpx
+    from sync_real import HEADERS
+    async with httpx.AsyncClient(headers=HEADERS) as hc:
+        got = await backfill_possession.fill(db, hc, limit=limit, league_id=league_id,
+                                             dry_run=dry_run)
+    if project and not dry_run:
+        got["projected"] = await backfill_shots.project_onto_teams()
+    return got
+
+
 @api_router.post("/lineups/backfill")
 async def lineups_backfill(limit: int = 200, league_id: Optional[str] = None,
                            dry_run: bool = False, token: Optional[str] = None):

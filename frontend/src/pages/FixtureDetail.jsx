@@ -28,6 +28,9 @@ import {
 import {
   auditRows, emptyReason, focusLine, hasTable, headline, likeness, priceCheck, sideState,
 } from "@/lib/similarRead";
+import {
+  caveat, coverageNote, expectedLine, hasFormations, readout as formationReadout, settled,
+} from "@/lib/formationRead";
 import { kickoffLabel } from "@/lib/kickoff";
 import { FIRE_RUN, fixtureStreaks, streakDetail, streakHeadline, streakSummary } from "@/lib/fixtureStreaks";
 import { hasH2H, meetingRows, recordLine, summaryLine, unbeatenRows } from "@/lib/h2h";
@@ -1197,6 +1200,12 @@ function TeamBreakdown({ team, title, highlight, embedded = false, fixture, leag
 
       <PossessionBlock data={team.possession?.[split]} highlight={highlight} split={split} />
 
+      {/* NOT VENUE-SPLIT, unlike everything around it. A side plays four or five shapes a
+          season; cutting those by home and away as well leaves buckets of two, and a
+          two-game corner average printed beside a twelve-game one is the error the whole
+          panel is built to avoid. The record is the record. */}
+      <FormationBlock data={team.formations} highlight={highlight} teamName={title} />
+
       {/* WHAT HELD IN EVERY ONE OF THOSE GAMES, before the table they would have to work
           it out from. Everything here is already in the rows below — which is exactly the
           problem: judging whether a side reliably clears 5 means reading a column
@@ -1946,6 +1955,64 @@ const ShotPair = ({ label, forVal, againstVal, accent }) => (
     <span className="text-[9px] text-muted-foreground tracking-wide mt-0.5">for / conc</span>
   </div>
 );
+
+// WHAT SHAPE THIS SIDE LINES UP IN, AND WHAT ITS CORNERS DO IN EACH.
+//
+// NOT A TEAM SHEET. The provider publishes a lineup twenty to forty minutes before
+// kick-off — after the corner market has moved — so this is the side's record and an
+// expectation drawn from it, never a claim about today's eleven. formations.py has the
+// method; formationRead.js has the wording.
+//
+// THE CAVEAT IS PRINTED, NOT TUCKED IN A TOOLTIP, because this split is confounded by
+// construction: shape is chosen for the opponent, so a gap between two formations is
+// substantially a gap between the teams they were played against.
+export function FormationBlock({ data, highlight, teamName }) {
+  if (!hasFormations(data)) return null;
+  const expect = expectedLine(data);
+  const rows = data.usage || [];
+  const note = coverageNote(data);
+  return (
+    <div className="px-4 py-3 border-t border-border space-y-2"
+      data-testid={`bd-formation-${highlight}`}>
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-[10px] uppercase tracking-wider text-muted-foreground flex-1">
+          Formation
+        </span>
+        {expect && (
+          <span className={`text-[11px] font-mono-data ${
+            settled(data) ? "text-foreground" : "text-amber-400"}`}
+            data-testid={`bd-formation-${highlight}-expected`}>
+            {expect}
+          </span>
+        )}
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        {rows.map((r) => (
+          <div key={r.formation}
+            className="rounded-md border border-border bg-secondary/50 px-2.5 py-1.5"
+            data-testid={`bd-formation-${highlight}-${r.formation}`}>
+            <div className="font-mono-data text-sm font-semibold">{r.formation}</div>
+            <div className="text-[10px] text-muted-foreground font-mono-data">
+              {r.corners_for != null ? `${r.corners_for.toFixed(1)} cnr` : "— cnr"}
+              {" · "}
+              {/* THE DENOMINATOR, next to the average it belongs to. A four-game bucket
+                  and a twelve-game one look identical once they are both one number. */}
+              <span className={r.thin ? "text-amber-400" : ""}>{r.covered} games</span>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* formationReadout, NOT readout — possessionRead exports a function of the same
+          name and this file imports both. Getting that wrong renders a possession
+          sentence under a formation table, which is wrong and reads as plausible. */}
+      <p className="text-[11px] text-muted-foreground">{formationReadout(data, teamName)}</p>
+      {note && <p className="text-[10px] text-muted-foreground/70">{note}</p>}
+      <p className="text-[10px] text-amber-400/70">{caveat(data)}</p>
+    </div>
+  );
+}
 
 // WHETHER THIS SIDE WINS ITS CORNERS BY DOMINATING OR BY COUNTERING.
 //

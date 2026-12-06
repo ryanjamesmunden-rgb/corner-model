@@ -44,8 +44,10 @@ import league_change
 import oddities
 import projection_record
 import state_corners
+import formations
 import odds_feed
 import possession_splits
+import provider_budget
 import similar_games
 import verified
 import game_state
@@ -5556,8 +5558,74 @@ def _odds_fetcher(name: str):
     return getattr(fetch_odds, name)
 
 
+@api_router.get("/provider/budget")
+async def provider_budget_status(token: Optional[str] = None):
+    """The provider's own view of this account: plan, daily limit, and what is left.
+
+    FREE. /status does not count against the limit, which is what makes it safe to call
+    from a workflow before deciding how much to spend. It is still token-gated, because
+    it names the plan and the day's usage — operational detail, not something a visitor
+    to the fixture page needs.
+
+    REPORTS, DOES NOT GUARD. Nothing here declines a fetch. A fetcher that quietly
+    refused to price a Saturday because an estimate said it was near a ceiling would be a
+    worse failure than going over: the board would be empty, with no error, on the day it
+    matters most. provider_budget.py has the full note.
+    """
+    _check_tools_token(token)
+    import httpx
+    try:
+        from sync_real import BASE, HEADERS
+    except KeyError as e:
+        raise HTTPException(status_code=503,
+                            detail=f"{e.args[0] if e.args else 'an environment variable'} "
+                                   "is not set on the backend")
+    try:
+        async with httpx.AsyncClient(headers=HEADERS) as hc:
+            r = await hc.get(f"{BASE}/status", timeout=20.0)
+            r.raise_for_status()
+            payload = (r.json() or {}).get("response")
+    except Exception as e:
+        logger.warning("provider status unavailable: %s", e)
+        return {**provider_budget.plan(None), "error": type(e).__name__}
+    return provider_budget.plan(provider_budget.read_status(payload))
+
+
+@api_router.post("/lineups/backfill")
+async def lineups_backfill(limit: int = 200, league_id: Optional[str] = None,
+                           dry_run: bool = False, token: Optional[str] = None):
+    """Fill starting formations onto played fixtures, newest first.
+
+    ONE API CALL PER FIXTURE, and unlike the statistics pass — where possession, cards
+    and fouls all ride along on a call already being made — lineups are their own
+    endpoint and buy one thing. So this is token-gated like the odds fetchers, capped per
+    run, and reports `calls` for the same reason they do: the bill has to be readable
+    from the run that caused it.
+
+    Resumable: a fixture that has been asked about carries a stamp and is skipped, so
+    running this daily fills the backlog over a week without paying twice for anything.
+    """
+    _check_tools_token(token)
+    try:
+        import backfill_formations
+    except KeyError as e:
+        raise HTTPException(status_code=503,
+                            detail=f"{e.args[0] if e.args else 'an environment variable'} "
+                                   "is not set on the backend, so lineups cannot be fetched")
+    except Exception as e:
+        logger.exception("could not load the formation backfill")
+        raise HTTPException(status_code=503,
+                            detail=f"the formation backfill could not be loaded: "
+                                   f"{type(e).__name__}")
+    import httpx
+    from sync_real import HEADERS
+    async with httpx.AsyncClient(headers=HEADERS) as hc:
+        return await backfill_formations.fill(
+            db, hc, limit=limit, league_id=league_id, dry_run=dry_run)
+
+
 @api_router.post("/odds/fetch")
-async def odds_fetch(days: int = 2, limit: int = 40, token: Optional[str] = None):
+async def odds_fetch(days: int = 2, limit: int = 180, token: Optional[str] = None):
     """Fetch corner prices for the next few days of fixtures.
 
     ONE API CALL PER FIXTURE. `limit` is the ceiling and it is deliberately low: the board
@@ -5571,12 +5639,16 @@ async def odds_fetch(days: int = 2, limit: int = 40, token: Optional[str] = None
     """
     _check_tools_token(token)
     fetch_window = _odds_fetcher("fetch_window")
-    got = await fetch_window(db, days=max(1, min(days, 7)), limit=max(1, min(limit, 120)))
+    # CEILINGS RAISED (6 Dec 2026) because the plan is paid and calls are no longer the
+    # scarce thing. They are still ceilings rather than targets: `limit` caps one run, and
+    # most of what this pass sees is skipped as already priced. GET /api/provider/budget
+    # reports the plan's real daily allowance and what these crons intend to spend.
+    got = await fetch_window(db, days=max(1, min(days, 7)), limit=max(1, min(limit, 400)))
     return {"mode": "window", **got}
 
 
 @api_router.post("/odds/ahead")
-async def odds_ahead(days: int = 6, from_days: int = 1, limit: int = 120,
+async def odds_ahead(days: int = 6, from_days: int = 1, limit: int = 200,
                      token: Optional[str] = None):
     """Price the week ahead, once per fixture, as each market opens.
 
@@ -5622,12 +5694,12 @@ async def odds_ahead(days: int = 6, from_days: int = 1, limit: int = 120,
         logger.warning(f"odds ahead could not read the streak boards: {e}")
     got = await fetch_ahead(db, days=days,
                             from_days=max(0, min(from_days, 5)),
-                            limit=max(1, min(limit, 200)), prefer=prefer)
+                            limit=max(1, min(limit, 600)), prefer=prefer)
     return {"mode": "ahead", **got}
 
 
 @api_router.post("/odds/closing")
-async def odds_closing(minutes: int = 90, limit: int = 60, token: Optional[str] = None):
+async def odds_closing(minutes: int = 90, limit: int = 150, token: Optional[str] = None):
     """Capture the last price before kick-off, so CLV can be computed at all.
 
     THIS IS THE ONE WITH A DEADLINE. The provider serves PRE-MATCH markets: once a fixture
@@ -5643,8 +5715,10 @@ async def odds_closing(minutes: int = 90, limit: int = 60, token: Optional[str] 
     """
     _check_tools_token(token)
     fetch_closing = _odds_fetcher("fetch_closing")
+    # THE CEILING THAT COSTS THE MOST TO GET WRONG. A closing price missed is gone for
+    # that fixture for good — there is no backfill — so this one is raised furthest.
     got = await fetch_closing(db, minutes=max(5, min(minutes, 240)),
-                              limit=max(1, min(limit, 120)))
+                              limit=max(1, min(limit, 400)))
     return {"mode": "closing", "window_minutes": minutes, **got}
 
 
@@ -6832,6 +6906,48 @@ async def _strength_index() -> Dict[str, dict]:
         return index
 
 
+#: Games read back for the formation panel. Thirty rather than the twenty real_matches
+#: keeps, because a side playing three shapes needs more rows before any single bucket
+#: clears formations.MIN_SHAPE_GAMES — and this read is one indexed query per side, not a
+#: scan, so the extra ten cost almost nothing.
+FORMATION_GAMES = 30
+
+
+async def _formation_games(team) -> List[dict]:
+    """One side's recent fixtures as {date, home, formation, corners_for/against}.
+
+    READ FROM db.fixture_stats, NOT FROM real_matches, and the reason is the join. The
+    backfill writes formations against the provider's fixture id, real_matches samples
+    carry no fixture id at all (sync_real stores the opponent's NAME), and there is no
+    key to attach one to the other without matching on team-and-date — which is the same
+    text join the H2H lookup already does and gets wrong the moment two competitions put
+    a side on the pitch on one day. fixture_stats has both sides' provider ids on every
+    row, so this is exact.
+    """
+    api_id = (team or {}).get("api_team_id")
+    if not api_id:
+        return []
+    try:
+        docs = await db.fixture_stats.find(
+            {"$or": [{"home_id": api_id}, {"away_id": api_id}]},
+            {"_id": 0, "date": 1, "home_id": 1, "home_formation": 1, "away_formation": 1,
+             "home_corners": 1, "away_corners": 1},
+        ).sort("date", -1).to_list(FORMATION_GAMES)
+    except Exception as e:
+        logger.warning("formation history unavailable: %s", e)
+        return []
+    out = []
+    for d in docs:
+        at_home = d.get("home_id") == api_id
+        out.append({
+            "date": d.get("date"), "home": at_home,
+            "formation": d.get("home_formation") if at_home else d.get("away_formation"),
+            "corners_for": d.get("home_corners") if at_home else d.get("away_corners"),
+            "corners_against": d.get("away_corners") if at_home else d.get("home_corners"),
+        })
+    return out
+
+
 @api_router.get("/fixtures/{fixture_id}")
 async def fixture_detail(fixture_id: str, token: Optional[str] = None,
                          user: dict = Depends(get_current_user)):
@@ -6866,6 +6982,25 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
     # NOT A PRICING INPUT. It is not in lambda, nothing is sorted on it, and the panel
     # carries the same kind of badge game_state does.
     strength = await _strength_index()
+
+    # WHAT SHAPE EACH SIDE LINES UP IN, from the fixtures already played. The provider
+    # will not say what today's lineup is until twenty minutes before kick-off, so this
+    # is the record and the expectation drawn from it — never a claimed lineup.
+    # formations.py has the caveats, and `confounded` carries the important one onto the
+    # payload so the page and any post made from it quote the same warning.
+    shapes = {side: await _formation_games(t)
+              for side, t in (("home", home), ("away", away))}
+
+    def formation_panel(side):
+        games = shapes[side]
+        return {
+            "expected": formations.expected(games),
+            "usage": formations.usage(games),
+            "coverage": formations.coverage(games),
+            "confounded": ("Shape is chosen for the opponent, so a gap between two "
+                           "formations is partly a gap between the teams they were "
+                           "played against. A prompt to look, not a reason on its own."),
+        }
 
     def possession(team):
         return {sp: possession_splits.possession_splits(
@@ -7098,6 +7233,7 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
                                              ).get("season"),
                           "state_splits": states(home), "goal_profile": goals(home),
                           "possession": possession(home),
+                          "formations": formation_panel("home"),
                           "intent": intent(home), "recent": recent(home),
                           # THIS COMPETITION'S games, on a cup tie, with their count.
                           # None on a league fixture and on a side with none on file.
@@ -7109,6 +7245,7 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
                                              ).get("season"),
                           "state_splits": states(away), "goal_profile": goals(away),
                           "possession": possession(away),
+                          "formations": formation_panel("away"),
                           "intent": intent(away), "recent": recent(away),
                           "competition_form": comp_form["away"],
                           "profile": team_profile(away, "away", lg_avg),

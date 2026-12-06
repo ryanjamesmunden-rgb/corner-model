@@ -67,7 +67,16 @@ load_dotenv(ROOT / ".env")
 #: further ahead is a different job with a different rule — fetch_ahead below prices only
 #: what has never been priced — and it runs once a day on its own schedule.
 DEFAULT_DAYS = 1
-DEFAULT_LIMIT = 40
+
+#: 40 -> 150 (6 Dec 2026). The old number dates from an unpaid plan, where a call was the
+#: scarce thing and the header above spends four paragraphs saying so. It is not scarce
+#: now. DEFAULT_DAYS is untouched: everything the comment above says about a wide window
+#: on an hourly pass is still true, and reaching further ahead is fetch_ahead's job.
+#:
+#: STILL A CEILING, NOT A TARGET. Runs stop early when there is nothing left to price, and
+#: the printed `calls` is the bill. GET /api/provider/budget reports the plan's real daily
+#: allowance and what the scheduled jobs intend to spend against it.
+DEFAULT_LIMIT = 150
 
 #: How far ahead the once-a-day pass reaches, and where it starts. It begins beyond the
 #: hourly pass's reach so the two do not pay for the same fixture on the same day.

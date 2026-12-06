@@ -45,6 +45,8 @@ import oddities
 import projection_record
 import state_corners
 import odds_feed
+import possession_splits
+import similar_games
 import verified
 import game_state
 from pick_context import pick_context
@@ -414,8 +416,13 @@ def team_split(matches: List[dict], split: str, window: int) -> dict:
 # before anything depends on them. A fixture the provider didn't cover carries None,
 # so every average travels with the sample size it was actually computed from.
 
+#: Mirrors sync_real.STAT_TYPES. `possession` is the odd one out and is listed last on
+#: purpose: the others are counts, it is a percentage, so an average of it is a mean share
+#: of the ball rather than a mean per game. Nothing here feeds lambda — see the note on
+#: STAT_TYPES — but listing it means feature_coverage reports how much of it actually
+#: landed, which is the first thing to check before reading anything into a split.
 SHOT_FEATURES = ("shots", "shots_on_target", "blocked_shots", "dangerous_attacks",
-                 "red_cards", "yellow_cards", "fouls")
+                 "red_cards", "yellow_cards", "fouls", "possession")
 
 
 def _feature_avg(pool: List[dict], key: str) -> Optional[float]:
@@ -6780,6 +6787,50 @@ async def fixtures_played(days: Optional[int] = None, league_id: Optional[str] =
 
 NEXT_FIXTURE_SCAN = 6000
 
+#: AN HOUR, AND THE REASON IS WHAT MOVES UNDERNEATH. The index is points per game over
+#: every team's stored record, and that record only changes when the sync runs — twice a
+#: day. An hour is therefore already far tighter than the data warrants; it is not shorter
+#: because building it reads every team in the database and this backend has a tenth of a
+#: CPU to do it with.
+STRENGTH_TTL_SECONDS = 3600
+
+#: (built_at, index), plus a lock for the same reason _combined_cache has one: two page
+#: loads a second apart would otherwise both miss an empty cache and both run the scan.
+_strength_cache: Tuple[float, Dict[str, dict]] = (0.0, {})
+_strength_lock: Optional[asyncio.Lock] = None
+
+
+async def _strength_index() -> Dict[str, dict]:
+    """Every team banded against its own league by points per game, cached.
+
+    ONLY FOUR FIELDS ARE READ, and the projection matters rather than being a tidiness
+    nicety: the whole point of this scan is that it touches every team, and `real_matches`
+    carries twenty samples of twenty-odd keys each. Pulling the full documents moves
+    megabytes to compute a points-per-game figure that needs two integers per match.
+
+    Returns {} rather than raising if the read fails. An unavailable index means every
+    opponent comes back unrated, which the panel already renders as "not enough on file" —
+    the honest outcome, and better than a 500 on a fixture page over a side panel.
+    """
+    global _strength_cache, _strength_lock
+    if _strength_lock is None:
+        _strength_lock = asyncio.Lock()
+    async with _strength_lock:
+        built_at, index = _strength_cache
+        if index and (time.time() - built_at) < STRENGTH_TTL_SECONDS:
+            return index
+        try:
+            teams = await db.teams.find({}, {
+                "_id": 0, "name": 1, "league_id": 1, "team_id": 1,
+                "real_matches.goals_for": 1, "real_matches.goals_against": 1,
+            }).to_list(NEXT_FIXTURE_SCAN)
+            index = possession_splits.strength_index(teams)
+        except Exception as e:
+            logger.warning("strength index unavailable: %s", e)
+            return {}
+        _strength_cache = (time.time(), index)
+        return index
+
 
 @api_router.get("/fixtures/{fixture_id}")
 async def fixture_detail(fixture_id: str, token: Optional[str] = None,
@@ -6805,6 +6856,21 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
     def goals(team):
         return {sp: goal_profile(team.get("real_matches") or [], sp)
                 for sp in ["home", "away", "overall"]}
+
+    # HOW THIS SIDE PLAYS AGAINST GOOD TEAMS, which the corner average cannot say.
+    # possession_splits.py has the reasoning at length; the short version is that a side
+    # winning 6 corners a game by dominating the ball and one winning 6 on the counter
+    # behave in opposite directions when the opponent is better, and this is the column
+    # that tells them apart.
+    #
+    # NOT A PRICING INPUT. It is not in lambda, nothing is sorted on it, and the panel
+    # carries the same kind of badge game_state does.
+    strength = await _strength_index()
+
+    def possession(team):
+        return {sp: possession_splits.possession_splits(
+            team.get("real_matches") or [], strength, sp)
+            for sp in ["home", "away", "overall"]}
 
     # Why the live model nudges this team's lambda, per split — the same call pricing
     # makes, so the panel and the price cannot disagree.
@@ -7031,6 +7097,7 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
                           "current_season": (league_docs.get((home or {}).get("league_id")) or {}
                                              ).get("season"),
                           "state_splits": states(home), "goal_profile": goals(home),
+                          "possession": possession(home),
                           "intent": intent(home), "recent": recent(home),
                           # THIS COMPETITION'S games, on a cup tie, with their count.
                           # None on a league fixture and on a side with none on file.
@@ -7041,10 +7108,172 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
                           "current_season": (league_docs.get((away or {}).get("league_id")) or {}
                                              ).get("season"),
                           "state_splits": states(away), "goal_profile": goals(away),
+                          "possession": possession(away),
                           "intent": intent(away), "recent": recent(away),
                           "competition_form": comp_form["away"],
                           "profile": team_profile(away, "away", lg_avg),
                           "real_samples": away.get("real_samples", 0)}}
+
+
+# ─────────────────────────────── FIND SIMILAR GAMES ───────────────────────────────
+#
+# similar_games.py carries the reasoning and the leakage rule. This half is the plumbing:
+# one expensive corpus, cached, and an endpoint that turns a fixture into a query against
+# it. Nothing here writes a price or an EV — see the module note.
+
+#: SIX HOURS, because the corpus only changes when the sync writes new results, and that
+#: runs twice a day. The expense is the reason it is not shorter: building it walks every
+#: stored match of every team and resolves each one's opponent, which is the heaviest
+#: computation on this backend and runs on a tenth of a CPU.
+SIMILAR_TTL_SECONDS = 6 * 3600
+
+#: (built_at, corpus, spreads, league_avgs). The lock is load-bearing for the same reason
+#: _combined_cache's is: two requests arriving together on a cold cache would both build
+#: it, and this is the one computation on the site big enough to take the backend down.
+_similar_cache: Tuple[float, List[dict], tuple, Dict[str, float]] = (0.0, [], (), {})
+_similar_lock: Optional[asyncio.Lock] = None
+
+#: Fields the corpus needs off each stored match. Projected rather than taking whole
+#: documents because this read touches every team: `real_matches` carries twenty samples
+#: of twenty-odd keys and the corpus uses seven of them.
+_SIMILAR_FIELDS = ("date", "opponent", "home", "corners_for", "corners_against",
+                   "goals_for", "goals_against")
+
+
+async def _similar_corpus():
+    """(corpus, spreads, league_avgs), cached.
+
+    `league_avgs` is corners per team per game per league, computed from the same read
+    rather than from the stored league documents — so it is right the moment this deploys
+    instead of after the next sync, which is the rule the fixture page already follows for
+    its own yardstick.
+
+    Returns an empty corpus rather than raising if the read fails: the panel renders "not
+    enough history" and the fixture page still loads.
+    """
+    global _similar_cache, _similar_lock
+    if _similar_lock is None:
+        _similar_lock = asyncio.Lock()
+    async with _similar_lock:
+        built_at, corpus, sds, avgs = _similar_cache
+        if corpus and (time.time() - built_at) < SIMILAR_TTL_SECONDS:
+            return corpus, sds, avgs
+        try:
+            proj = {"_id": 0, "name": 1, "league_id": 1, "team_id": 1}
+            proj.update({f"real_matches.{f}": 1 for f in _SIMILAR_FIELDS})
+            teams = await db.teams.find({}, proj).to_list(NEXT_FIXTURE_SCAN)
+            vals: Dict[str, List[float]] = {}
+            for t in teams:
+                lid = t.get("league_id")
+                if not lid:
+                    continue
+                for mt in (t.get("real_matches") or []):
+                    c = mt.get("corners_for")
+                    if isinstance(c, (int, float)) and not isinstance(c, bool):
+                        vals.setdefault(lid, []).append(float(c))
+            avgs = {lid: sum(v) / len(v) for lid, v in vals.items() if v}
+            corpus = similar_games.build_corpus(teams, avgs)
+            # Spread over the WHOLE corpus, not per venue. Standardising a home-only
+            # search against home-only spread and an away-only search against away-only
+            # spread would make the two searches' distances incomparable, and
+            # MAX_DISTANCE is one constant shared by both.
+            sds = similar_games.spread(corpus)
+        except Exception as e:
+            logger.warning("similar-games corpus unavailable: %s", e)
+            return [], (), {}
+        _similar_cache = (time.time(), corpus, sds, avgs)
+        return corpus, sds, avgs
+
+
+def _similar_target(subject: dict, opponent: dict, *, is_home: bool, before: str,
+                    lg_avg: float):
+    """The query vector for one side of an upcoming fixture, plus what it was built from.
+
+    THE SAME PRIOR-SLICE RULE THE CORPUS USES, applied to `before` — the fixture's own
+    kickoff. For a fixture that has not been played this changes nothing, every stored
+    game being earlier. For one that has, it is what stops the page describing the match
+    using its own result, which is precisely the mistake the corpus is built to avoid.
+    """
+    subj_prior = similar_games.prior_slice(
+        (subject or {}).get("real_matches") or [], before, home=is_home)
+    opp_prior = similar_games.prior_slice(
+        (opponent or {}).get("real_matches") or [], before, home=not is_home)
+    subj_rates = similar_games.rates(subj_prior)
+    opp_rates = similar_games.rates(opp_prior)
+    vec = similar_games.vector(subj_rates, opp_rates, lg_avg)
+    return vec, {
+        "subject_games": len(subj_prior), "opponent_games": len(opp_prior),
+        "subject": subj_rates and {k: round(v, 2) for k, v in subj_rates.items()},
+        "opponent": opp_rates and {k: round(v, 2) for k, v in opp_rates.items()},
+        "league_avg": round(lg_avg, 2) if lg_avg else None,
+        "enough": (vec is not None
+                   and len(subj_prior) >= similar_games.MIN_SUBJECT_PRIOR
+                   and len(opp_prior) >= similar_games.MIN_OPPONENT_PRIOR),
+    }
+
+
+@api_router.get("/similar/{fixture_id}")
+async def similar_fixture(fixture_id: str,
+                          k: int = similar_games.DEFAULT_K,
+                          max_distance: float = similar_games.MAX_DISTANCE,
+                          user: dict = Depends(get_current_user)):
+    """What happened the last `k` times a matchup looked like this one, for both sides.
+
+    One entry per side, because "the home team's corners" and "the away team's corners"
+    are two different bets with two different neighbour sets.
+
+    BOTH TEAMS' OWN ROWS ARE EXCLUDED FROM THEIR OWN SEARCH. The target vector is built
+    out of these two sides' records, so their own past match-sides are the closest rows in
+    the corpus by construction — a side would otherwise be offered as the headline
+    evidence about itself, and the hit rate would mostly restate the run already printed
+    at the top of the fixture page. What is wanted here is the OTHER games that looked
+    like this one.
+    """
+    k = max(10, min(k, 400))
+    max_distance = max(0.1, min(max_distance, 5.0))
+    fx = await db.fixtures.find_one({"fixture_id": fixture_id}, {"_id": 0})
+    if not fx:
+        raise HTTPException(status_code=404, detail="Fixture not found")
+    home = await db.teams.find_one({"team_id": fx["home_team_id"]}, {"_id": 0})
+    away = await db.teams.find_one({"team_id": fx["away_team_id"]}, {"_id": 0})
+    if not home or not away:
+        raise HTTPException(status_code=404, detail="Teams not found for this fixture")
+
+    corpus, sds, avgs = await _similar_corpus()
+    before = str(fx.get("date") or "")
+    names = {str((t or {}).get("name") or "") for t in (home, away)}
+    exclude = {(r.get("team"), r.get("date")) for r in corpus if r.get("team") in names}
+
+    out = {}
+    for side, subject, opponent in (("home", home, away), ("away", away, home)):
+        is_home = side == "home"
+        lg_avg = avgs.get(subject.get("league_id")) or 0.0
+        vec, basis = _similar_target(subject, opponent, is_home=is_home,
+                                     before=before, lg_avg=lg_avg)
+        if vec is None or not basis["enough"] or not corpus:
+            out[side] = {"team": subject.get("name"), "basis": basis,
+                         "rows": [], "table": [], "summary": similar_games.summarise([]),
+                         "reason": ("not enough games on file for this matchup"
+                                    if not corpus else "not enough games on file")}
+            continue
+        rows = similar_games.nearest(vec, corpus, is_home=is_home, k=k,
+                                     max_distance=max_distance, sds=sds, exclude=exclude)
+        out[side] = {
+            "team": subject.get("name"), "basis": basis,
+            "table": similar_games.outcome_table(rows),
+            "summary": similar_games.summarise(rows),
+            # A SAMPLE OF THE ACTUAL GAMES, not all of them. The table is the product; the
+            # rows are there so a reader can check that the "similar" games really do look
+            # similar, which is the only way to audit a nearest-neighbour search by eye.
+            "rows": [{"date": r["date"], "team": r["team"], "opponent": r["opponent"],
+                      "corners": r["corners"], "distance": r["distance"],
+                      "league_id": r.get("league_id")} for r in rows[:25]],
+            "reason": None if rows else "no games in the database resemble this matchup closely enough",
+        }
+    out["corpus"] = {"rows": len(corpus), "leagues": len(avgs),
+                     "features": list(similar_games.FEATURES),
+                     "max_distance": max_distance, "k": k}
+    return out
 
 
 class OddsBody(BaseModel):

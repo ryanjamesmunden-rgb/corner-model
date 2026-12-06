@@ -193,6 +193,12 @@ export const api = {
   teams: (id, split, window) => axios.get(`${API}/leagues/${id}/teams`, { params: { split, window } }).then((r) => r.data),
   fixtures: (id) => axios.get(`${API}/leagues/${id}/fixtures`).then((r) => r.data),
   fixture: (id) => axios.get(`${API}/fixtures/${id}`).then((r) => r.data),
+  // FIND SIMILAR GAMES. Deliberately NOT folded into `fixture` above, which every
+  // fixture page calls on mount: the first request after a cold cache walks every stored
+  // match of every team to build the neighbour corpus, and this backend has a tenth of a
+  // CPU. Hanging that off every page load would make the slowest page on the site the
+  // one people open most. Fetched when the panel is opened instead.
+  similar: (id, params) => axios.get(`${API}/similar/${id}`, { params }).then((r) => r.data),
   setOdds: (id, odds) => axios.post(`${API}/fixtures/${id}/odds`, { odds }).then((r) => r.data),
   scanner: (params) => axios.get(`${API}/scanner`, { params }).then((r) => r.data),
   valueBoard: (params) => axios.get(`${API}/value-board`, { params }).then(withPreview),

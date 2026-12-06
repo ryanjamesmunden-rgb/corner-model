@@ -3,7 +3,7 @@ import { useParams, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import {
   ArrowLeft, TrendingUp, TrendingDown, ClipboardPaste, Flame, Shield, MapPin, Swords,
-  Lock, History, BarChart3, Video,
+  Lock, History, BarChart3, Video, Search,
 } from "lucide-react";
 import StarButton from "@/components/StarButton";
 import ShareButtons from "@/components/ShareButtons";
@@ -22,6 +22,12 @@ import {
   flipStates, goalRates, matchLambdas, outcomes, scoreGrid, stateChances, topScorelines,
 } from "@/lib/matchSim";
 import { whyItHit } from "@/lib/whyItHit";
+import {
+  BANDS, hasSplit, readout, shapeChip, unratedNote,
+} from "@/lib/possessionRead";
+import {
+  auditRows, emptyReason, focusLine, hasTable, headline, likeness, priceCheck, sideState,
+} from "@/lib/similarRead";
 import { kickoffLabel } from "@/lib/kickoff";
 import { FIRE_RUN, fixtureStreaks, streakDetail, streakHeadline, streakSummary } from "@/lib/fixtureStreaks";
 import { hasH2H, meetingRows, recordLine, summaryLine, unbeatenRows } from "@/lib/h2h";
@@ -650,6 +656,16 @@ export default function FixtureDetail() {
 
       <ProjectedScore fixture={fixture} homeTeam={home_team} awayTeam={away_team} />
 
+      {/* THE EMPIRICAL SECOND OPINION, LAST AND CLOSED. It answers the same question the
+          model above answers and answers it a completely different way — out of games
+          that actually happened rather than a distribution — so it belongs after the
+          model rather than beside it, where a reader would have to decide which of two
+          numbers is "the" answer before understanding that they are different kinds of
+          claim. Closed by default because the first open costs the backend a corpus
+          build; see api.similar. */}
+      <SimilarGames fixtureId={fixture.fixture_id}
+        homeName={fixture.home_name} awayName={fixture.away_name} />
+
     </div>
   );
 }
@@ -1178,6 +1194,8 @@ function TeamBreakdown({ team, title, highlight, embedded = false, fixture, leag
 
       <ShotBlock feats={team.features?.[split]} intent={team.intent?.[split]}
         highlight={highlight} split={split} />
+
+      <PossessionBlock data={team.possession?.[split]} highlight={highlight} split={split} />
 
       {/* WHAT HELD IN EVERY ONE OF THOSE GAMES, before the table they would have to work
           it out from. Everything here is already in the rows below — which is exactly the
@@ -1929,6 +1947,73 @@ const ShotPair = ({ label, forVal, againstVal, accent }) => (
   </div>
 );
 
+// WHETHER THIS SIDE WINS ITS CORNERS BY DOMINATING OR BY COUNTERING.
+//
+// The corner average above cannot tell those apart, and they behave in opposite
+// directions when the opponent is good — which is the whole reason this panel exists.
+// possession_splits.py carries the reasoning; possessionRead.js carries the wording.
+//
+// IT IS NOT A PRICING INPUT and the badge says so in the panel, not just in a comment.
+// Possession has never been through measure_features, so no row here may be read as
+// moving the projection.
+export function PossessionBlock({ data, highlight, split }) {
+  if (!hasSplit(data)) return null;
+  const chip = shapeChip(data);
+  const tone = chip?.tone === "emerald" ? "text-emerald-400"
+    : chip?.tone === "amber" ? "text-amber-400" : "text-muted-foreground";
+  const unrated = unratedNote(data);
+  return (
+    <div className="px-4 py-3 border-t border-border space-y-2.5"
+      data-testid={`bd-possession-${highlight}`}>
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-[10px] uppercase tracking-wider text-muted-foreground flex-1">
+          Possession by opponent ({split})
+        </span>
+        {chip && (
+          <span className={`text-[10px] uppercase tracking-wider font-semibold ${tone}`}>
+            {chip.label}
+          </span>
+        )}
+        <span className="text-[10px] text-muted-foreground font-mono-data"
+          title="Opponents ranked by points per game over the games on file, split into thirds of their own league">
+          ranked on form, not the table
+        </span>
+      </div>
+
+      <div className="grid grid-cols-3 gap-2">
+        {BANDS.map(([key, label]) => {
+          const b = data[key] || {};
+          return (
+            <div key={key} className="rounded-md border border-border bg-secondary/50 px-2.5 py-2"
+              data-testid={`bd-possession-${highlight}-${key}`}>
+              <div className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                {label}
+              </div>
+              <div className="font-mono-data text-base font-semibold text-foreground mt-0.5">
+                {b.possession != null ? `${b.possession.toFixed(1)}%` : "—"}
+              </div>
+              <div className="text-[10px] text-muted-foreground font-mono-data mt-0.5">
+                {b.corners_for != null ? `${b.corners_for.toFixed(1)} cnr` : "— cnr"}
+              </div>
+              {/* THE DENOMINATOR, ALWAYS. An average over four games and one over
+                  fourteen are not the same evidence, and the two sit side by side here. */}
+              <div className="text-[10px] text-muted-foreground font-mono-data">
+                {b.covered || 0}/{b.games || 0} games
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <p className="text-[11px] text-muted-foreground">{readout(data)}</p>
+      {unrated && <p className="text-[10px] text-amber-400/80">{unrated}</p>}
+      <p className="text-[10px] text-muted-foreground/70">
+        Read beside the price, not into it — possession is not in the corner model.
+      </p>
+    </div>
+  );
+}
+
 function ShotBlock({ feats, intent, highlight, split }) {
   if (!feats) return null;
   const covered = feats.covered?.shots ?? 0;
@@ -2361,6 +2446,235 @@ function RunningStreaks({ streaks, share }) {
         A run is what has already happened, not a forecast. The projection above is the model's view.
       </p>
     </section>
+  );
+}
+
+// ───────────────────────── FIND SIMILAR GAMES ─────────────────────────
+//
+// What happened the last eighty times a matchup looked like this one. The model above
+// prices a distribution; this counts games that actually happened. similar_games.py has
+// the method and the leakage rule, similarRead.js has the wording.
+//
+// LOADS ON CLICK, NOT ON MOUNT. The first request after a cold cache walks every stored
+// match of every team to build the neighbour corpus, and this backend has a tenth of a
+// CPU — hanging that off every fixture page load would make the most-opened page the
+// slowest. See api.similar.
+export function SimilarSide({ side, name, cap }) {
+  const [price, setPrice] = useState("");
+  // WHICH RUNG THE PRICE CHECK IS ABOUT. Defaults to focusLine — the rung nearest a coin
+  // flip, where a price is most likely to be wrong — but the reader picks in the end,
+  // because the rung they are being offered is whichever one their book has priced, and
+  // a panel that can only check one of six is a panel they have to do arithmetic around.
+  const [picked, setPicked] = useState(null);
+  const show = hasTable(side);
+  const suggested = show ? focusLine(side.table) : null;
+  const focus = show
+    ? (side.table || []).find((r) => r.line === picked) || suggested
+    : null;
+  const like = show ? likeness(side, cap) : null;
+  const check = focus ? priceCheck(focus, price) : null;
+  const thin = sideState(side) === "thin";
+
+  return (
+    <div className="rounded-md border border-border bg-secondary/30 p-3 space-y-2"
+      data-testid={`similar-side-${name}`}>
+      <div className="flex items-baseline gap-2 flex-wrap">
+        <span className="text-sm font-semibold">{side?.team || name}</span>
+        {like && (
+          <span className={`text-[10px] uppercase tracking-wider ${
+            like.label === "close" ? "text-emerald-400"
+              : like.label === "loose" ? "text-amber-400" : "text-muted-foreground"}`}
+            title={`Median distance ${like.median} of a ${cap} cap — how alike the neighbours really were`}>
+            {like.label} match
+          </span>
+        )}
+        {/* A SMALL SET LOOKS EXACTLY LIKE A BIG ONE ONCE IT IS A PERCENTAGE. The interval
+            column widens and says so, but only to a reader who reads it, so the count
+            gets a badge of its own. */}
+        {thin && (
+          <span className="text-[10px] uppercase tracking-wider text-amber-400"
+            data-testid={`similar-thin-${name}`}
+            title="Few enough neighbours that each rate swings several points on one game">
+            thin sample
+          </span>
+        )}
+      </div>
+
+      {!show ? (
+        <p className="text-[11px] text-muted-foreground" data-testid={`similar-empty-${name}`}>
+          {emptyReason(side)}
+        </p>
+      ) : (
+        <>
+          <p className="text-[11px] text-muted-foreground">{headline(side)}</p>
+
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              <thead>
+                <tr className="text-muted-foreground text-[10px] uppercase tracking-wider">
+                  <th className="text-left font-medium py-1">Line</th>
+                  <th className="text-right font-medium py-1">Landed</th>
+                  <th className="text-right font-medium py-1">Rate</th>
+                  {/* THE INTERVAL IS A COLUMN, NOT A FOOTNOTE. 55 of 80 is 68.8% and
+                      also "somewhere between 58 and 78", and a reader comparing the
+                      rate to a price needs the second number to know the first is soft. */}
+                  <th className="text-right font-medium py-1">95% range</th>
+                  <th className="text-right font-medium py-1" title="The price at which this history breaks even — a yardstick, not a fair price">
+                    Break-even
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {(side.table || []).map((r) => (
+                  <tr key={r.line}
+                    onClick={() => setPicked(r.line)}
+                    className={`border-t border-border/60 cursor-pointer hover:bg-secondary/60 ${
+                      focus && r.line === focus.line ? "bg-primary/5" : ""}`}
+                    title="Check this line against a price"
+                    data-testid={`similar-row-${name}-${r.line}`}>
+                    <td className="py-1 font-mono-data">{r.label}</td>
+                    <td className="py-1 text-right font-mono-data text-muted-foreground">
+                      {r.hits}/{r.n}
+                    </td>
+                    <td className="py-1 text-right font-mono-data font-semibold">
+                      {r.pct != null ? `${r.pct.toFixed(1)}%` : "—"}
+                    </td>
+                    <td className="py-1 text-right font-mono-data text-[11px] text-muted-foreground">
+                      {r.lo.toFixed(0)}–{r.hi.toFixed(0)}%
+                    </td>
+                    <td className="py-1 text-right font-mono-data">
+                      {r.break_even ? r.break_even.toFixed(2) : "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* HOLD A REAL PRICE AGAINST IT. The gap between an offered price and the
+              break-even this history implies is NOT an EV — there is no model here to
+              produce a fair price — so it is never labelled one. */}
+          {focus && (
+            <div className="flex items-center gap-2 flex-wrap pt-1">
+              <span className="text-[10px] uppercase tracking-wider text-muted-foreground">
+                Check {focus.label} against a price
+                {picked === null && suggested && (
+                  <span className="normal-case tracking-normal text-muted-foreground/60">
+                    {" "}(tap a line to change)
+                  </span>
+                )}
+              </span>
+              <input
+                type="text" inputMode="decimal" value={price} placeholder="1.90"
+                onChange={(e) => setPrice(e.target.value)}
+                aria-label={`Price for ${focus.label}`}
+                data-testid={`similar-price-${name}`}
+                className="w-20 bg-background border border-border rounded px-2 py-1
+                           text-sm font-mono-data" />
+              {check && (
+                <span className={`text-[11px] font-mono-data ${
+                  check.clearsWorstCase ? "text-emerald-400"
+                    : check.clears ? "text-amber-400" : "text-red-400"}`}
+                  data-testid={`similar-check-${name}`}>
+                  {check.clears
+                    ? `${check.gap > 0 ? "+" : ""}${check.gap.toFixed(2)} over the ${check.breakEven.toFixed(2)} break-even`
+                    : `under the ${check.breakEven.toFixed(2)} break-even`}
+                  {check.clearsWorstCase === false && check.clears
+                    && ` — but not the ${check.breakEvenWorstCase?.toFixed(2)} the range's low end implies`}
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* THE GAMES THEMSELVES, so the similarity can be checked by eye. A
+              nearest-neighbour search cannot be audited any other way. */}
+          <details className="pt-1">
+            <summary className="text-[10px] uppercase tracking-wider text-muted-foreground
+                                cursor-pointer list-none [&::-webkit-details-marker]:hidden
+                                hover:text-primary">
+              Show the games it matched
+            </summary>
+            <div className="mt-1.5 space-y-0.5">
+              {auditRows(side, 12).map((r, i) => (
+                <div key={`${r.team}-${r.date}-${i}`}
+                  className="flex items-baseline gap-2 text-[11px] font-mono-data">
+                  <span className="text-muted-foreground w-20 shrink-0">{r.when}</span>
+                  <span className="flex-1 truncate">{r.team} v {r.opponent}</span>
+                  <span className="font-semibold">{r.corners}</span>
+                  <span className="text-muted-foreground/60 w-10 text-right"
+                    title="Distance — lower is more alike">{r.distance.toFixed(2)}</span>
+                </div>
+              ))}
+            </div>
+          </details>
+        </>
+      )}
+    </div>
+  );
+}
+
+export function SimilarGames({ fixtureId, homeName, awayName }) {
+  const [state, setState] = useState({ status: "idle", data: null, error: null });
+
+  const load = () => {
+    if (state.status !== "idle") return;
+    setState({ status: "loading", data: null, error: null });
+    api.similar(fixtureId)
+      .then((data) => setState({ status: "ready", data, error: null }))
+      .catch(() => setState({
+        status: "error", data: null,
+        // The honest message: this is the one endpoint on the page heavy enough to time
+        // out on a cold backend, and telling someone to try again is better than a dash.
+        error: "Couldn't build the comparison just now — it is the heaviest query on the site. Try again in a moment.",
+      }));
+  };
+
+  const cap = state.data?.corpus?.max_distance;
+  return (
+    <details className="bg-card border border-border rounded-lg" data-testid="similar-games"
+      onToggle={(e) => { if (e.currentTarget.open) load(); }}>
+      <summary className="px-4 py-3 cursor-pointer list-none flex items-center gap-2 text-sm
+                          font-head font-semibold hover:text-primary transition-colors
+                          [&::-webkit-details-marker]:hidden">
+        <Search className="h-4 w-4 text-muted-foreground" />
+        Find similar games
+        <span className="font-sans font-normal text-xs text-muted-foreground ml-1">
+          — what happened when a matchup looked like this one
+        </span>
+      </summary>
+
+      <div className="px-4 pb-4 space-y-3">
+        {state.status === "loading" && (
+          <p className="text-[11px] text-muted-foreground" data-testid="similar-loading">
+            Searching every stored game for matchups like this one…
+          </p>
+        )}
+        {state.status === "error" && (
+          <p className="text-[11px] text-red-400" data-testid="similar-error">{state.error}</p>
+        )}
+        {state.status === "ready" && (
+          <>
+            <p className="text-[11px] text-muted-foreground">
+              Each side's corner count, over past games where that side's form and its
+              opponent's defence looked like this fixture <strong>before kickoff</strong>.
+              A different question from the model above, answered from history rather than
+              a distribution — read them side by side, and expect them to disagree.
+            </p>
+            <div className="grid gap-3 md:grid-cols-2">
+              <SimilarSide side={state.data.home} name={homeName} cap={cap} />
+              <SimilarSide side={state.data.away} name={awayName} cap={cap} />
+            </div>
+            <p className="text-[10px] text-muted-foreground/70" data-testid="similar-caveat">
+              {state.data.corpus?.rows?.toLocaleString()} past match-sides searched across{" "}
+              {state.data.corpus?.leagues} leagues. Neither of these two teams' own games
+              count as evidence about themselves. These rates are a record of what happened,
+              not a probability for this match, and nothing here feeds the model or the
+              value board.
+            </p>
+          </>
+        )}
+      </div>
+    </details>
   );
 }
 

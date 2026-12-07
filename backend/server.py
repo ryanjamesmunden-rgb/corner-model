@@ -5606,6 +5606,10 @@ async def possession_backfill(limit: int = 300, league_id: Optional[str] = None,
     actually reads. It makes no API calls and is the half that makes the panel appear, so
     it defaults on — but it walks every team, so a caller running the fetch in several
     passes should send project=false until the last one.
+
+    `backlog` IS THE WHOLE QUEUE, `batch` is what this run took. They are reported
+    separately because a run capped at 50 that says "50 pending" cannot tell a caller
+    whether to run it again, which is the only question it is ever asked.
     """
     _check_tools_token(token)
     try:

@@ -66,12 +66,23 @@ def pending_filter(league_id=None) -> dict:
 
 async def fill(db, hc, limit=DEFAULT_LIMIT, league_id=None, dry_run=False) -> dict:
     limit = max(1, min(int(limit), 2000))
+    q = pending_filter(league_id)
     pending = await db.fixture_stats.find(
-        pending_filter(league_id), {"_id": 1, "home_id": 1, "away_id": 1, "date": 1},
+        q, {"_id": 1, "home_id": 1, "away_id": 1, "date": 1},
     ).sort("date", -1).to_list(limit)
 
-    out = {"pending": len(pending), "calls": 0, "filled": 0, "empty": 0, "errors": 0,
-           "last_error": None, "dry_run": bool(dry_run), "limit": limit}
+    # THE WHOLE BACKLOG, NOT THIS BATCH. The first version reported len(pending), which is
+    # capped at `limit` — so a run of 50 always said "50", whatever was left, and the one
+    # question an operator has (do I run this again?) was unanswerable from the output.
+    # A separate count costs one indexed query and is the number the summary leads on.
+    try:
+        backlog = await db.fixture_stats.count_documents(q)
+    except Exception:                                   # a count must never fail the run
+        backlog = None
+
+    out = {"backlog": backlog, "batch": len(pending), "calls": 0, "filled": 0,
+           "empty": 0, "errors": 0, "last_error": None,
+           "dry_run": bool(dry_run), "limit": limit}
     if dry_run or not pending:
         return out
 
@@ -114,8 +125,8 @@ async def main():
         async with httpx.AsyncClient(headers=HEADERS) as hc:
             got = await fill(db, hc, limit=args.limit, league_id=args.league,
                              dry_run=args.dry_run)
-        print(f"pending={got['pending']} calls={got['calls']} filled={got['filled']} "
-              f"empty={got['empty']} errors={got['errors']}")
+        print(f"backlog={got['backlog']} batch={got['batch']} calls={got['calls']} "
+              f"filled={got['filled']} empty={got['empty']} errors={got['errors']}")
         if got["last_error"]:
             print(f"last error: {got['last_error']}")
         if args.dry_run:

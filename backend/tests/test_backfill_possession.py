@@ -41,10 +41,13 @@ class FakeCursor:
 
 class FakeStats:
     def __init__(self, docs): self.docs = docs; self.updates = []
+    def _pending(self):
+        return [d for d in self.docs
+                if ("home_possession" not in d) and d.get("home_corners") is not None]
     def find(self, q=None, proj=None):
-        out = [d for d in self.docs
-               if ("home_possession" not in d) and d.get("home_corners") is not None]
-        return FakeCursor(out)
+        return FakeCursor(self._pending())
+    async def count_documents(self, q):
+        return len(self._pending())
     async def update_one(self, q, update):
         self.updates.append((q["_id"], update["$set"]))
 
@@ -135,7 +138,7 @@ def test_a_fixture_already_carrying_possession_is_never_asked():
     db = FakeDB([fixture(1), {**fixture(2), "home_possession": 50}])
     hc = FakeHC({1: [stats_for(10, 55), stats_for(20, 45)]})
     got = call(db, hc)
-    assert got["pending"] == 1
+    assert got["batch"] == 1
     assert hc.asked == [1]
 
 
@@ -143,7 +146,7 @@ def test_a_fixture_with_no_corner_count_is_never_asked():
     db = FakeDB([{**fixture(2), "home_corners": None}])
     hc = FakeHC({})
     got = call(db, hc)
-    assert got["pending"] == 0 and hc.asked == []
+    assert got["batch"] == 0 and hc.asked == []
 
 
 def test_a_provider_error_does_not_stamp_and_does_not_stop_the_run():
@@ -161,7 +164,7 @@ def test_dry_run_spends_nothing():
     db = FakeDB([fixture(1), fixture(2)])
     hc = FakeHC({})
     got = call(db, hc, dry_run=True)
-    assert got["pending"] == 2 and got["calls"] == 0
+    assert got["batch"] == 2 and got["calls"] == 0
     assert hc.asked == [] and db.fixture_stats.updates == []
 
 
@@ -174,4 +177,30 @@ def test_the_limit_is_clamped():
 
 def test_nothing_pending_is_not_an_error():
     got = call(FakeDB([]), FakeHC({}))
-    assert got["pending"] == 0 and got["calls"] == 0 and got["errors"] == 0
+    assert got["batch"] == 0 and got["calls"] == 0 and got["errors"] == 0
+
+
+def test_the_backlog_is_the_whole_queue_not_this_batch():
+    """The one question an operator has is "do I run this again", and the first version
+    could not answer it: it reported len(batch), which is capped at `limit`, so a run of
+    50 always said 50 whatever was left behind it."""
+    db = FakeDB([fixture(i) for i in range(1, 8)])
+    hc = FakeHC({i: [stats_for(10, 50), stats_for(20, 50)] for i in range(1, 8)})
+    got = call(db, hc, limit=3)
+    assert got["batch"] == 3, "only three were fetched"
+    assert got["backlog"] == 7, "but seven were waiting"
+    assert got["calls"] == 3
+
+
+def test_a_failed_count_does_not_fail_the_run():
+    """A count is reporting, not work. Losing it must not cost the fill."""
+    db = FakeDB([fixture(1)])
+
+    async def boom(q):
+        raise RuntimeError("count unavailable")
+
+    db.fixture_stats.count_documents = boom
+    hc = FakeHC({1: [stats_for(10, 57), stats_for(20, 43)]})
+    got = call(db, hc)
+    assert got["backlog"] is None
+    assert got["filled"] == 1 and got["errors"] == 0

@@ -7132,14 +7132,39 @@ async def _formation_games(team) -> List[dict]:
 
 @api_router.get("/fixtures/{fixture_id}")
 async def fixture_detail(fixture_id: str, token: Optional[str] = None,
+                         timings: bool = False,
                          user: dict = Depends(get_current_user)):
+    # WHERE THE FOURTEEN SECONDS WENT, answerable from production without a deploy.
+    #
+    # This page was taking 14.5s of server time, consistently, on a warm backend serving
+    # /api/health in 1.5s — so not a cold start and not the network. Working out which of
+    # a dozen awaits owned it meant guessing, deploying, and guessing again. `?timings=1`
+    # returns the elapsed milliseconds per stage instead, so the next regression is read
+    # off the endpoint rather than reasoned about.
+    #
+    # Off unless asked for, and it adds one key to the payload when it is.
+    _t0 = time.perf_counter()
+    _last = [_t0]
+    _marks: Dict[str, float] = {}
+
+    def _mark(name: str) -> None:
+        if not timings:
+            return
+        now = time.perf_counter()
+        _marks[name] = round((now - _last[0]) * 1000, 1)
+        _last[0] = now
+
     fx = await db.fixtures.find_one({"fixture_id": fixture_id}, {"_id": 0})
     if not fx:
         raise HTTPException(status_code=404, detail="Fixture not found")
+    _mark("fixture")
     odds, books, better = await _odds_and_books_for(fixture_id)
+    _mark("odds")
     model = await get_fixture_model(fx, odds, books, better)
+    _mark("model")
     home = await db.teams.find_one({"team_id": fx["home_team_id"]}, {"_id": 0})
     away = await db.teams.find_one({"team_id": fx["away_team_id"]}, {"_id": 0})
+    _mark("teams")
 
     def splits(team):
         return {sp: {str(w): team_split(_src(team), sp, w) for w in [3, 5, 10, 0]} for sp in ["home", "away", "overall"]}
@@ -7164,6 +7189,7 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
     # NOT A PRICING INPUT. It is not in lambda, nothing is sorted on it, and the panel
     # carries the same kind of badge game_state does.
     strength = await _strength_index()
+    _mark("strength_index")
 
     # WHAT SHAPE EACH SIDE LINES UP IN, from the fixtures already played. The provider
     # will not say what today's lineup is until twenty minutes before kick-off, so this
@@ -7172,6 +7198,7 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
     # payload so the page and any post made from it quote the same warning.
     shapes = {side: await _formation_games(t)
               for side, t in (("home", home), ("away", away))}
+    _mark("formations")
 
     def formation_panel(side):
         games = shapes[side]
@@ -7230,10 +7257,24 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
     # number at all: the cup has no teams, `lg_avg` would be 0.0, and team_profile returns
     # nothing when the yardstick is falsy — so every trait on the page would vanish with
     # no error and no empty state, just a fixture that mysteriously has nothing to say.
+    # PROJECTED TO THE ONE FIELD IT AVERAGES, and that is the difference between this page
+    # answering in under a second and in fourteen.
+    #
+    # It used to fetch `{"_id": 0}` — every field of up to 200 full team documents — to
+    # compute the mean of a single number. A team document carries `real_matches` (twenty
+    # samples of twenty-odd keys) and `history_matches` (up to forty more), so this moved
+    # megabytes out of Mongo and decoded all of it, per fixture page, on one worker with a
+    # tenth of a CPU. _strength_index's docstring warns about exactly this on exactly this
+    # collection; this call was written without the warning being noticed.
+    #
+    # `_src` reads real_matches then matches, so those two arrays' `corners_for` is the
+    # whole requirement. Nothing else in this block touches `lg_teams`.
     lg_teams = await db.teams.find({"league_id": {"$in": sorted(set(side_lids.values()))}},
-                                   {"_id": 0}).to_list(200)
+                                   {"_id": 0, "real_matches.corners_for": 1,
+                                    "matches.corners_for": 1}).to_list(200)
     lg_vals = [m["corners_for"] for t in lg_teams for m in _src(t)]
     lg_avg = (sum(lg_vals) / len(lg_vals)) if lg_vals else 0.0
+    _mark("league_avg")
 
     # THE COMPETITION'S OWN GAMES, on a cup tie.
     #
@@ -7339,7 +7380,11 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
     # _blur_model is left in place for the same reason _preview is: this is one line to
     # put back.
     full = True
-    return {"fixture": fx,
+    _mark("rest")
+    return {**({"_timings_ms": {**_marks,
+                                "total": round((time.perf_counter() - _t0) * 1000, 1)}}
+               if timings else {}),
+            "fixture": fx,
             "model": model if full else _blur_model(model),
             "league_avg_corners": round(lg_avg, 2),
             # WHAT IS ALREADY RUNNING INTO THIS GAME. Rides along on the fixture payload

@@ -347,13 +347,24 @@ class TestTheFetcherIsHonestAboutItsCost:
         assert "db.odds_feed.update_one" in s
         assert "db.odds.update_one" not in s, "feed prices must not touch the manual store"
 
-    def test_the_defaults_are_small(self):
-        # One API call per fixture, ~300 fixtures a week. A large default is a bill.
+    def test_the_defaults_are_bounded_and_say_what_they_cost(self):
+        """This used to assert `limit <= 60`, on the reasoning that one call per fixture
+        across ~300 fixtures a week made a large default a bill. That premise was an
+        UNPAID plan, and it stopped being true on 6 Dec 2026 — so the number moved to 150.
+
+        What the test guards did not change with it. A per-fixture fetcher still needs a
+        bounded default rather than an open one, and the cost still has to be readable
+        from the file rather than discovered on an invoice. So: still a ceiling, still
+        documented, and the pointer to where the real allowance can be checked has to
+        survive anyone editing this number again."""
         import re
         s = self.src()
         days = int(re.search(r"DEFAULT_DAYS = (\d+)", s).group(1))
         limit = int(re.search(r"DEFAULT_LIMIT = (\d+)", s).group(1))
-        assert days <= 3 and limit <= 60, "default run must stay cheap"
+        assert days <= 3, "the window default must stay narrow — see the note on DEFAULT_DAYS"
+        assert 0 < limit <= 400, "a per-fixture fetcher needs a bounded default, not an open one"
+        assert "provider/budget" in s, \
+            "the file must say where the plan's real daily allowance can be read"
 
     def test_the_window_is_one_day_because_the_markets_do_not_exist_earlier(self):
         """MEASURED, NOT ASSUMED, and it cost 62 calls to find out.

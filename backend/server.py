@@ -15,6 +15,7 @@ import uuid
 
 import auth
 import billing
+import icsfeed
 import signup
 import telegram_bot
 import trial_cap
@@ -43,7 +44,11 @@ import league_change
 import oddities
 import projection_record
 import state_corners
+import formations
 import odds_feed
+import possession_splits
+import provider_budget
+import similar_games
 import verified
 import game_state
 from pick_context import pick_context
@@ -413,8 +418,13 @@ def team_split(matches: List[dict], split: str, window: int) -> dict:
 # before anything depends on them. A fixture the provider didn't cover carries None,
 # so every average travels with the sample size it was actually computed from.
 
+#: Mirrors sync_real.STAT_TYPES. `possession` is the odd one out and is listed last on
+#: purpose: the others are counts, it is a percentage, so an average of it is a mean share
+#: of the ball rather than a mean per game. Nothing here feeds lambda — see the note on
+#: STAT_TYPES — but listing it means feature_coverage reports how much of it actually
+#: landed, which is the first thing to check before reading anything into a split.
 SHOT_FEATURES = ("shots", "shots_on_target", "blocked_shots", "dangerous_attacks",
-                 "red_cards", "yellow_cards", "fouls")
+                 "red_cards", "yellow_cards", "fouls", "possession")
 
 
 def _feature_avg(pool: List[dict], key: str) -> Optional[float]:
@@ -1339,6 +1349,117 @@ async def waitlist_all(token: Optional[str] = None, limit: int = 200):
         r["position"] = i
     return {"waiting": await db.waitlist.count_documents({}),
             "trial_cap": await trial_cap.state(db), "rows": rows}
+
+
+# ----------------------------- The calendar feed -----------------------------
+# THE +EV BOARD AS A SUBSCRIBABLE CALENDAR. See backend/icsfeed.py for the shape of the
+# file and why it is one event per game; this is the access rule around it.
+#
+# THE URL IS A BEARER CREDENTIAL FOR THE PAID BOARD, and everything here follows from
+# that. Google fetches a subscribed feed anonymously — no cookie, no header, no sign-in —
+# so the only thing that can identify the subscriber is a secret in the URL itself. That
+# makes the URL equivalent to a password for /api/value-board, which is the product.
+#
+# So: 256 bits of randomness, one per account, revocable in a single call, never written
+# to a log, and MEMBERSHIP IS RE-CHECKED ON EVERY FETCH rather than at the moment the URL
+# was minted. That last one is the difference between a feed and a leak — without it, a
+# member who cancels in March keeps a working private copy of the board forever.
+
+CALENDAR_TOKEN_FIELD = "calendar_token"
+
+
+def _calendar_url(token: str) -> str:
+    """The feed URL to hand somebody. Built from SITE_URL so it is the public address
+    rather than whatever hostname this process happens to answer on."""
+    base = (os.environ.get("BACKEND_PUBLIC_URL")
+            or "https://corner-model.onrender.com").rstrip("/")
+    return f"{base}/api/calendar/value.ics?token={token}"
+
+
+async def _calendar_token_for(user: dict, reset: bool = False) -> str:
+    """This account's feed secret, minting one the first time it is asked for.
+
+    CREATED ON DEMAND rather than for every account at signup: a secret that exists is a
+    secret that can leak, and most members will never use this.
+    """
+    existing = user.get(CALENDAR_TOKEN_FIELD)
+    if existing and not reset:
+        return existing
+    token = icsfeed.feed_token()
+    await db.users.update_one({"user_id": user["user_id"]},
+                              {"$set": {CALENDAR_TOKEN_FIELD: token}})
+    return token
+
+
+@api_router.get("/calendar/feed")
+async def calendar_feed_url(user: dict = Depends(require_member)):
+    """Where to point Google Calendar. Members only — it hands out the credential."""
+    token = await _calendar_token_for(user)
+    return {"url": _calendar_url(token), "subscribed": True}
+
+
+@api_router.post("/calendar/feed/reset")
+async def calendar_feed_reset(user: dict = Depends(require_member)):
+    """Mint a new secret and kill the old URL.
+
+    The only remedy if a feed URL is shared by accident, and the reason the token is a
+    field rather than something derived from the account id — a derived one could not be
+    changed without changing the account.
+    """
+    token = await _calendar_token_for(user, reset=True)
+    return {"url": _calendar_url(token), "reset": True}
+
+
+@api_router.get("/calendar/value.ics")
+async def calendar_value_ics(token: Optional[str] = None,
+                             within_days: int = 14, min_ev: float = 0.0,
+                             download: bool = False):
+    """The +EV board, as a calendar.
+
+    NO `Depends(require_member)`, deliberately and carefully: the caller is Google, which
+    cannot sign in. The token does the identifying and the membership check below does
+    the authorising — both, every time.
+
+    THE REFUSALS ARE PLAIN TEXT, NOT JSON, because the thing reading them is a calendar
+    client that will show a user whatever it got. A 401 body of {"detail": ...} surfaces
+    in Google's UI as unreadable noise; a sentence surfaces as a sentence.
+    """
+    if not token:
+        raise HTTPException(status_code=401, detail="This calendar needs its own link — "
+                            "get one from your account page on the site.")
+    account = await db.users.find_one({CALENDAR_TOKEN_FIELD: token}, {"_id": 0})
+    if not account:
+        # Never says whether the token was wrong or merely unknown, and never logs the
+        # token itself — see icsfeed.token_fingerprint.
+        logger.info("calendar: unknown feed token %s", icsfeed.token_fingerprint(token))
+        raise HTTPException(status_code=401, detail="That calendar link is no longer "
+                            "valid. Get a new one from your account page.")
+    if not account.get("member"):
+        # A LAPSED MEMBER STOPS RECEIVING THE BOARD, which is the whole reason this is
+        # checked here rather than when the link was created. Answering 402 rather than
+        # deleting the token means resubscribing brings the same calendar back.
+        raise HTTPException(status_code=402, detail="Your subscription has ended, so this "
+                            "calendar has stopped updating. Resubscribe and it fills again.")
+
+    # THE SAME BOARD THE SITE SHOWS, called as a function rather than reimplemented. Two
+    # code paths deciding what counts as +EV is two definitions of the product, and the
+    # one nobody looks at is the one that goes wrong.
+    rows = await value_board(within_days=within_days, min_ev=min_ev, limit=200,
+                             response=None, user=account)
+    if not isinstance(rows, list):
+        rows = []
+    body = icsfeed.build(rows, site_url=SITE_URL or "")
+    headers = {
+        # Calendars re-read this constantly; a cached copy would hide a new price for
+        # longer than Google's own polling interval already does.
+        "Cache-Control": "no-cache, must-revalidate",
+        # Serves the one-off import case from the same builder: ?download=1 lands as a
+        # file, without it the feed renders in place for a subscription.
+        **({"Content-Disposition": 'attachment; filename="corner-model-ev.ics"'}
+           if download else {}),
+    }
+    return Response(content=body, media_type="text/calendar; charset=utf-8",
+                    headers=headers)
 
 
 @api_router.post("/billing/portal")
@@ -5437,8 +5558,113 @@ def _odds_fetcher(name: str):
     return getattr(fetch_odds, name)
 
 
+@api_router.get("/provider/budget")
+async def provider_budget_status(token: Optional[str] = None):
+    """The provider's own view of this account: plan, daily limit, and what is left.
+
+    FREE. /status does not count against the limit, which is what makes it safe to call
+    from a workflow before deciding how much to spend. It is still token-gated, because
+    it names the plan and the day's usage — operational detail, not something a visitor
+    to the fixture page needs.
+
+    REPORTS, DOES NOT GUARD. Nothing here declines a fetch. A fetcher that quietly
+    refused to price a Saturday because an estimate said it was near a ceiling would be a
+    worse failure than going over: the board would be empty, with no error, on the day it
+    matters most. provider_budget.py has the full note.
+    """
+    _check_tools_token(token)
+    import httpx
+    try:
+        from sync_real import BASE, HEADERS
+    except KeyError as e:
+        raise HTTPException(status_code=503,
+                            detail=f"{e.args[0] if e.args else 'an environment variable'} "
+                                   "is not set on the backend")
+    try:
+        async with httpx.AsyncClient(headers=HEADERS) as hc:
+            r = await hc.get(f"{BASE}/status", timeout=20.0)
+            r.raise_for_status()
+            payload = (r.json() or {}).get("response")
+    except Exception as e:
+        logger.warning("provider status unavailable: %s", e)
+        return {**provider_budget.plan(None), "error": type(e).__name__}
+    return provider_budget.plan(provider_budget.read_status(payload))
+
+
+@api_router.post("/possession/backfill")
+async def possession_backfill(limit: int = 300, league_id: Optional[str] = None,
+                              dry_run: bool = False, project: bool = True,
+                              token: Optional[str] = None):
+    """Fill possession onto fixtures synced before it was captured, then project it.
+
+    Possession is free on a FRESH sync — it rides in the statistics block already being
+    paid for. This is for everything already on file, which sync_real will never ask
+    about again. Without it the panel shows nothing for about six weeks; see
+    backfill_possession.py.
+
+    `project` copies what is cached onto team.real_matches, which is what the fixture page
+    actually reads. It makes no API calls and is the half that makes the panel appear, so
+    it defaults on — but it walks every team, so a caller running the fetch in several
+    passes should send project=false until the last one.
+    """
+    _check_tools_token(token)
+    try:
+        import backfill_possession
+        import backfill_shots
+    except KeyError as e:
+        raise HTTPException(status_code=503,
+                            detail=f"{e.args[0] if e.args else 'an environment variable'} "
+                                   "is not set on the backend")
+    except Exception as e:
+        logger.exception("could not load the possession backfill")
+        raise HTTPException(status_code=503,
+                            detail=f"the possession backfill could not be loaded: "
+                                   f"{type(e).__name__}")
+    import httpx
+    from sync_real import HEADERS
+    async with httpx.AsyncClient(headers=HEADERS) as hc:
+        got = await backfill_possession.fill(db, hc, limit=limit, league_id=league_id,
+                                             dry_run=dry_run)
+    if project and not dry_run:
+        got["projected"] = await backfill_shots.project_onto_teams()
+    return got
+
+
+@api_router.post("/lineups/backfill")
+async def lineups_backfill(limit: int = 200, league_id: Optional[str] = None,
+                           dry_run: bool = False, token: Optional[str] = None):
+    """Fill starting formations onto played fixtures, newest first.
+
+    ONE API CALL PER FIXTURE, and unlike the statistics pass — where possession, cards
+    and fouls all ride along on a call already being made — lineups are their own
+    endpoint and buy one thing. So this is token-gated like the odds fetchers, capped per
+    run, and reports `calls` for the same reason they do: the bill has to be readable
+    from the run that caused it.
+
+    Resumable: a fixture that has been asked about carries a stamp and is skipped, so
+    running this daily fills the backlog over a week without paying twice for anything.
+    """
+    _check_tools_token(token)
+    try:
+        import backfill_formations
+    except KeyError as e:
+        raise HTTPException(status_code=503,
+                            detail=f"{e.args[0] if e.args else 'an environment variable'} "
+                                   "is not set on the backend, so lineups cannot be fetched")
+    except Exception as e:
+        logger.exception("could not load the formation backfill")
+        raise HTTPException(status_code=503,
+                            detail=f"the formation backfill could not be loaded: "
+                                   f"{type(e).__name__}")
+    import httpx
+    from sync_real import HEADERS
+    async with httpx.AsyncClient(headers=HEADERS) as hc:
+        return await backfill_formations.fill(
+            db, hc, limit=limit, league_id=league_id, dry_run=dry_run)
+
+
 @api_router.post("/odds/fetch")
-async def odds_fetch(days: int = 2, limit: int = 40, token: Optional[str] = None):
+async def odds_fetch(days: int = 2, limit: int = 180, token: Optional[str] = None):
     """Fetch corner prices for the next few days of fixtures.
 
     ONE API CALL PER FIXTURE. `limit` is the ceiling and it is deliberately low: the board
@@ -5452,12 +5678,16 @@ async def odds_fetch(days: int = 2, limit: int = 40, token: Optional[str] = None
     """
     _check_tools_token(token)
     fetch_window = _odds_fetcher("fetch_window")
-    got = await fetch_window(db, days=max(1, min(days, 7)), limit=max(1, min(limit, 120)))
+    # CEILINGS RAISED (6 Dec 2026) because the plan is paid and calls are no longer the
+    # scarce thing. They are still ceilings rather than targets: `limit` caps one run, and
+    # most of what this pass sees is skipped as already priced. GET /api/provider/budget
+    # reports the plan's real daily allowance and what these crons intend to spend.
+    got = await fetch_window(db, days=max(1, min(days, 7)), limit=max(1, min(limit, 400)))
     return {"mode": "window", **got}
 
 
 @api_router.post("/odds/ahead")
-async def odds_ahead(days: int = 6, from_days: int = 1, limit: int = 120,
+async def odds_ahead(days: int = 6, from_days: int = 1, limit: int = 200,
                      token: Optional[str] = None):
     """Price the week ahead, once per fixture, as each market opens.
 
@@ -5503,12 +5733,12 @@ async def odds_ahead(days: int = 6, from_days: int = 1, limit: int = 120,
         logger.warning(f"odds ahead could not read the streak boards: {e}")
     got = await fetch_ahead(db, days=days,
                             from_days=max(0, min(from_days, 5)),
-                            limit=max(1, min(limit, 200)), prefer=prefer)
+                            limit=max(1, min(limit, 600)), prefer=prefer)
     return {"mode": "ahead", **got}
 
 
 @api_router.post("/odds/closing")
-async def odds_closing(minutes: int = 90, limit: int = 60, token: Optional[str] = None):
+async def odds_closing(minutes: int = 90, limit: int = 150, token: Optional[str] = None):
     """Capture the last price before kick-off, so CLV can be computed at all.
 
     THIS IS THE ONE WITH A DEADLINE. The provider serves PRE-MATCH markets: once a fixture
@@ -5524,8 +5754,10 @@ async def odds_closing(minutes: int = 90, limit: int = 60, token: Optional[str] 
     """
     _check_tools_token(token)
     fetch_closing = _odds_fetcher("fetch_closing")
+    # THE CEILING THAT COSTS THE MOST TO GET WRONG. A closing price missed is gone for
+    # that fixture for good — there is no backfill — so this one is raised furthest.
     got = await fetch_closing(db, minutes=max(5, min(minutes, 240)),
-                              limit=max(1, min(limit, 120)))
+                              limit=max(1, min(limit, 400)))
     return {"mode": "closing", "window_minutes": minutes, **got}
 
 
@@ -6668,6 +6900,92 @@ async def fixtures_played(days: Optional[int] = None, league_id: Optional[str] =
 
 NEXT_FIXTURE_SCAN = 6000
 
+#: AN HOUR, AND THE REASON IS WHAT MOVES UNDERNEATH. The index is points per game over
+#: every team's stored record, and that record only changes when the sync runs — twice a
+#: day. An hour is therefore already far tighter than the data warrants; it is not shorter
+#: because building it reads every team in the database and this backend has a tenth of a
+#: CPU to do it with.
+STRENGTH_TTL_SECONDS = 3600
+
+#: (built_at, index), plus a lock for the same reason _combined_cache has one: two page
+#: loads a second apart would otherwise both miss an empty cache and both run the scan.
+_strength_cache: Tuple[float, Dict[str, dict]] = (0.0, {})
+_strength_lock: Optional[asyncio.Lock] = None
+
+
+async def _strength_index() -> Dict[str, dict]:
+    """Every team banded against its own league by points per game, cached.
+
+    ONLY FOUR FIELDS ARE READ, and the projection matters rather than being a tidiness
+    nicety: the whole point of this scan is that it touches every team, and `real_matches`
+    carries twenty samples of twenty-odd keys each. Pulling the full documents moves
+    megabytes to compute a points-per-game figure that needs two integers per match.
+
+    Returns {} rather than raising if the read fails. An unavailable index means every
+    opponent comes back unrated, which the panel already renders as "not enough on file" —
+    the honest outcome, and better than a 500 on a fixture page over a side panel.
+    """
+    global _strength_cache, _strength_lock
+    if _strength_lock is None:
+        _strength_lock = asyncio.Lock()
+    async with _strength_lock:
+        built_at, index = _strength_cache
+        if index and (time.time() - built_at) < STRENGTH_TTL_SECONDS:
+            return index
+        try:
+            teams = await db.teams.find({}, {
+                "_id": 0, "name": 1, "league_id": 1, "team_id": 1,
+                "real_matches.goals_for": 1, "real_matches.goals_against": 1,
+            }).to_list(NEXT_FIXTURE_SCAN)
+            index = possession_splits.strength_index(teams)
+        except Exception as e:
+            logger.warning("strength index unavailable: %s", e)
+            return {}
+        _strength_cache = (time.time(), index)
+        return index
+
+
+#: Games read back for the formation panel. Thirty rather than the twenty real_matches
+#: keeps, because a side playing three shapes needs more rows before any single bucket
+#: clears formations.MIN_SHAPE_GAMES — and this read is one indexed query per side, not a
+#: scan, so the extra ten cost almost nothing.
+FORMATION_GAMES = 30
+
+
+async def _formation_games(team) -> List[dict]:
+    """One side's recent fixtures as {date, home, formation, corners_for/against}.
+
+    READ FROM db.fixture_stats, NOT FROM real_matches, and the reason is the join. The
+    backfill writes formations against the provider's fixture id, real_matches samples
+    carry no fixture id at all (sync_real stores the opponent's NAME), and there is no
+    key to attach one to the other without matching on team-and-date — which is the same
+    text join the H2H lookup already does and gets wrong the moment two competitions put
+    a side on the pitch on one day. fixture_stats has both sides' provider ids on every
+    row, so this is exact.
+    """
+    api_id = (team or {}).get("api_team_id")
+    if not api_id:
+        return []
+    try:
+        docs = await db.fixture_stats.find(
+            {"$or": [{"home_id": api_id}, {"away_id": api_id}]},
+            {"_id": 0, "date": 1, "home_id": 1, "home_formation": 1, "away_formation": 1,
+             "home_corners": 1, "away_corners": 1},
+        ).sort("date", -1).to_list(FORMATION_GAMES)
+    except Exception as e:
+        logger.warning("formation history unavailable: %s", e)
+        return []
+    out = []
+    for d in docs:
+        at_home = d.get("home_id") == api_id
+        out.append({
+            "date": d.get("date"), "home": at_home,
+            "formation": d.get("home_formation") if at_home else d.get("away_formation"),
+            "corners_for": d.get("home_corners") if at_home else d.get("away_corners"),
+            "corners_against": d.get("away_corners") if at_home else d.get("home_corners"),
+        })
+    return out
+
 
 @api_router.get("/fixtures/{fixture_id}")
 async def fixture_detail(fixture_id: str, token: Optional[str] = None,
@@ -6693,6 +7011,40 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
     def goals(team):
         return {sp: goal_profile(team.get("real_matches") or [], sp)
                 for sp in ["home", "away", "overall"]}
+
+    # HOW THIS SIDE PLAYS AGAINST GOOD TEAMS, which the corner average cannot say.
+    # possession_splits.py has the reasoning at length; the short version is that a side
+    # winning 6 corners a game by dominating the ball and one winning 6 on the counter
+    # behave in opposite directions when the opponent is better, and this is the column
+    # that tells them apart.
+    #
+    # NOT A PRICING INPUT. It is not in lambda, nothing is sorted on it, and the panel
+    # carries the same kind of badge game_state does.
+    strength = await _strength_index()
+
+    # WHAT SHAPE EACH SIDE LINES UP IN, from the fixtures already played. The provider
+    # will not say what today's lineup is until twenty minutes before kick-off, so this
+    # is the record and the expectation drawn from it — never a claimed lineup.
+    # formations.py has the caveats, and `confounded` carries the important one onto the
+    # payload so the page and any post made from it quote the same warning.
+    shapes = {side: await _formation_games(t)
+              for side, t in (("home", home), ("away", away))}
+
+    def formation_panel(side):
+        games = shapes[side]
+        return {
+            "expected": formations.expected(games),
+            "usage": formations.usage(games),
+            "coverage": formations.coverage(games),
+            "confounded": ("Shape is chosen for the opponent, so a gap between two "
+                           "formations is partly a gap between the teams they were "
+                           "played against. A prompt to look, not a reason on its own."),
+        }
+
+    def possession(team):
+        return {sp: possession_splits.possession_splits(
+            team.get("real_matches") or [], strength, sp)
+            for sp in ["home", "away", "overall"]}
 
     # Why the live model nudges this team's lambda, per split — the same call pricing
     # makes, so the panel and the price cannot disagree.
@@ -6919,6 +7271,8 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
                           "current_season": (league_docs.get((home or {}).get("league_id")) or {}
                                              ).get("season"),
                           "state_splits": states(home), "goal_profile": goals(home),
+                          "possession": possession(home),
+                          "formations": formation_panel("home"),
                           "intent": intent(home), "recent": recent(home),
                           # THIS COMPETITION'S games, on a cup tie, with their count.
                           # None on a league fixture and on a side with none on file.
@@ -6929,10 +7283,173 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
                           "current_season": (league_docs.get((away or {}).get("league_id")) or {}
                                              ).get("season"),
                           "state_splits": states(away), "goal_profile": goals(away),
+                          "possession": possession(away),
+                          "formations": formation_panel("away"),
                           "intent": intent(away), "recent": recent(away),
                           "competition_form": comp_form["away"],
                           "profile": team_profile(away, "away", lg_avg),
                           "real_samples": away.get("real_samples", 0)}}
+
+
+# ─────────────────────────────── FIND SIMILAR GAMES ───────────────────────────────
+#
+# similar_games.py carries the reasoning and the leakage rule. This half is the plumbing:
+# one expensive corpus, cached, and an endpoint that turns a fixture into a query against
+# it. Nothing here writes a price or an EV — see the module note.
+
+#: SIX HOURS, because the corpus only changes when the sync writes new results, and that
+#: runs twice a day. The expense is the reason it is not shorter: building it walks every
+#: stored match of every team and resolves each one's opponent, which is the heaviest
+#: computation on this backend and runs on a tenth of a CPU.
+SIMILAR_TTL_SECONDS = 6 * 3600
+
+#: (built_at, corpus, spreads, league_avgs). The lock is load-bearing for the same reason
+#: _combined_cache's is: two requests arriving together on a cold cache would both build
+#: it, and this is the one computation on the site big enough to take the backend down.
+_similar_cache: Tuple[float, List[dict], tuple, Dict[str, float]] = (0.0, [], (), {})
+_similar_lock: Optional[asyncio.Lock] = None
+
+#: Fields the corpus needs off each stored match. Projected rather than taking whole
+#: documents because this read touches every team: `real_matches` carries twenty samples
+#: of twenty-odd keys and the corpus uses seven of them.
+_SIMILAR_FIELDS = ("date", "opponent", "home", "corners_for", "corners_against",
+                   "goals_for", "goals_against")
+
+
+async def _similar_corpus():
+    """(corpus, spreads, league_avgs), cached.
+
+    `league_avgs` is corners per team per game per league, computed from the same read
+    rather than from the stored league documents — so it is right the moment this deploys
+    instead of after the next sync, which is the rule the fixture page already follows for
+    its own yardstick.
+
+    Returns an empty corpus rather than raising if the read fails: the panel renders "not
+    enough history" and the fixture page still loads.
+    """
+    global _similar_cache, _similar_lock
+    if _similar_lock is None:
+        _similar_lock = asyncio.Lock()
+    async with _similar_lock:
+        built_at, corpus, sds, avgs = _similar_cache
+        if corpus and (time.time() - built_at) < SIMILAR_TTL_SECONDS:
+            return corpus, sds, avgs
+        try:
+            proj = {"_id": 0, "name": 1, "league_id": 1, "team_id": 1}
+            proj.update({f"real_matches.{f}": 1 for f in _SIMILAR_FIELDS})
+            teams = await db.teams.find({}, proj).to_list(NEXT_FIXTURE_SCAN)
+            vals: Dict[str, List[float]] = {}
+            for t in teams:
+                lid = t.get("league_id")
+                if not lid:
+                    continue
+                for mt in (t.get("real_matches") or []):
+                    c = mt.get("corners_for")
+                    if isinstance(c, (int, float)) and not isinstance(c, bool):
+                        vals.setdefault(lid, []).append(float(c))
+            avgs = {lid: sum(v) / len(v) for lid, v in vals.items() if v}
+            corpus = similar_games.build_corpus(teams, avgs)
+            # Spread over the WHOLE corpus, not per venue. Standardising a home-only
+            # search against home-only spread and an away-only search against away-only
+            # spread would make the two searches' distances incomparable, and
+            # MAX_DISTANCE is one constant shared by both.
+            sds = similar_games.spread(corpus)
+        except Exception as e:
+            logger.warning("similar-games corpus unavailable: %s", e)
+            return [], (), {}
+        _similar_cache = (time.time(), corpus, sds, avgs)
+        return corpus, sds, avgs
+
+
+def _similar_target(subject: dict, opponent: dict, *, is_home: bool, before: str,
+                    lg_avg: float):
+    """The query vector for one side of an upcoming fixture, plus what it was built from.
+
+    THE SAME PRIOR-SLICE RULE THE CORPUS USES, applied to `before` — the fixture's own
+    kickoff. For a fixture that has not been played this changes nothing, every stored
+    game being earlier. For one that has, it is what stops the page describing the match
+    using its own result, which is precisely the mistake the corpus is built to avoid.
+    """
+    subj_prior = similar_games.prior_slice(
+        (subject or {}).get("real_matches") or [], before, home=is_home)
+    opp_prior = similar_games.prior_slice(
+        (opponent or {}).get("real_matches") or [], before, home=not is_home)
+    subj_rates = similar_games.rates(subj_prior)
+    opp_rates = similar_games.rates(opp_prior)
+    vec = similar_games.vector(subj_rates, opp_rates, lg_avg)
+    return vec, {
+        "subject_games": len(subj_prior), "opponent_games": len(opp_prior),
+        "subject": subj_rates and {k: round(v, 2) for k, v in subj_rates.items()},
+        "opponent": opp_rates and {k: round(v, 2) for k, v in opp_rates.items()},
+        "league_avg": round(lg_avg, 2) if lg_avg else None,
+        "enough": (vec is not None
+                   and len(subj_prior) >= similar_games.MIN_SUBJECT_PRIOR
+                   and len(opp_prior) >= similar_games.MIN_OPPONENT_PRIOR),
+    }
+
+
+@api_router.get("/similar/{fixture_id}")
+async def similar_fixture(fixture_id: str,
+                          k: int = similar_games.DEFAULT_K,
+                          max_distance: float = similar_games.MAX_DISTANCE,
+                          user: dict = Depends(get_current_user)):
+    """What happened the last `k` times a matchup looked like this one, for both sides.
+
+    One entry per side, because "the home team's corners" and "the away team's corners"
+    are two different bets with two different neighbour sets.
+
+    BOTH TEAMS' OWN ROWS ARE EXCLUDED FROM THEIR OWN SEARCH. The target vector is built
+    out of these two sides' records, so their own past match-sides are the closest rows in
+    the corpus by construction — a side would otherwise be offered as the headline
+    evidence about itself, and the hit rate would mostly restate the run already printed
+    at the top of the fixture page. What is wanted here is the OTHER games that looked
+    like this one.
+    """
+    k = max(10, min(k, 400))
+    max_distance = max(0.1, min(max_distance, 5.0))
+    fx = await db.fixtures.find_one({"fixture_id": fixture_id}, {"_id": 0})
+    if not fx:
+        raise HTTPException(status_code=404, detail="Fixture not found")
+    home = await db.teams.find_one({"team_id": fx["home_team_id"]}, {"_id": 0})
+    away = await db.teams.find_one({"team_id": fx["away_team_id"]}, {"_id": 0})
+    if not home or not away:
+        raise HTTPException(status_code=404, detail="Teams not found for this fixture")
+
+    corpus, sds, avgs = await _similar_corpus()
+    before = str(fx.get("date") or "")
+    names = {str((t or {}).get("name") or "") for t in (home, away)}
+    exclude = {(r.get("team"), r.get("date")) for r in corpus if r.get("team") in names}
+
+    out = {}
+    for side, subject, opponent in (("home", home, away), ("away", away, home)):
+        is_home = side == "home"
+        lg_avg = avgs.get(subject.get("league_id")) or 0.0
+        vec, basis = _similar_target(subject, opponent, is_home=is_home,
+                                     before=before, lg_avg=lg_avg)
+        if vec is None or not basis["enough"] or not corpus:
+            out[side] = {"team": subject.get("name"), "basis": basis,
+                         "rows": [], "table": [], "summary": similar_games.summarise([]),
+                         "reason": ("not enough games on file for this matchup"
+                                    if not corpus else "not enough games on file")}
+            continue
+        rows = similar_games.nearest(vec, corpus, is_home=is_home, k=k,
+                                     max_distance=max_distance, sds=sds, exclude=exclude)
+        out[side] = {
+            "team": subject.get("name"), "basis": basis,
+            "table": similar_games.outcome_table(rows),
+            "summary": similar_games.summarise(rows),
+            # A SAMPLE OF THE ACTUAL GAMES, not all of them. The table is the product; the
+            # rows are there so a reader can check that the "similar" games really do look
+            # similar, which is the only way to audit a nearest-neighbour search by eye.
+            "rows": [{"date": r["date"], "team": r["team"], "opponent": r["opponent"],
+                      "corners": r["corners"], "distance": r["distance"],
+                      "league_id": r.get("league_id")} for r in rows[:25]],
+            "reason": None if rows else "no games in the database resemble this matchup closely enough",
+        }
+    out["corpus"] = {"rows": len(corpus), "leagues": len(avgs),
+                     "features": list(similar_games.FEATURES),
+                     "max_distance": max_distance, "k": k}
+    return out
 
 
 class OddsBody(BaseModel):

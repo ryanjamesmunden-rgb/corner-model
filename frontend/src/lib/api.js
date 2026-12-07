@@ -66,7 +66,15 @@ axios.interceptors.response.use(undefined, async (err) => {
   cfg.__wakeTries = (cfg.__wakeTries || 0) + 1;
   if (cfg.__wakeTries > WAKE_RETRIES) throw err;
   await sleep(WAKE_BACKOFF_MS[cfg.__wakeTries - 1] ?? 10000);
-  return axios(cfg);
+  // `axios.request(cfg)`, NOT `axios(cfg)`, AND THE DIFFERENCE IS ONLY VISIBLE IN A TEST.
+  // They are the same call — the axios instance IS its bound `request` — but the callable
+  // is bound at creation, so `jest.spyOn(axios, "request")` does not intercept it.
+  // apiRetry.test.js mocked `request` and assumed the callable routed through it; it did
+  // not, so every retry in that suite issued a REAL network request, failed, re-entered
+  // this interceptor and walked the whole backoff ladder — 20 seconds against a 5 second
+  // timeout, which is why four of its tests had been failing. Calling the named method
+  // changes nothing at runtime and makes the retry observable.
+  return axios.request(cfg);
 });
 
 // Preview metadata rides on the RESPONSE HEADERS, not in the body.
@@ -112,6 +120,11 @@ export const api = {
     return axios.post(`${API}/billing/checkout${qs ? `?${qs}` : ""}`).then((r) => r.data);
   },
   // The waiting list, for when the week's free trials have gone.
+  // The calendar feed. These two hand out and revoke a URL that stands in for signing
+  // in, so both are members-only — the .ics endpoint itself is fetched by Google and
+  // carries the token instead.
+  calendarFeed: () => axios.get(`${API}/calendar/feed`).then((r) => r.data),
+  calendarFeedReset: () => axios.post(`${API}/calendar/feed/reset`).then((r) => r.data),
   waitlist: () => axios.get(`${API}/waitlist`).then((r) => r.data),
   waitlistJoin: () => axios.post(`${API}/waitlist`).then((r) => r.data),
   waitlistLeave: () => axios.delete(`${API}/waitlist`).then((r) => r.data),
@@ -188,6 +201,12 @@ export const api = {
   teams: (id, split, window) => axios.get(`${API}/leagues/${id}/teams`, { params: { split, window } }).then((r) => r.data),
   fixtures: (id) => axios.get(`${API}/leagues/${id}/fixtures`).then((r) => r.data),
   fixture: (id) => axios.get(`${API}/fixtures/${id}`).then((r) => r.data),
+  // FIND SIMILAR GAMES. Deliberately NOT folded into `fixture` above, which every
+  // fixture page calls on mount: the first request after a cold cache walks every stored
+  // match of every team to build the neighbour corpus, and this backend has a tenth of a
+  // CPU. Hanging that off every page load would make the slowest page on the site the
+  // one people open most. Fetched when the panel is opened instead.
+  similar: (id, params) => axios.get(`${API}/similar/${id}`, { params }).then((r) => r.data),
   setOdds: (id, odds) => axios.post(`${API}/fixtures/${id}/odds`, { odds }).then((r) => r.data),
   scanner: (params) => axios.get(`${API}/scanner`, { params }).then((r) => r.data),
   valueBoard: (params) => axios.get(`${API}/value-board`, { params }).then(withPreview),

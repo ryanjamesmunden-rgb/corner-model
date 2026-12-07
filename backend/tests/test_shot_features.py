@@ -39,7 +39,18 @@ def test_parses_every_feature_plus_corners():
     }))
     assert parsed == {"shots": 15, "shots_on_target": 6, "blocked_shots": 3,
                       "dangerous_attacks": 48, "red_cards": 1, "yellow_cards": 2,
-                      "fouls": 13, "corners": 7}
+                      "fouls": 13, "possession": 58, "corners": 7}
+
+
+def test_possession_arrives_as_a_percentage_string():
+    """The one feature the provider never sends as a bare number. It is also the reason
+    this block is free: possession is a row in the statistics every fixture already pays
+    for, exactly like the cards above."""
+    assert parse_team_stats(stats(**{"Ball Possession": "58%"}))["possession"] == 58
+    assert parse_team_stats(stats(**{"Ball Possession": "7%"}))["possession"] == 7
+    # A side pinned in its own half is a real observation, not a missing one.
+    assert parse_team_stats(stats(**{"Ball Possession": "0%"}))["possession"] == 0
+    assert parse_team_stats(stats(**{"Total Shots": 4}))["possession"] is None
 
 
 def test_a_clean_sheet_of_cards_is_zero_not_none():
@@ -86,7 +97,8 @@ def test_null_value_falls_through_to_the_next_alias():
 def test_empty_statistics_block():
     assert parse_team_stats([]) == {"shots": None, "shots_on_target": None, "blocked_shots": None,
                                     "dangerous_attacks": None, "red_cards": None,
-                                    "yellow_cards": None, "fouls": None, "corners": None}
+                                    "yellow_cards": None, "fouls": None,
+                                    "possession": None, "corners": None}
 
 
 # --- per-match sample ---

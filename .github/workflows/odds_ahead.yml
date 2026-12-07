@@ -91,7 +91,26 @@ jobs:
         run: |
           DAYS="${{ inputs.days || '6' }}"
           FROM="${{ inputs.from_days || '1' }}"
-          LIMIT="${{ inputs.limit || '60' }}"
+          # 60 -> 200 (6 Dec 2026), WHICH REVERSES THE DECISION THE CRON COMMENT ABOVE
+          # DESCRIBES, so it should be argued with rather than quietly overwritten. That
+          # comment lowered the ceiling 120 -> 60 to hold the daily worst case at 240
+          # while the run frequency went to four. The constraint it was protecting was an
+          # unpaid plan's allowance; the plan is paid now, and the same comment records
+          # what the low ceiling cost — a run on 23 Nov spending all of it and reporting
+          # `capped: true`, meaning fixtures went unpriced and the value board had nothing
+          # to rank them on.
+          #
+          # THE WORST CASE IS NOW 800 A DAY, said plainly, against 240. The reason it will
+          # not be is the stamp that comment is itself about: this prices only fixtures
+          # with no price yet, so the first run of a week is the expensive one and the
+          # rest are nearly free. Read `calls` against `skipped_priced` and
+          # `skipped_recent` — if `calls` stays near 200 every run, the filter is broken
+          # and this number should come back down.
+          #
+          # GET /api/provider/budget reports the plan's real daily limit and what all the
+          # scheduled jobs intend to spend against it. Set that against 800 before raising
+          # this further.
+          LIMIT="${{ inputs.limit || '200' }}"
           echo "Reaching $FROM-$DAYS days ahead, at most $LIMIT API call(s)."
           code=$(curl -s -o ahead.json -w '%{http_code}' --max-time 900 -X POST \
             "$BACKEND/api/odds/ahead?token=$TOOLS_TOKEN&days=$DAYS&from_days=$FROM&limit=$LIMIT" \

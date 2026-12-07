@@ -179,7 +179,21 @@ jobs:
           # is empty here and this number — not the dispatch input's default — is what
           # every scheduled window pass asks for. Setting the input to 1 and leaving this
           # at 2 changed nothing on a schedule, which is the only place it runs unattended.
-          minutes="${MINUTES:-90}"; days="${DAYS:-1}"; limit="${LIMIT:-60}"
+          #
+          # LIMIT RAISED 60 -> 180 (6 Dec 2026), AND THE REASON IS A PAID PLAN, not a new
+          # measurement. The old number was chosen when calls were the scarce thing; they
+          # are not any more. `days` STAYS AT 1 — the note on fetch_odds.DEFAULT_DAYS still
+          # applies and this pass runs hourly, so widening it would re-pay for the same
+          # fixture a dozen times a day. Reaching further ahead is odds_ahead.yml's job and
+          # it prices each fixture once.
+          #
+          # WHAT THIS COSTS, so the next person does not have to work it out: 180 is a
+          # CEILING, not a spend. Most of what this pass looks at is skipped — already
+          # priced, or asked recently and the market still shut — and `skipped_priced` and
+          # `skipped_recent` in the summary are the numbers that show it. `calls` is the
+          # bill. Check GET /api/provider/budget for the plan's real daily limit and what
+          # these crons intend to spend against it.
+          minutes="${MINUTES:-90}"; days="${DAYS:-1}"; limit="${LIMIT:-180}"
 
           {
             echo "## Corner odds — $(date -u '+%Y-%m-%d %H:%M UTC')"

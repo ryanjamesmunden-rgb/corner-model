@@ -28,7 +28,17 @@ describe("waiting out a cold start", () => {
   beforeEach(() => {
     calls = 0;
     jest.spyOn(axios, "request").mockImplementation(() => { calls += 1; });
-    // axios(cfg) is callable; in this build it routes through the same module object.
+    // THIS ONLY INTERCEPTS BECAUSE THE INTERCEPTOR CALLS THE NAMED METHOD.
+    //
+    // The comment here used to claim that `axios(cfg)` "routes through the same module
+    // object". It does not: the axios instance is its own `request` bound at creation, so
+    // a spy installed on the property afterwards never sees a call made through the
+    // callable. The retry therefore issued a REAL request, failed, re-entered the
+    // interceptor and walked the full backoff ladder — 20 seconds against jest's 5 second
+    // default — and the four waited-out cases below had been failing on every run.
+    //
+    // api.js now calls `axios.request(cfg)`, which is the same call and is spyable. If
+    // these four ever start timing out again, check that first.
   });
   afterEach(() => jest.restoreAllMocks());
 

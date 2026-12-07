@@ -1,0 +1,102 @@
+# Fill starting formations onto fixtures that have already been played.
+#
+# WHY A BACKFILL AND NOT A LOOKUP FOR TONIGHT'S GAME. The provider publishes a lineup
+# roughly twenty to forty minutes before kick-off — after the corner market has moved and
+# long after anybody researching a bet has stopped looking. Asking about an upcoming
+# fixture spends a call to be told nothing. formations.py has the full note.
+#
+# So this fills the RECORD, and the fixture page reads "4-2-3-1 in five of their last six,
+# averaging 7.2 corners in that shape" off it. That is an expectation drawn from history,
+# labelled as one, rather than a team sheet nobody has published.
+#
+# WHAT IT COSTS. One API call per fixture, and unlike the statistics pass — where
+# possession, cards and fouls all ride along on a call already being made — lineups are
+# their own endpoint and buy exactly one thing.
+#
+# WHAT MAKES IT AFFORDABLE IS THE STAMP, NOT THE CEILING. A fixture that has been asked
+# about carries `formations_at` and is skipped for ever after, including the ones the
+# provider had no lineup for — those are stamped with both shapes null, which reads as
+# "asked, nothing there". Without that the whole budget would go on re-asking the same
+# unanswerable questions about the same lower-division fixtures every night.
+#
+# So the backlog drains: the first few runs are the expensive ones and the cost falls to
+# roughly the number of fixtures played that day. Read `pending` falling run over run. If
+# `pending` stays flat while `calls` stays high, the stamp is not being written and this
+# should be switched off until it is.
+name: Backfill formations
+
+on:
+  schedule:
+    # ONCE A DAY. The thing this reads only changes when fixtures are played, and a
+    # formation does not move after the match — so there is nothing a second run would
+    # catch that the next day's would not.
+    #
+    # 04:37 UTC: after the evening's fixtures everywhere west of here have finished and
+    # the statistics pass has had the overnight sync to attach corner counts (this only
+    # asks about fixtures that already carry one). Off the hour and off the half hour
+    # because a job on :00 queues behind everything else on :00, and nothing waits on this.
+    - cron: "37 4 * * *"
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "At most this many API calls (blank = 200)"
+        required: false
+      league_id:
+        description: "Only this league (blank = all)"
+        required: false
+      dry_run:
+        description: "Report what it WOULD ask for, spend nothing"
+        type: boolean
+        default: false
+
+# Never two at once: both would read the same unstamped fixtures and pay for them twice.
+concurrency:
+  group: lineups
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fill formations
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+          TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
+        run: |
+          set -u
+          LIMIT="${{ inputs.limit || '200' }}"
+          LEAGUE="${{ inputs.league_id || '' }}"
+          DRY="${{ inputs.dry_run && 'true' || 'false' }}"
+          url="$BACKEND/api/lineups/backfill?token=$TOOLS_TOKEN&limit=$LIMIT&dry_run=$DRY"
+          [ -n "$LEAGUE" ] && url="$url&league_id=$LEAGUE"
+          # --max-time 900: this backend has a tenth of a CPU and the call is one
+          # provider round trip per fixture, so a full 200 takes minutes, not seconds.
+          code=$(curl -s -o out.json -w '%{http_code}' --max-time 900 -X POST "$url" || true)
+          echo "HTTP $code"
+          cat out.json; echo
+
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          try:
+              d = json.load(open("out.json"))
+          except Exception as e:
+              print(f"## Formations\n\nCould not read the response: {e}")
+              raise SystemExit(0)
+          if "detail" in d:
+              print(f"## Formations\n\n⚠️ {d['detail']}")
+              raise SystemExit(0)
+          bits = [f"{d.get('calls', 0)} API call(s)"]
+          if d.get("filled"):
+              bits.append(f"**{d['filled']} fixture(s) got a formation**")
+          if d.get("empty"):
+              # NOT A FAILURE. Plenty of lower-division fixtures have no lineup on file at
+              # all; they are stamped so they are never paid for twice.
+              bits.append(f"{d['empty']} had no lineup published")
+          if d.get("errors"):
+              bits.append(f"⚠️ {d['errors']} error(s): {str(d.get('last_error'))[:120]}")
+          # THE NUMBER THAT SAYS WHETHER THIS IS WORKING: it should fall run over run.
+          bits.append(f"{d.get('pending', 0)} still unasked when this run started")
+          print("## Formations\n")
+          print("  ·  ".join(bits))
+          PY
+          [ "$code" = "200" ] || exit 1

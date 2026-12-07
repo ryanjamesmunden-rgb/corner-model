@@ -261,6 +261,24 @@ STAT_TYPES = {
     # times a match, so a team's foul rate against the league's is the DENSE version of
     # "this side is likely to get carded".
     "fouls": ("fouls", "total fouls", "fouls committed"),
+    # Possession, on the same terms and at the same price: it is a row in the statistics
+    # block every fixture already pays for. The provider sends it as "58%", which
+    # _stat_int already handles — it strips a trailing % — so this needed no parser change.
+    #
+    # WHAT IT IS FOR, which is not a corner projection. Possession does not enter lambda
+    # and nothing here claims it should; measure_features.py is where a feature earns that,
+    # and this one has not been through it. It exists to answer a question the fixture page
+    # could not: whether a side that wins corners does so because it dominates the ball or
+    # because it defends deep and counters. Those two produce the same corner average and
+    # behave completely differently when the opponent is good — which is what
+    # possession_splits turns it into.
+    #
+    # for + against SUM TO 100 AND BOTH ARE STORED ANYWAY. One is arithmetically the other,
+    # so this is a redundant pair. It is kept because _feature_sample writes {f}_for and
+    # {f}_against for every entry here with no per-feature branch, and a special case to
+    # save one small integer per match-side would cost more than it saves. It also keeps a
+    # provider that reports only one side's figure from reading as 50/50.
+    "possession": ("ball possession", "possession", "possession %"),
 }
 
 

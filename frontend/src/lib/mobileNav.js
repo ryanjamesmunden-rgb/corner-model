@@ -8,19 +8,24 @@
 // beside Join, an account chip, a truncated league selector and an export button. It fit,
 // in the sense that nothing overlapped. Nobody could hit any of it.
 //
-// FOUR PLUS MORE, because five is the most a 390px row holds at a 44px target, and the
-// fifth slot buys access to everything rather than one more destination. Which four is
-// stated rather than derived from list order: PRIMARY names them, and the bar tops up
-// from whatever else is in the nav when one of them is missing — Projected and Results
-// are not in the nav signed out, and a bar with a hole in it looks broken rather than
-// personalised.
+// THREE PLUS MORE, down from four. The header's own list is three tools now (siteNav.js
+// has the reasoning), and the bar mirrors it rather than keeping a fourth slot filled by
+// whatever happened to be next — a bar that disagrees with the header about what the
+// main screens are teaches neither.
 //
-// THE SHEET IS NOT A MENU OF EVERYTHING. It holds the destinations that did not make the
-// bar, and nothing else: no settings, no account, no sign-out. Those live on the avatar
-// and in the footer, where they already were.
-const PRIMARY = ["/scanner", "/quick-scan", "/streaks", "/projections"];
+// WHICH THREE IS NOT DERIVED FROM LIST ORDER: siteNav.PRIMARY names them, and this tops
+// up from the rest of the nav only if one is somehow missing, because a bar with a hole
+// in it looks broken rather than personalised.
+//
+// THE SHEET IS NOT A MENU OF EVERYTHING — it holds the destinations that did not make the
+// bar. It now carries considerably more of them, which is the point: twelve entries used
+// to have no route in on a phone at all.
+import { PRIMARY as PRIMARY_ITEMS } from "./siteNav";
 
-export function splitNav(nav, slots = 4) {
+//: Taken from siteNav rather than restated, so the bar and the header cannot drift apart.
+const PRIMARY = PRIMARY_ITEMS.map((i) => i.to);
+
+export function splitNav(nav, slots = PRIMARY.length) {
   // Primary first, in PRIMARY's order rather than nav's, then topped up from the rest so
   // the bar is always full. Pure, and exported, because "which four" is the one decision
   // here worth being able to test without a browser.

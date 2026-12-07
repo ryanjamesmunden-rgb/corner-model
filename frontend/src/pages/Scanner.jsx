@@ -11,6 +11,7 @@ import StreakFinder from "@/components/StreakFinder";
 import ChaseBoard from "@/components/ChaseBoard";
 import PerfectGames from "@/components/PerfectGames";
 import ValueBoard from "@/components/ValueBoard";
+import BookTable from "@/components/BookTable";
 import MembersOnly from "@/components/MembersOnly";
 import ErrorBoundary from "@/components/ErrorBoundary";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -125,6 +126,15 @@ export default function Scanner() {
           <ValueBoard />
         </MembersOnly>
       )}
+      </ErrorBoundary>
+
+      {/* WHICH ACCOUNT TO HOLD, under the board that made the question worth asking.
+          The board names the best price on every row; this says which books keep
+          turning up there across the whole week, and what the dearest one costs.
+          Closed by default and fetched on open — it is a separate call to the board's
+          and does not change when the board's filters do. */}
+      <ErrorBoundary label="The bookmaker comparison">
+        <BookTable />
       </ErrorBoundary>
 
       <ErrorBoundary label="The fixture list" resetKey={leagueId}>

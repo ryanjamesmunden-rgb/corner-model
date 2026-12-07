@@ -89,8 +89,14 @@ jobs:
           if proj:
               bits.append(f"projected onto {proj.get('matches', 0)} match(es) "
                           f"across {proj.get('teams', 0)} team(s)")
-          # THE NUMBER THAT SAYS WHETHER TO RUN IT AGAIN. Re-run until this reads 0.
-          bits.append(f"**{d.get('pending', 0)} still unasked when this run started**")
+          # THE NUMBER THAT SAYS WHETHER TO RUN IT AGAIN, and it is the whole backlog
+          # rather than this batch — a run of 50 reporting "50 pending" answered nothing.
+          # Re-run until it reads 0.
+          left = d.get("backlog")
+          if left is None:
+              bits.append("backlog unknown (the count failed; the fill still ran)")
+          else:
+              bits.append(f"**{max(0, left - d.get('calls', 0))} left after this run**")
           print("## Possession\n")
           print("  ·  ".join(bits))
           PY

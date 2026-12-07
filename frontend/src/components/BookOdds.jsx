@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import {
-  hasQuotes, quoteList, isOutlier, quoteSummary, quoteWarning,
+  hasQuotes, quoteList, isOutlier, quoteSummary, quoteWarning, spreadLine,
 } from "@/lib/bookQuotes";
 
 /**
@@ -56,6 +56,7 @@ export default function BookOdds({ m, muted = false, className = "" }) {
   const rows = quoteList(m);
   const alone = isOutlier(m);
   const warning = quoteWarning(m);
+  const spread = spreadLine(m);
 
   return (
     <span ref={wrap} className={`relative inline-block ${className}`}
@@ -109,6 +110,18 @@ export default function BookOdds({ m, muted = false, className = "" }) {
               </span>
             </span>
           ))}
+          {/* THE ENDS OF THE LIST, SAID OUT LOUD. The rows above already contain this —
+              the top price and the bottom one — but a reader deciding whether their own
+              account is good enough should not have to subtract two numbers to find out.
+              Phrased as what the WORST costs rather than what the best wins, because the
+              best is frequently at a book they cannot use. */}
+          {spread && (
+            <span data-testid="book-odds-spread"
+              className="mt-1.5 block border-t border-border/60 px-1 pt-1.5
+                text-[10px] leading-snug text-muted-foreground">
+              {spread}
+            </span>
+          )}
           {warning && (
             <span className="mt-1.5 block border-t border-border/60 px-1 pt-1.5
               text-[10px] leading-snug text-amber-400/90">

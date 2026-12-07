@@ -131,3 +131,46 @@ export const evAtBook = (m = {}, book = "") => {
   // a hundred times too big.
   return Math.round((row.price * (prob / 100) - 1) * 1000) / 10;
 };
+
+/**
+ * What the worst price in this market costs against the best.
+ *
+ * ALREADY ON THE WIRE AND PREVIOUSLY THROWN AWAY. The backend's `quote_spread` has been
+ * computing best, second and worst for every market and shipping them as `m.spread`, and
+ * the panel listed the books without ever saying what the gap between the ends of the
+ * list meant. It is the one figure that answers "does it matter where I bet this" in a
+ * single number.
+ *
+ * Falls back to the quote rows when `spread` is absent — older documents carry quotes but
+ * no spread — so the line appears on every row that has two books rather than only on
+ * freshly fetched ones.
+ */
+export const worstQuote = (m = {}) => {
+  const rows = quoteList(m);
+  if (rows.length < 2) return null;
+  const last = rows[rows.length - 1];
+  const fromSpread = num(m?.spread?.over_worst);
+  return {
+    book: last.book,
+    price: last.price,
+    // The server's figure where it exists, the row's own where it does not. They are the
+    // same arithmetic — see quote_spread — so the two cannot disagree.
+    costs: fromSpread === null ? last.behind : fromSpread,
+  };
+};
+
+/**
+ * The sentence under the list: best, worst, and the gap between them.
+ *
+ * Phrased as what the WORST costs rather than what the best wins, because the reader is
+ * deciding whether their existing account is good enough — not whether to celebrate a
+ * number they may not be able to take.
+ */
+export const spreadLine = (m = {}) => {
+  const rows = quoteList(m);
+  const worst = worstQuote(m);
+  if (!worst) return "";
+  const best = rows[0];
+  return `${best.book} ${best.price.toFixed(2)} → ${worst.book} ${worst.price.toFixed(2)}`
+    + ` · taking the worst costs ${worst.costs.toFixed(1)}%`;
+};

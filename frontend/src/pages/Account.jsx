@@ -5,6 +5,10 @@ import { toast } from "sonner";
 import { api } from "@/lib/api";
 import WelcomeVideo from "@/components/WelcomeVideo";
 import AccountTeams from "@/components/AccountTeams";
+import Preferences from "@/components/Preferences";
+import FeedbackBox from "@/components/FeedbackBox";
+import DonateBox from "@/components/DonateBox";
+import { showDonate } from "@/lib/donate";
 import SupportCard from "@/components/SupportCard";
 import CalendarFeed from "@/components/CalendarFeed";
 import { supportRoutes } from "@/lib/support";
@@ -496,6 +500,11 @@ export default function Account() {
 
       {/* Teams before the video: someone who has been here a week has watched it, and the
           thing they came back to change is what the site follows for them. */}
+      {/* DISPLAY FIRST, above the lists. It is the only block on this page that changes
+          how every OTHER page reads, so a reader who came here to make the site easier
+          to read should not have to scroll past their teams to find it. */}
+      <Preferences />
+
       <AccountTeams />
 
       {member && !justPaid && (
@@ -513,6 +522,16 @@ export default function Account() {
 
       {/* Below billing on purpose. Cancelling is self-service and comes first; this is
           for the things a button cannot settle — refunds above all. */}
+      {/* FEEDBACK ABOVE SUPPORT, because they are different things and the order says
+          so: support is for when something is wrong with YOUR account, feedback is for
+          when something is wrong with the SITE. Somebody arriving with the second should
+          not have to read about refunds first. */}
+      <FeedbackBox />
+
+      {/* THE TIP JAR LAST, and only when the owner has configured one and the reader is
+          not already paying — donate.js argues both. */}
+      {showDonate(config, { member }) && <DonateBox config={config} />}
+
       <SupportCard config={config} showCancelPointer={member && (isStripe || user.has_billing)} />
 
       <a href="/faq" className="block text-sm text-primary hover:underline" data-testid="account-faq">

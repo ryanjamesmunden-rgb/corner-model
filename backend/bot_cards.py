@@ -201,6 +201,29 @@ BOARD_LABEL = {"quick_scan": "Quick Scan", "streaks": "Streaks",
 POST_MIN_ODDS = 1.80
 POST_MAX_ODDS = 4.00
 
+#: THE ONLY GROUPS A POST MAY NAME, and the rule is the ledger's, not the writer's.
+#:
+#: build_markets also emits `home_under` / `away_under` / `total_under` and `both`. None of
+#: those can be written down: server.parse_market_key recognises only home/away/total with
+#: a direction, so `both_over_4` fails it outright, and server.value_pick_market then
+#: refuses every key whose direction is not "over" — deliberately, because
+#: settlement.resolve_market's team_corners branch forces "over" and would grade a team
+#: under as its own opposite.
+#:
+#: So a post built from one of those groups is a claim that can never settle. It goes out,
+#: and then it is simply absent from the results board for ever — the ledger silently
+#: missing the bets it did worst on, which is the one shape of wrong a record must not have.
+#:
+#: It was also being printed as the opposite bet. `value_angles` names anything that is not
+#: home/away/total "Match total", and every rung renders as "N+", so `total_under_7` read
+#: "Match total 7+" — the other side of that market. Of the ten angles in the free-channel
+#: preview on 2026-12-07, seven were unders written as overs.
+#:
+#: Widening the ladder (#374) added the groups; this list is what the posting rule always
+#: meant by "per side", written down so the next group added cannot quietly reach a channel
+#: before it can be graded.
+POSTABLE_GROUPS = ("home", "away", "total")
+
 
 def posting_rungs(markets: List[dict], min_ev: Optional[float] = None,
                   min_odds: float = POST_MIN_ODDS,
@@ -210,6 +233,8 @@ def posting_rungs(markets: List[dict], min_ev: Optional[float] = None,
     For each group: priced rungs in line order, the first one priced >= `min_odds` is THE
     line; it is returned only if its price is <= `max_odds` and its EV >= `min_ev`
     (0 when None). A higher rung with a bigger EV never replaces it.
+
+    Groups outside POSTABLE_GROUPS are dropped before any of that, however good their EV.
     """
     floor = _pct(min_ev)
     floor = 0.0 if floor is None else floor
@@ -219,6 +244,10 @@ def posting_rungs(markets: List[dict], min_ev: Optional[float] = None,
             continue
         odds, line = _pct(m.get("book_odds")), _pct(m.get("line"))
         if odds is None or line is None:
+            continue
+        # BEFORE THE POSTING RULE, not after: an ungradeable group must not be able to win
+        # a side's slot and keep the gradeable rung underneath it off the card.
+        if m.get("group") not in POSTABLE_GROUPS:
             continue
         by_group.setdefault(m.get("group"), []).append(m)
     out = []
@@ -352,8 +381,14 @@ def value_rows(rows: List[dict], min_ev: Optional[float] = None,
                 team, subject = home, home
             elif group == "away":
                 team, subject = away, away
-            else:
+            elif group == "total":
                 team, subject = f"{home} v {away} total", "Match total"
+            else:
+                # NAMED EXPLICITLY, so an unknown group cannot inherit "Match total" the
+                # way `total_under` and `both` did. posting_rungs already drops these;
+                # this is the second lock, because the cost of the first one failing is a
+                # message that names the opposite bet.
+                continue
             out.append({
                 "team": team, "line": plus_line(m.get("line")),
                 "ev": m.get("ev"), "book_odds": m.get("book_odds"),

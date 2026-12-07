@@ -125,6 +125,9 @@ export const api = {
   // carries the token instead.
   calendarFeed: () => axios.get(`${API}/calendar/feed`).then((r) => r.data),
   calendarFeedReset: () => axios.post(`${API}/calendar/feed/reset`).then((r) => r.data),
+  // FEEDBACK. Signed-in only on the backend, which is about being able to reply rather
+  // than gatekeeping — an anonymous note about a wrong number cannot be chased.
+  sendFeedback: (body) => axios.post(`${API}/feedback`, body).then((r) => r.data),
   waitlist: () => axios.get(`${API}/waitlist`).then((r) => r.data),
   waitlistJoin: () => axios.post(`${API}/waitlist`).then((r) => r.data),
   waitlistLeave: () => axios.delete(`${API}/waitlist`).then((r) => r.data),

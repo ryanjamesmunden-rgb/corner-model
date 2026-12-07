@@ -6,6 +6,7 @@ import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { Toaster } from "sonner";
 import Layout from "@/components/Layout";
 import { AuthProvider } from "@/context/AuthContext";
+import { PrefsProvider } from "@/context/PrefsContext";
 import { Analytics } from "@vercel/analytics/react";
 
 // Each route is its own chunk: landing on the Scanner shouldn't download and parse
@@ -116,10 +117,16 @@ function App() {
   return (
     <div className="App">
       <AuthProvider>
-        <BrowserRouter>
-          <AppRouter />
-          <Toaster theme="dark" position="top-right" richColors />
-        </BrowserRouter>
+        {/* OUTSIDE THE ROUTER, because the accent has to be on the document before the
+            first page paints — a reader who chose rose should not see a cyan flash on
+            every navigation. PrefsContext reads storage synchronously for the same
+            reason. */}
+        <PrefsProvider>
+          <BrowserRouter>
+            <AppRouter />
+            <Toaster theme="dark" position="top-right" richColors />
+          </BrowserRouter>
+        </PrefsProvider>
       </AuthProvider>
       <Analytics />
     </div>

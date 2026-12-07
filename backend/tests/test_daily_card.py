@@ -201,3 +201,78 @@ class TestHowItReads:
         for day, want in ((11, "11th"), (12, "12th"), (13, "13th"),
                           (21, "21st"), (22, "22nd"), (23, "23rd"), (30, "30th")):
             assert daily_card._ordinal(day) == want
+
+
+class TestTheCeilingOnPrice:
+    """A ladder nobody should climb stops being printed at MAX_ODDS.
+
+    posting_rungs refuses long rungs outright and explains why: the model most often
+    disagrees with a book on a long corner count, so the biggest EV is nearly always the
+    longest price — "Reading's 5+ was 1.73 and the bot sent 8+ at 10.00, a line nobody
+    running this channel would back". This card posts a ladder rather than one line, so
+    without a ceiling it posts that rung too and the EV column reads as though it were
+    the best bet on the page.
+    """
+
+    def test_a_long_price_is_refused_however_big_its_ev(self):
+        # Hibernian 8+ at 9.00 showed +129.6% on the board this was built against.
+        assert not daily_card.qualifies(rung("home", 7.5, 9.00, 129.6, 26.0, 3.92))
+
+    def test_the_example_s_own_longest_price_still_qualifies(self):
+        # Famalicao 6+ at 6.90 was in the specified post, so the ceiling must not cut it.
+        assert daily_card.qualifies(rung("away", 5.5, 6.90, 48.3, 22.0, 4.65))
+
+    def test_the_boundary_is_inclusive(self):
+        assert daily_card.qualifies(rung("home", 5.5, daily_card.MAX_ODDS, 20.0, 20.0))
+        assert not daily_card.qualifies(rung("home", 5.5, daily_card.MAX_ODDS + 0.01,
+                                             20.0, 20.0))
+
+
+class TestFourRungsAFixture:
+    def test_a_long_ladder_is_cut_to_the_cap(self):
+        # The real Cordoba ladder: five team rungs and five match totals.
+        rungs = ([rung("home", l, 2.00, 10.0, 55.0) for l in (5.5, 6.5, 7.5, 8.5, 9.5)]
+                 + [rung("total", l, 2.00, 10.0, 55.0) for l in (9.5, 10.5, 11.5, 12.5, 13.5)])
+        kept = daily_card.pick_rungs(rungs)
+        assert len(kept) == daily_card.MAX_RUNGS_PER_FIXTURE == 4
+
+    def test_the_totals_are_not_squeezed_out_by_lower_team_lines(self):
+        # THE BUG THIS PREVENTS. Cordoba's team ladder starts at 6+ and its totals at 10+,
+        # so "the four lowest lines on the fixture" would be four team rungs and no total
+        # would ever appear on a card that was asked to carry them.
+        rungs = ([rung("home", l, 2.00, 10.0, 55.0) for l in (5.5, 6.5, 7.5, 8.5, 9.5)]
+                 + [rung("total", l, 2.00, 10.0, 55.0) for l in (9.5, 10.5, 11.5, 12.5)])
+        kept = daily_card.pick_rungs(rungs)
+        assert {r["group"] for r in kept} == {"home", "total"}
+
+    def test_each_side_gives_its_lowest_line_first(self):
+        rungs = ([rung("home", l, 2.00, 10.0, 55.0) for l in (3.5, 4.5, 5.5)]
+                 + [rung("away", l, 2.00, 10.0, 55.0) for l in (2.5, 3.5, 4.5)])
+        kept = daily_card.pick_rungs(rungs)
+        # One per side before a second on either: away 3+, home 4+, then away 4+, home 5+.
+        assert [(r["group"], r["line"]) for r in kept] == [
+            ("away", 2.5), ("home", 3.5), ("away", 3.5), ("home", 4.5)]
+
+    def test_a_short_ladder_is_left_alone(self):
+        rungs = [rung("home", 4.5, 2.10, 11.1, 53.0), rung("home", 5.5, 3.00, 14.9, 38.0)]
+        assert daily_card.pick_rungs(rungs) == rungs
+
+    def test_printed_in_line_order_whatever_order_they_were_picked_in(self):
+        rungs = ([rung("home", l, 2.00, 10.0, 55.0) for l in (3.5, 4.5)]
+                 + [rung("away", l, 2.00, 10.0, 55.0) for l in (2.5, 3.5)])
+        lines = [r["line"] for r in daily_card.pick_rungs(rungs)]
+        assert lines == sorted(lines)
+
+    def test_a_fixture_cannot_win_its_place_on_a_rung_the_cap_removes(self):
+        # Its best rung by margin is the 6th on the ladder, which the cap drops. If the
+        # day's ranking read the uncapped ladder, this fixture would take a slot on the
+        # strength of a bet that never appears in its own block.
+        padded = [rung("home", l, 2.00, 6.0, 53.0) for l in (2.5, 3.5, 4.5, 5.5, 6.5)]
+        hidden = rung("home", 7.5, 2.00, 40.0, 70.0)
+        strong = fixture("strong", "S", "T", "Serie A", "Italy",
+                         "2026-11-30T15:00:00+00:00",
+                         [rung("home", 2.5, 1.62, 18.6, 73.0)])
+        padded_fx = fixture("padded", "P", "Q", "Serie A", "Italy",
+                            "2026-11-30T15:00:00+00:00", padded + [hidden])
+        kept = daily_card.select([padded_fx, strong], max_games=1)[0][1]
+        assert [g["fixture_id"] for g in kept] == ["strong"]

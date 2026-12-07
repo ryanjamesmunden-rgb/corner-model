@@ -7,11 +7,15 @@ the result stamped on each rung. The same block appears twice, so a reader can h
 two side by side and check the claim against what happened — which is the whole reason to
 post the result in the same layout rather than as a tally.
 
-TEN GAMES, AND THE CAP IS THE POINT. The reason given for it was "it's hard to track",
-and that is a reason about the person keeping the record, not about the reader. A day
-with forty games on it is a day whose results nobody settles, and an unsettled claim is
-worse than no claim: it reads as evidence while proving nothing. So the cap is enforced
-here, in the builder, rather than left to whoever is pasting.
+TEN GAMES AND FOUR RUNGS, AND THE CAPS ARE THE POINT. The reason given was "it's hard to
+track", which is about the person keeping the record rather than about the reader. A day
+whose results nobody settles is a day of claims that read as evidence while proving
+nothing, so the limits are enforced here rather than left to whoever is pasting.
+
+Ten games alone did not achieve it. Ten games of whole ladders came to 88 bets on the
+first day this was run, against the two-to-four rungs a fixture carried in the specified
+example, so the fixture cap bounds the reading and MAX_RUNGS_PER_FIXTURE bounds the
+tracking. MAX_ODDS bounds the third thing — see its own note.
 
 RANKED ON MARGIN OVER BREAK-EVEN, NEVER ON EV. verified.rank already says why at length —
 "the board already sorts by EV and that is what put a 21% record at the top of it". EV is
@@ -45,9 +49,29 @@ except ImportError:                                     # pragma: no cover - py<
 MIN_ODDS = 1.60
 MIN_EV = 5.0
 
-#: Ten GAMES, not ten bets. A fixture brings its whole qualifying ladder, so ten games can
-#: be thirty rungs — which is what the specified layout shows (Casa Pia carried four).
+#: THE BACKSTOP ON A LADDER NOBODY SHOULD CLIMB. bot_cards.posting_rungs refuses to send a
+#: long rung at all, and says why: "a book's margin on a long corner count is where this
+#: model most often disagrees with it, so the highest EV is nearly always the longest
+#: price. Reading's 5+ was 1.73 and the bot sent 8+ at 10.00 — a line nobody running this
+#: channel would back."
+#:
+#: This card posts a ladder rather than one line per side, so without a ceiling it posts
+#: that 10.00 too, and the EV column then reads as though the longest rung were the best
+#: bet on the page. Today's board had Hibernian 8+ at 9.00 showing +129.6%.
+#:
+#: 7.00 rather than posting_rungs' 4.00 because the specified example ran to 6.90
+#: (Famalicao 6+), so this excludes nothing that was actually being posted by hand.
+MAX_ODDS = 7.00
+
+#: Ten GAMES, not ten bets.
 MAX_GAMES_PER_DAY = 10
+
+#: AND A LIMIT ON RUNGS, because the games cap alone did not do what it was for. The stated
+#: reason for ten games was "it's hard to track" — a statement about settling the record —
+#: and ten games of whole ladders came to 88 bets on the first day it was tried, against
+#: the two-to-four rungs a fixture carried in the specified example. Capping the fixtures
+#: without capping the ladder caps the reading and not the tracking.
+MAX_RUNGS_PER_FIXTURE = 4
 
 #: Only what the ledger can settle. Mirrors bot_cards.POSTABLE_GROUPS for the same reason:
 #: a rung server.value_pick_market refuses to freeze is a claim that can never be graded,
@@ -112,7 +136,40 @@ def qualifies(rung: dict) -> bool:
     price, ev = _num(rung.get("book_odds")), _num(rung.get("ev"))
     if price is None or ev is None:
         return False
-    return price >= MIN_ODDS and ev >= MIN_EV
+    return MIN_ODDS <= price <= MAX_ODDS and ev >= MIN_EV
+
+
+def pick_rungs(rungs: List[dict], cap: int = MAX_RUNGS_PER_FIXTURE) -> List[dict]:
+    """At most `cap` rungs from one fixture: the safe line on each side, then second ones.
+
+    ONE PER SIDE BEFORE A SECOND ON ANY SIDE, taking each side's LOWEST line first. The
+    posting rule this channel has always run on is per side and lowest-first, and a plain
+    "four lowest lines on the fixture" breaks that: a team ladder starting at 6+ and a
+    match-total ladder starting at 10+ are not comparable by line number, so the four
+    lowest would be four team rungs and the totals would never appear on a card that was
+    asked to carry them. Cordoba on 7 December is exactly that shape.
+
+    Returned in line order, which is how the card prints them.
+    """
+    by_side: Dict[str, List[dict]] = {}
+    for r in rungs:
+        by_side.setdefault(str(r.get("group")), []).append(r)
+    for side in by_side.values():
+        side.sort(key=lambda r: (_num(r.get("line")) or 0.0))
+    # Sides ordered by their own lowest line, so the ordering is a property of the ladder
+    # rather than of dict insertion.
+    order = sorted(by_side.values(), key=lambda s: (_num(s[0].get("line")) or 0.0))
+    kept: List[dict] = []
+    depth = 0
+    while len(kept) < cap and any(len(s) > depth for s in order):
+        for side in order:
+            if len(kept) >= cap:
+                break
+            if len(side) > depth:
+                kept.append(side[depth])
+        depth += 1
+    kept.sort(key=lambda r: (_num(r.get("line")) or 0.0))
+    return kept
 
 
 def _ordinal(n: int) -> str:
@@ -196,7 +253,9 @@ def select(rows: List[dict], max_games: int = MAX_GAMES_PER_DAY) -> List[Tuple[s
             continue
         for r in rungs:
             r["margin"] = margin(r)
-        rungs.sort(key=lambda r: (_num(r.get("line")) or 0.0))
+        # CAPPED BEFORE `best_margin` IS TAKEN, so a fixture cannot win a place in the day's
+        # ten on the strength of a rung that the cap then removes from its own block.
+        rungs = pick_rungs(rungs)
         by_day.setdefault(key, []).append({
             "fixture_id": row.get("fixture_id"),
             "home": row.get("home_name") or row.get("home") or "?",

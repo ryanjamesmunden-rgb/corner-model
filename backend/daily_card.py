@@ -1,0 +1,271 @@
+"""The day's board, in the channel's own layout: one block per fixture, ten games a day.
+
+WHY A NEW CARD. value_card prints the free channel's list of bets and free_results_card
+prints the day's winners and losers in two groups. Neither is this shape, which is a
+fixture-by-fixture ladder posted BEFORE the games and then posted again afterwards with
+the result stamped on each rung. The same block appears twice, so a reader can hold the
+two side by side and check the claim against what happened — which is the whole reason to
+post the result in the same layout rather than as a tally.
+
+TEN GAMES, AND THE CAP IS THE POINT. The reason given for it was "it's hard to track",
+and that is a reason about the person keeping the record, not about the reader. A day
+with forty games on it is a day whose results nobody settles, and an unsettled claim is
+worse than no claim: it reads as evidence while proving nothing. So the cap is enforced
+here, in the builder, rather than left to whoever is pasting.
+
+RANKED ON MARGIN OVER BREAK-EVEN, NEVER ON EV. verified.rank already says why at length —
+"the board already sorts by EV and that is what put a 21% record at the top of it". EV is
+`prob * price - 1`, so it grows with the price, and a ladder sorted by it leads with its
+longest rung every time. The margin here is in probability points:
+
+    margin = prob - 1 / price            (equivalently, EV / price)
+
+which is the same edge measured per unit of price, so a 1.62 at +18.6% (11.5pp) outranks
+a 6.20 at +58.1% (9.4pp). Those two are Casa Pia 3+ and Casa Pia 6+ from the day this
+layout was specified, and they are the exact pair the ranking exists to order correctly.
+
+NOT verified's MARGIN, and the difference is worth stating. verified.check measures the
+margin off PLAYED-GAME RECORDS — the weaker of "own record" and "opponent concedes" — which
+is stronger evidence than a model probability, because it is counted rather than modelled.
+It needs both sides' venue-filtered game lists per rung, which this builder is not handed.
+So this ranks on the model's own number, consistent with the `Model:` figure printed on
+every line of the card, and nothing here claims to be the record-based check.
+"""
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Tuple
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:                                     # pragma: no cover - py<3.9
+    ZoneInfo = None                                     # type: ignore
+
+#: The strict criteria, as specified. Both floors are deliberately looser than the free
+#: channel's (POST_MIN_ODDS 1.80) and tighter than nothing: a 1.62 belongs on this card
+#: and a +0.8% edge does not.
+MIN_ODDS = 1.60
+MIN_EV = 5.0
+
+#: Ten GAMES, not ten bets. A fixture brings its whole qualifying ladder, so ten games can
+#: be thirty rungs — which is what the specified layout shows (Casa Pia carried four).
+MAX_GAMES_PER_DAY = 10
+
+#: Only what the ledger can settle. Mirrors bot_cards.POSTABLE_GROUPS for the same reason:
+#: a rung server.value_pick_market refuses to freeze is a claim that can never be graded,
+#: and this card's entire purpose is to be graded later.
+POSTABLE_GROUPS = ("home", "away", "total")
+
+#: The clock the post is read on. Kick-offs are stored in UTC; a 20:45 CET game is a
+#: quarter to eight to a reader in London, and printing 19:45 under a "Monday" header that
+#: was computed in UTC is how a late game ends up filed on the wrong day.
+DISPLAY_TZ = "Europe/London"
+
+#: Keyed on the country already carried by LEAGUE_META and CUP_META, so a league added
+#: there needs nothing here unless its country is new. "Europe" covers the three UEFA
+#: competitions.
+FLAGS = {
+    "Argentina": "🇦🇷", "Australia": "🇦🇺", "Austria": "🇦🇹", "Belgium": "🇧🇪",
+    "Brazil": "🇧🇷", "Denmark": "🇩🇰", "England": "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "Europe": "🇪🇺",
+    "France": "🇫🇷", "Germany": "🇩🇪", "Greece": "🇬🇷", "Italy": "🇮🇹",
+    "Japan": "🇯🇵", "Netherlands": "🇳🇱", "Norway": "🇳🇴", "Portugal": "🇵🇹",
+    "Scotland": "🏴󠁧󠁢󠁳󠁣󠁴󠁿", "Spain": "🇪🇸", "Sweden": "🇸🇪", "Switzerland": "🇨🇭",
+    "Turkey": "🇹🇷", "USA": "🇺🇸",
+}
+
+#: A rung's result, as the card marks it. Pending is marked rather than blanked: a game
+#: whose corners have not synced is not a loss, and an empty space would read as one.
+MARKS = {"win": "✅", "loss": "❌", "void": "↩️", "pending": "⏳"}
+
+SITE = "thecornermodel.com"
+
+
+def _num(v) -> Optional[float]:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v)
+
+
+def break_even(price) -> Optional[float]:
+    """The win rate a price needs, in percentage points. 2.00 -> 50.0."""
+    p = _num(price)
+    return None if not p or p <= 0 else 100.0 / p
+
+
+def margin(rung: dict) -> Optional[float]:
+    """Model probability less break-even, in percentage points. None when unmeasurable.
+
+    This is the ranking key, and `prob` is read rather than recomputed from the fair odds
+    so that the number ranked on is the number printed.
+    """
+    prob, be = _num(rung.get("prob")), break_even(rung.get("book_odds"))
+    return None if prob is None or be is None else round(prob - be, 2)
+
+
+def qualifies(rung: dict) -> bool:
+    """Does this rung meet the strict criteria?
+
+    PRICE AND EDGE AND GRADEABILITY, all three. The group check is not a formatting
+    concern: an under or a both-teams rung cannot be frozen, so posting one would put a
+    claim on the card that never settles.
+    """
+    if rung.get("group") not in POSTABLE_GROUPS:
+        return False
+    price, ev = _num(rung.get("book_odds")), _num(rung.get("ev"))
+    if price is None or ev is None:
+        return False
+    return price >= MIN_ODDS and ev >= MIN_EV
+
+
+def _ordinal(n: int) -> str:
+    # 11th, 12th, 13th rather than 11st, 12nd, 13rd.
+    if 10 < (n % 100) < 14:
+        return f"{n}th"
+    return f"{n}{ {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th') }"
+
+
+def _local(iso: Optional[str]) -> Optional[datetime]:
+    if not iso:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if ZoneInfo is None:                                # pragma: no cover
+        return dt
+    try:
+        return dt.astimezone(ZoneInfo(DISPLAY_TZ))
+    except Exception:                                   # pragma: no cover - bad tzdata
+        return dt
+
+
+def day_key(iso: Optional[str]) -> Optional[str]:
+    """The local calendar day a kick-off belongs to, as YYYY-MM-DD."""
+    dt = _local(iso)
+    return None if dt is None else dt.date().isoformat()
+
+
+def day_label(iso_or_key: Optional[str]) -> str:
+    """"Monday 30th November", in the display timezone."""
+    dt = _local(iso_or_key if "T" in str(iso_or_key or "") else f"{iso_or_key}T12:00:00+00:00")
+    if dt is None:
+        return "—"
+    return f"{dt.strftime('%A')} {_ordinal(dt.day)} {dt.strftime('%B')}"
+
+
+def clock(iso: Optional[str]) -> str:
+    """"4:00pm" — no leading zero, lowercase meridiem."""
+    dt = _local(iso)
+    if dt is None:
+        return "?"
+    return f"{(dt.hour % 12) or 12}:{dt.minute:02d}{'am' if dt.hour < 12 else 'pm'}"
+
+
+def subject_of(rung: dict, home: str, away: str) -> str:
+    """Who the rung is about, named as the card names it."""
+    group = rung.get("group")
+    if group == "home":
+        return home
+    if group == "away":
+        return away
+    return "Match total"
+
+
+def select(rows: List[dict], max_games: int = MAX_GAMES_PER_DAY) -> List[Tuple[str, List[dict]]]:
+    """Qualifying fixtures grouped by local day, each day capped and in kick-off order.
+
+    Returns [(day_key, [fixture, ...]), ...] oldest day first. A fixture carries:
+    fixture_id, home, away, league, country, kickoff, rungs — rungs already filtered,
+    sorted by line, each with its own `margin`.
+
+    THE CAP IS APPLIED PER DAY ON MARGIN, THEN THE SURVIVORS GO BACK INTO TIME ORDER. A
+    post that reads in kick-off order is the one a reader can follow during the day; a
+    post that KEEPS the ten best is the one worth following. Those are different sorts, so
+    it is two passes and not one.
+    """
+    by_day: Dict[str, List[dict]] = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        ko = row.get("kickoff") or row.get("date")
+        key = day_key(ko)
+        if key is None:
+            continue
+        rungs = [r for r in (row.get("ladder") or []) if isinstance(r, dict) and qualifies(r)]
+        if not rungs:
+            continue
+        for r in rungs:
+            r["margin"] = margin(r)
+        rungs.sort(key=lambda r: (_num(r.get("line")) or 0.0))
+        by_day.setdefault(key, []).append({
+            "fixture_id": row.get("fixture_id"),
+            "home": row.get("home_name") or row.get("home") or "?",
+            "away": row.get("away_name") or row.get("away") or "?",
+            "league": row.get("league_name") or row.get("league") or "",
+            "country": row.get("country") or "",
+            "kickoff": ko,
+            "rungs": rungs,
+            # The fixture's claim on a place in the ten: its single best rung. A game with
+            # one strong line beats a game with four weak ones, which is the right way
+            # round — the cap exists to keep the day settleable, not to reward volume.
+            "best_margin": max((r["margin"] for r in rungs if r["margin"] is not None),
+                               default=None),
+        })
+    out = []
+    for key in sorted(by_day):
+        games = by_day[key]
+        games.sort(key=lambda g: (g["best_margin"] is None,
+                                  -(g["best_margin"] or 0.0)))
+        kept = games[:max(0, max_games)]
+        kept.sort(key=lambda g: (str(g.get("kickoff") or ""), str(g.get("home") or "")))
+        out.append((key, kept))
+    return out
+
+
+def render_day(key: str, games: List[dict],
+               results: Optional[Dict[str, str]] = None) -> str:
+    """One day's post. `results` maps a rung's market key to win/loss/void/pending.
+
+    PRE-GAME AND RECAP ARE THE SAME FUNCTION. Passing no results gives the version that
+    goes out before the games, with no marks; passing them gives the identical post with
+    each rung stamped. Two renderers would drift, and the only thing this card is for is
+    that the two posts match.
+    """
+    lines = [f"📅 {day_label(key)}"]
+    for g in games:
+        flag = FLAGS.get(g.get("country") or "", "⚽")
+        lines.append("")
+        lines.append(f"{flag} {g.get('league') or 'Football'} @ {clock(g.get('kickoff'))}")
+        lines.append(f"🏟️ {g['home']} v {g['away']}")
+        if g.get("fixture_id"):
+            lines.append(f"{SITE}/fixture/{g['fixture_id']}")
+        for r in g["rungs"]:
+            line = _num(r.get("line"))
+            # Stored as "over 4.5" and posted as "5+", the off-by-one bot_cards.plus_line
+            # exists to get right. Printing "4.5+" would put a different bet's name beside
+            # this bet's price.
+            plus = int(line) + 1 if line is not None and line % 1 else int(line or 0)
+            price, ev = _num(r.get("book_odds")), _num(r.get("ev"))
+            fair, prob = _num(r.get("fair_odds")), _num(r.get("prob"))
+            mark = ""
+            if results:
+                res = results.get(str(r.get("key") or ""))
+                if res:
+                    mark = f" {MARKS.get(res, '')}".rstrip()
+            who = subject_of(r, g["home"], g["away"])
+            lines.append(f"🚩 {plus}+ {who} [{price:.2f}]{mark}")
+            bits = []
+            if fair is not None:
+                bits.append(f"Model: {fair:.2f}" + (f" ({prob:.0f}%)" if prob is not None else ""))
+            if ev is not None:
+                bits.append(f"EV: {ev:+.1f}%")
+            if bits:
+                lines.append("📊 " + " ".join(bits))
+    return "\n".join(lines)
+
+
+def render(rows: List[dict], results: Optional[Dict[str, str]] = None,
+           max_games: int = MAX_GAMES_PER_DAY) -> List[Tuple[str, str]]:
+    """[(day_key, post_text), ...] — one post per day, oldest first."""
+    return [(key, render_day(key, games, results))
+            for key, games in select(rows, max_games=max_games)]

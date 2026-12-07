@@ -31,6 +31,7 @@ import angle_of_day
 import bot_cards
 import cup_form
 import cups
+import feedback
 import h2h
 import log_redact
 import record_view
@@ -3029,6 +3030,87 @@ SUPPORT_EMAIL = os.environ.get("SUPPORT_EMAIL", "").strip()
 SUPPORT_TELEGRAM = (os.environ.get("SUPPORT_TELEGRAM", "").strip()
                     .rsplit("/", 1)[-1].lstrip("@"))
 
+#: A TIP JAR, OFF UNLESS A URL IS SET. Deliberately a plain link and not a Stripe one-off:
+#: Ko-fi, a Stripe payment link, BuyMeACoffee and a PayPal.me are all the same single
+#: setting this way, where a native integration would support exactly one of them and
+#: need a deploy to change. Empty is the default and renders nothing.
+DONATE_URL = os.environ.get("DONATE_URL", "").strip()
+
+#: One line of the owner's own words above the button. Without it the box is a bare
+#: "donate", which asks for money without saying what for.
+DONATE_NOTE = os.environ.get("DONATE_NOTE", "").strip()
+
+#: WHETHER PAYING MEMBERS ARE ASKED. Off by default, and that default is the argument:
+#: somebody already paying £20 a month being shown a tip jar reads as double-dipping,
+#: and the people who get real value from the free boards are the ones it is for.
+DONATE_ASK_MEMBERS = os.environ.get("DONATE_ASK_MEMBERS", "").strip().lower() in ("1", "true", "yes")
+
+
+class FeedbackBody(BaseModel):
+    message: str
+    topic: Optional[str] = None
+    page: Optional[str] = None
+
+
+@api_router.post("/feedback")
+async def post_feedback(body: FeedbackBody, user: dict = Depends(get_current_user)):
+    """Somebody telling you something about the site.
+
+    SIGNED IN ONLY, and that is about being able to reply rather than about gatekeeping.
+    Feedback worth acting on usually needs a follow-up — "the 5+ number looks wrong on
+    this board" cannot be chased without knowing who saw it — and signing in here is free.
+    An anonymous box would also be an open write endpoint on a public URL.
+
+    STORED AND FORWARDED. The database keeps it because a note that only ever existed as
+    a Telegram message is gone by morning; the owner is pinged because a collection
+    nobody opens is a bin rather than a feedback box. feedback.py argues both at length.
+    """
+    if not user or not user.get("user_id"):
+        raise HTTPException(status_code=401, detail="Sign in to send feedback")
+
+    ok, text, reason = feedback.validate(body.message)
+    if not ok:
+        raise HTTPException(status_code=422, detail=reason)
+
+    # PER PERSON, NOT GLOBAL. A global cap would let one angry visitor silence everybody
+    # else's feedback for an hour, which is the opposite of the point.
+    try:
+        recent = await db.feedback.count_documents({
+            "user_id": user["user_id"],
+            "created_at": {"$gte": feedback.since()}})
+        today = await db.feedback.count_documents({
+            "user_id": user["user_id"],
+            "created_at": {"$gte": feedback.day_start()}})
+    except Exception:                                   # noqa: BLE001
+        recent, today = 0, 0                            # fail open: losing a note is worse
+    if recent:
+        raise HTTPException(status_code=429,
+                            detail="Thanks — give it a minute before the next one.")
+    if today >= feedback.DAILY_CAP:
+        raise HTTPException(status_code=429,
+                            detail="That is plenty for one day. Back tomorrow.")
+
+    record = feedback.doc(user, text, body.topic, page=body.page)
+    await db.feedback.insert_one(dict(record))
+
+    if telegram_bot.OWNER_CHAT_ID:
+        try:
+            await telegram_bot.send(telegram_bot.OWNER_CHAT_ID, feedback.notice(record))
+        except Exception:                               # noqa: BLE001 - reported, not raised
+            # A Telegram outage must not fail a note that is already saved.
+            logger.exception("feedback: could not notify the owner")
+    return {"sent": True, "topics": feedback.TOPICS}
+
+
+@api_router.get("/feedback/all")
+async def feedback_all(limit: int = 100, token: Optional[str] = None):
+    """Everything sent, newest first. The operator's read of the box."""
+    _check_tools_token(token)
+    rows = await db.feedback.find({}, {"_id": 0}).sort("created_at", -1) \
+        .to_list(max(1, min(limit, 500)))
+    return {"count": len(rows), "feedback": rows,
+            "unhandled": sum(1 for r in rows if not r.get("handled"))}
+
 
 @api_router.get("/config")
 async def public_config():
@@ -3037,6 +3119,15 @@ async def public_config():
     return {"join_url": JOIN_URL, "tutorial_url": TUTORIAL_URL,
             "google_client_id": auth.GOOGLE_CLIENT_ID,
             "support_email": SUPPORT_EMAIL, "support_telegram": SUPPORT_TELEGRAM,
+            # WHERE A TIP GOES, or empty. A link rather than a Stripe one-off on purpose:
+            # the owner may want Ko-fi, a Stripe payment link or nothing at all, and all
+            # three are the same one env var here instead of a payment integration that
+            # only works for one of them. Empty means the box does not render.
+            "donate_url": DONATE_URL, "donate_note": DONATE_NOTE,
+            # Who is ASKED. Members already pay; a tip jar shown to somebody on £20 a
+            # month reads as double-dipping, and the default reflects that. Set
+            # DONATE_ASK_MEMBERS=1 to show it to everyone.
+            "donate_ask_members": DONATE_ASK_MEMBERS,
             # Whether checkout can run. The page falls back to the old payment link when
             # this is false, so the switchover needs no coordinated deploy.
             "stripe_ready": billing.configured(),

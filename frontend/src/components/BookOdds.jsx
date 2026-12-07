@@ -3,6 +3,8 @@ import { AlertTriangle } from "lucide-react";
 import {
   hasQuotes, quoteList, isOutlier, quoteSummary, quoteWarning, spreadLine,
 } from "@/lib/bookQuotes";
+import { formatOdds, oddsTitle } from "@/lib/oddsFormat";
+import { usePrefs } from "@/context/PrefsContext";
 
 /**
  * The price slot: best odds showing, every other book underneath.
@@ -28,6 +30,7 @@ import {
  * `block` and `flex` give them the layout a div would have.
  */
 export default function BookOdds({ m, muted = false, className = "" }) {
+  const { prefs } = usePrefs();
   const [open, setOpen] = useState(false);
   const wrap = useRef(null);
   const id = useId();
@@ -46,7 +49,10 @@ export default function BookOdds({ m, muted = false, className = "" }) {
     };
   }, [open]);
 
-  const price = typeof m?.book_odds === "number" ? m.book_odds.toFixed(2) : "—";
+  // THE READER'S NOTATION, not the model's. Everything underneath — the EV, the fair
+  // price, the comparison — is computed in decimal and untouched by this; formatOdds is
+  // display only. See lib/oddsFormat.
+  const price = formatOdds(m?.book_odds, prefs.oddsFormat);
   // NO CONTROL WHERE THERE IS NOTHING BEHIND IT. Rows stored before the feed kept every
   // book carry no quotes, and a button that opens an empty panel is worse than plain text.
   if (!hasQuotes(m)) {
@@ -101,7 +107,9 @@ export default function BookOdds({ m, muted = false, className = "" }) {
                 text-xs ${q.isBest ? "text-foreground font-semibold" : "text-muted-foreground"}`}>
               <span className="truncate">{q.book}</span>
               <span className="flex items-baseline gap-1.5 tabular-nums">
-                <span>{q.price.toFixed(2)}</span>
+                <span title={oddsTitle(q.price, prefs.oddsFormat)}>
+                  {formatOdds(q.price, prefs.oddsFormat)}
+                </span>
                 {/* How much of the return this book gives up against the top. The best
                     row says "best" rather than "0% behind", which reads as a defect. */}
                 <span className="w-12 text-right text-[10px] text-muted-foreground/70">

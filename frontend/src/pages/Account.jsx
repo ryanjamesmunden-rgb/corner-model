@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { api } from "@/lib/api";
 import WelcomeVideo from "@/components/WelcomeVideo";
 import AccountTeams from "@/components/AccountTeams";
+import Preferences from "@/components/Preferences";
 import SupportCard from "@/components/SupportCard";
 import CalendarFeed from "@/components/CalendarFeed";
 import { supportRoutes } from "@/lib/support";
@@ -496,6 +497,11 @@ export default function Account() {
 
       {/* Teams before the video: someone who has been here a week has watched it, and the
           thing they came back to change is what the site follows for them. */}
+      {/* DISPLAY FIRST, above the lists. It is the only block on this page that changes
+          how every OTHER page reads, so a reader who came here to make the site easier
+          to read should not have to scroll past their teams to find it. */}
+      <Preferences />
+
       <AccountTeams />
 
       {member && !justPaid && (

@@ -9,6 +9,8 @@ import { kickoffLabel } from "@/lib/kickoff";
 import { priceFreshness } from "@/lib/priceAge";
 import TierBadge from "@/components/TierBadge";
 import BookOdds from "@/components/BookOdds";
+import { formatOdds } from "@/lib/oddsFormat";
+import { usePrefs } from "@/context/PrefsContext";
 import CopyAngle from "@/components/CopyAngle";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import CopyDay from "@/components/CopyDay";
@@ -79,6 +81,7 @@ const CREDIBILITY = {
 };
 
 function Line({ m, muted = false }) {
+  const { prefs } = usePrefs();
   const t = m.tier ? tierMeta[m.tier] : null;
   const cred = CREDIBILITY[m.credibility] || null;
   return (
@@ -90,7 +93,7 @@ function Line({ m, muted = false }) {
           own" — and the second question is what decides whether an edge is believable.
           Falls back to plain text on rows stored before the feed kept every book. */}
       <BookOdds m={m} muted={muted} />
-      <span className="text-muted-foreground/60 text-[10px]"> (fair {m.fair_odds?.toFixed(2)})</span>
+      <span className="text-muted-foreground/60 text-[10px]"> (fair {formatOdds(m.fair_odds, prefs.oddsFormat)})</span>
       {/* THE EV LOSES ITS COLOUR ONCE IT STOPS MEANING WHAT IT SAYS. tierMeta paints
           anything over 5% as a strong edge, so a +240% misprice rendered in the same
           confident green as a +6% one. A flagged row prints the number in the flag's

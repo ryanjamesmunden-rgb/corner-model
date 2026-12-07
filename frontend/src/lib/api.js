@@ -66,7 +66,15 @@ axios.interceptors.response.use(undefined, async (err) => {
   cfg.__wakeTries = (cfg.__wakeTries || 0) + 1;
   if (cfg.__wakeTries > WAKE_RETRIES) throw err;
   await sleep(WAKE_BACKOFF_MS[cfg.__wakeTries - 1] ?? 10000);
-  return axios(cfg);
+  // `axios.request(cfg)`, NOT `axios(cfg)`, AND THE DIFFERENCE IS ONLY VISIBLE IN A TEST.
+  // They are the same call — the axios instance IS its bound `request` — but the callable
+  // is bound at creation, so `jest.spyOn(axios, "request")` does not intercept it.
+  // apiRetry.test.js mocked `request` and assumed the callable routed through it; it did
+  // not, so every retry in that suite issued a REAL network request, failed, re-entered
+  // this interceptor and walked the whole backoff ladder — 20 seconds against a 5 second
+  // timeout, which is why four of its tests had been failing. Calling the named method
+  // changes nothing at runtime and makes the retry observable.
+  return axios.request(cfg);
 });
 
 // Preview metadata rides on the RESPONSE HEADERS, not in the body.

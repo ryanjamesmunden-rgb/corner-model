@@ -64,11 +64,28 @@ def pairing(tag, cf, ca, n=30, lid="eng-pl"):
 
 
 @pytest.fixture(autouse=True)
-def _clear_corpus_cache():
-    """The corpus is a module global with a six-hour TTL, so without this one test's
-    database would answer the next test's request."""
+def _isolate():
+    """Undo both globals this module writes.
+
+    THE CORPUS CACHE is a module global with a six-hour TTL, so without clearing it one
+    test's database answers the next test's request.
+
+    `server.db` IS THE ONE THAT ESCAPED THE MODULE. These tests assign it directly, and
+    the first version of this fixture did not put it back — which passed every run here
+    and failed in CI, because pytest.ini runs `--dist loadscope` and the next module to
+    land on the same worker inherited a FakeDB. test_favourite_team_form then called
+    `monkeypatch.setattr(server.db, "favourite_teams", ...)`, which requires the attribute
+    to exist: a real Motor database conjures a collection for any name, a FakeDB does not.
+    Six tests in a file this one never mentions.
+
+    The neighbouring suites avoid it by going through `monkeypatch.setattr(server, "db",
+    ...)`, which restores on its own. This does it explicitly instead, because `call()`
+    below is used from tests that take no monkeypatch fixture.
+    """
+    original_db = server.db
     server._similar_cache = (0.0, [], (), {})
     yield
+    server.db = original_db
     server._similar_cache = (0.0, [], (), {})
 
 

@@ -37,6 +37,7 @@ import record_view
 import calibration
 import combined
 import banker
+import book_table
 import markets
 import price_review
 import week_card
@@ -5556,6 +5557,47 @@ def _odds_fetcher(name: str):
                             detail=f"the odds fetcher could not be loaded: "
                                    f"{type(e).__name__}")
     return getattr(fetch_odds, name)
+
+
+@api_router.get("/books/table")
+async def books_table(hours: int = 0, user: dict = Depends(get_current_user)):
+    """Which bookmaker is worth an account, over every price currently on file.
+
+    THE QUESTION THE BOARD COULD NOT ANSWER. Every row already names the book with the
+    best price and BookOdds opens to show the rest, so "who is best on THIS line" has
+    been answered for a while. What nobody could see was the pattern across a weekend —
+    which books keep turning up on top, which keep turning up at the bottom, and what it
+    costs to hold only two accounts. book_table.py has the reasoning, including why the
+    table is not sorted on times-best.
+
+    NOT A BETTING SIGNAL. It describes prices already fetched. Nothing here predicts
+    which book will be best on the next fixture, and no board is ordered by it.
+
+    `hours` defaults to the same staleness rule every other price reader uses, so this
+    table describes the prices a reader is actually being shown rather than every price
+    ever stored.
+    """
+    window = odds_feed.PRICE_MAX_AGE_HOURS if hours <= 0 else max(1, min(hours, 720))
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=window)).isoformat()
+    try:
+        # Projected to the two fields the tally reads. `quoted` is the big one — every
+        # book's price for every market — so pulling whole documents here would move
+        # megabytes to count integers, the same mistake the note at ODDS_SCAN describes.
+        docs = await db.odds_feed.find(
+            {"fetched_at": {"$gte": cutoff}}, {"_id": 0, "quoted": 1, "fixture_id": 1},
+        ).sort("fetched_at", -1).to_list(ODDS_SCAN)
+    except Exception as e:
+        logger.warning("book table unavailable: %s", e)
+        return {"rows": [], "summary": book_table.summary([], 0), "window_hours": window,
+                "error": type(e).__name__}
+    rows = book_table.tally(docs)
+    return {
+        "rows": rows,
+        "summary": book_table.summary(rows, book_table.market_count(docs)),
+        "window_hours": window,
+        "fixtures": len(docs),
+        "min_markets": book_table.MIN_MARKETS,
+    }
 
 
 @api_router.get("/provider/budget")

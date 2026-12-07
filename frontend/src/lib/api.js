@@ -210,6 +210,10 @@ export const api = {
   setOdds: (id, odds) => axios.post(`${API}/fixtures/${id}/odds`, { odds }).then((r) => r.data),
   scanner: (params) => axios.get(`${API}/scanner`, { params }).then((r) => r.data),
   valueBoard: (params) => axios.get(`${API}/value-board`, { params }).then(withPreview),
+  // WHICH BOOKMAKER IS WORTH AN ACCOUNT, over every price currently on file.
+  // Its own call rather than part of the board payload: the board is fetched on
+  // every filter change and this answer does not move between them.
+  bookTable: (params) => axios.get(`${API}/books/table`, { params }).then((r) => r.data),
   streaks: (params) => axios.get(`${API}/streaks`, { params }).then(withPreview),
   matchups: (id, side) => axios.get(`${API}/leagues/${id}/matchups`, { params: { side } }).then((r) => r.data),
   cornerTable: (id) => axios.get(`${API}/leagues/${id}/corner-table`).then((r) => r.data),

@@ -1,6 +1,5 @@
 import {
-  THIN_MARKET, OUTLIER_CLEAR,
-  hasQuotes, quoteList, isOutlier, quoteSummary, quoteWarning, atBook, evAtBook,
+  THIN_MARKET, OUTLIER_CLEAR, hasQuotes, quoteList, isOutlier, quoteSummary, quoteWarning, atBook, evAtBook, worstQuote, spreadLine,
 } from "./bookQuotes";
 
 // A market as value_board's shape() hands it over, quotes already best first.
@@ -155,5 +154,46 @@ describe("the reader's own bookmaker", () => {
   it("answers null rather than guessing when it cannot", () => {
     expect(evAtBook(market(TIGHT), "Bet365")).toBeNull();
     expect(evAtBook(market(TIGHT, { prob: null }), "Betano")).toBeNull();
+  });
+});
+
+describe("worst price and the spread", () => {
+  const mkt = (prices, spread) => ({
+    quotes: prices.map(([book, price]) => ({ book, price })),
+    ...(spread ? { spread } : {}),
+  });
+
+  it("names the worst book and what it costs", () => {
+    const w = worstQuote(mkt([["A", 2.20], ["B", 2.00], ["C", 1.85]]));
+    expect(w.book).toBe("C");
+    expect(w.price).toBe(1.85);
+    expect(w.costs).toBeCloseTo(18.9, 1);
+  });
+
+  it("prefers the server's own figure when it is there", () => {
+    // same arithmetic, but the server's is authoritative and must not be recomputed
+    const w = worstQuote(mkt([["A", 2.20], ["C", 1.85]], { over_worst: 18.9 }));
+    expect(w.costs).toBeCloseTo(18.9, 1);
+  });
+
+  it("falls back to the rows when the document has no spread", () => {
+    const w = worstQuote(mkt([["A", 2.00], ["B", 1.60]]));
+    expect(w.costs).toBeCloseTo(25.0, 1);
+  });
+
+  it("is null in a market of one, where there is no worst", () => {
+    expect(worstQuote(mkt([["A", 2.0]]))).toBeNull();
+    expect(worstQuote({})).toBeNull();
+  });
+
+  it("reads as what the worst costs, not what the best wins", () => {
+    const line = spreadLine(mkt([["Bet365", 2.20], ["Pinnacle", 1.85]]));
+    expect(line).toContain("Bet365 2.20");
+    expect(line).toContain("Pinnacle 1.85");
+    expect(line).toMatch(/taking the worst costs 18\.9%/);
+  });
+
+  it("is empty with nothing to compare", () => {
+    expect(spreadLine(mkt([["A", 2.0]]))).toBe("");
   });
 });

@@ -1,0 +1,97 @@
+# Catch possession up on fixtures that were synced before it was captured.
+#
+# NO CRON, AND THAT IS THE POINT. Possession rides free in the statistics block every
+# fresh sync already pays for, so from the moment the capture shipped every NEW fixture
+# carries it at no cost. This workflow exists only for the back catalogue — the thousands
+# of fixtures already on file, which sync_real will never ask about again because it
+# caches per fixture id and backfill_shots skips anything stamped `features_at`.
+#
+# That backlog is finite and shrinks every run. Once it reaches zero this workflow has
+# nothing left to do, and a schedule would just be a daily call to be told so. Run it by
+# hand until `pending` comes back 0.
+#
+# WHAT IT COSTS: one statistics call per fixture. Resumable — a fixture that has been
+# asked carries the possession keys (null included, for the lower divisions the provider
+# has no figure for) and is never asked twice. So several small runs cost exactly the same
+# as one big one, and stopping half way wastes nothing.
+#
+# THE SECOND HALF IS WHAT MAKES THE PANEL APPEAR. possession_splits reads
+# team.real_matches, not fixture_stats, so a fixture carrying possession is still invisible
+# until it is projected across. `project` does that and defaults on; it makes no API calls
+# but walks every team, so turn it off on all but the last of a series of runs.
+name: Backfill possession
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "At most this many API calls (blank = 300)"
+        required: false
+      league_id:
+        description: "Only this league (blank = all)"
+        required: false
+      project:
+        description: "Copy what is cached onto team records (leave on for the last run)"
+        type: boolean
+        default: true
+      dry_run:
+        description: "Report what it WOULD ask for, spend nothing"
+        type: boolean
+        default: false
+
+# Never two at once: both would read the same unstamped fixtures and pay for them twice.
+concurrency:
+  group: possession
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fill possession
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+          TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
+        run: |
+          set -u
+          LIMIT="${{ inputs.limit || '300' }}"
+          LEAGUE="${{ inputs.league_id || '' }}"
+          PROJECT="${{ inputs.project && 'true' || 'false' }}"
+          DRY="${{ inputs.dry_run && 'true' || 'false' }}"
+          url="$BACKEND/api/possession/backfill?token=$TOOLS_TOKEN&limit=$LIMIT&project=$PROJECT&dry_run=$DRY"
+          [ -n "$LEAGUE" ] && url="$url&league_id=$LEAGUE"
+          # --max-time 1800: one provider round trip per fixture on a backend with a tenth
+          # of a CPU, and the projection pass then walks every team document.
+          code=$(curl -s -o out.json -w '%{http_code}' --max-time 1800 -X POST "$url" || true)
+          echo "HTTP $code"
+          cat out.json; echo
+
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          try:
+              d = json.load(open("out.json"))
+          except Exception as e:
+              print(f"## Possession\n\nCould not read the response: {e}")
+              raise SystemExit(0)
+          if "detail" in d:
+              print(f"## Possession\n\n⚠️ {d['detail']}")
+              raise SystemExit(0)
+          bits = [f"{d.get('calls', 0)} API call(s)"]
+          if d.get("filled"):
+              bits.append(f"**{d['filled']} fixture(s) got a possession figure**")
+          if d.get("empty"):
+              # NOT A FAILURE: the provider has no possession for plenty of lower
+              # divisions. Stamped null so they are never paid for twice.
+              bits.append(f"{d['empty']} had none published")
+          if d.get("errors"):
+              bits.append(f"⚠️ {d['errors']} error(s): {str(d.get('last_error'))[:120]}")
+          proj = d.get("projected") or {}
+          if proj:
+              bits.append(f"projected onto {proj.get('matches', 0)} match(es) "
+                          f"across {proj.get('teams', 0)} team(s)")
+          # THE NUMBER THAT SAYS WHETHER TO RUN IT AGAIN. Re-run until this reads 0.
+          bits.append(f"**{d.get('pending', 0)} still unasked when this run started**")
+          print("## Possession\n")
+          print("  ·  ".join(bits))
+          PY
+          [ "$code" = "200" ] || exit 1

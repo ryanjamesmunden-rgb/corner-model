@@ -1,9 +1,13 @@
-// Which four destinations reach the phone's tab bar.
+// Which three destinations reach the phone's tab bar.
 //
-// The bar has five slots and the site has up to nine destinations, so something is always
-// left out — and what gets left out changes with who is looking: Projected and Results are
-// absent signed out, Prices unless you are a member. The failure worth testing for is a bar
-// with a hole in it, or one whose contents shuffle as somebody signs in.
+// WAS FOUR. The header is three tools now (siteNav.js has the reasoning) and the bar
+// mirrors it, because a bar that disagrees with the header about what the main screens
+// are teaches neither. The fourth button is More, which is how everything else is reached.
+//
+// The site has eighteen destinations and the bar holds three, so most of them are always
+// in the sheet — that is the design, not a shortfall. The failures worth testing for are a
+// bar with a hole in it, contents that shuffle as somebody signs in, and a destination
+// that appears in neither half and is therefore unreachable on a phone.
 
 import { splitNav } from "./mobileNav.js";
 
@@ -31,32 +35,36 @@ const WITH_EXTRA = [...SIGNED_IN, item("/extra", "Extra")];
 const paths = (rows) => rows.map((r) => r.to);
 
 describe("what reaches the bar", () => {
-  test("the four daily screens, for a signed-in reader", () => {
-    // Stated rather than taken from list order: the nav is ordered for the desktop row,
-    // where everything fits and the ordering means something else.
+  test("the three primary tools, and the same three signed in or out", () => {
+    // Stated rather than taken from list order, and identical for both readers: a bar
+    // whose contents change as somebody signs in is a bar nobody learns.
     expect(paths(splitNav(SIGNED_IN).bar))
-      .toEqual(["/scanner", "/quick-scan", "/streaks", "/projections"]);
+      .toEqual(["/scanner", "/streaks", "/quick-scan"]);
+    expect(paths(splitNav(SIGNED_OUT).bar))
+      .toEqual(["/scanner", "/streaks", "/quick-scan"]);
   });
 
   test("and the rest go to More, in nav order", () => {
     expect(paths(splitNav(SIGNED_IN).rest))
-      .toEqual(["/dashboard", "/saved", "/bets", "/results"]);
+      .toEqual(["/dashboard", "/projections", "/saved", "/bets", "/results"]);
   });
 
-  test("a ninth screen lands in More rather than displacing a daily one", () => {
+  test("an extra screen lands in More rather than displacing a primary one", () => {
     const { bar, rest } = splitNav(WITH_EXTRA);
-    expect(paths(bar)).toEqual(["/scanner", "/quick-scan", "/streaks", "/projections"]);
+    expect(paths(bar)).toEqual(["/scanner", "/streaks", "/quick-scan"]);
     expect(paths(rest)).toContain("/extra");
   });
 });
 
 describe("when a primary destination is not there at all", () => {
   test("the bar is topped up rather than left with a gap", () => {
-    // Signed out there is no /projections. A four-slot bar showing three and a space
-    // reads as broken, not as personalised.
-    const { bar } = splitNav(SIGNED_OUT);
-    expect(bar).toHaveLength(4);
-    expect(paths(bar)).toEqual(["/scanner", "/quick-scan", "/streaks", "/dashboard"]);
+    // A three-slot bar showing two and a space reads as broken, not as personalised.
+    // None of the three primary tools is gated any more, so this needs a list that is
+    // genuinely missing one rather than a signed-out one.
+    const missing = SIGNED_OUT.filter((i) => i.to !== "/quick-scan");
+    const { bar } = splitNav(missing);
+    expect(bar).toHaveLength(3);
+    expect(paths(bar)).toEqual(["/scanner", "/streaks", "/dashboard"]);
   });
 
   test("nothing is lost between the two", () => {

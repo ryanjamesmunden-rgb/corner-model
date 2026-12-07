@@ -6,6 +6,10 @@ import { LayoutDashboard, Radar, Flame, Zap, Star, Sparkles, Receipt, Trophy,
          TrendingUp, Globe, ShieldCheck, Activity, Bell, CalendarDays, Layers, History } from "lucide-react";
 import { LeagueContext } from "@/context/LeagueContext";
 import ExportMenu from "@/components/ExportMenu";
+import NavMenu, { NavIcon } from "@/components/NavMenu";
+import InstallButton from "@/components/InstallButton";
+import AccountMenu from "@/components/AccountMenu";
+import { PRIMARY, TOOLS, YOURS, inTools, inYours, visible } from "@/lib/siteNav";
 import { api } from "@/lib/api";
 import SignIn from "@/components/SignIn";
 import SiteFooter from "@/components/SiteFooter";
@@ -51,52 +55,13 @@ export default function Layout({ children }) {
     localStorage.setItem("leagueId", id);
   };
 
-  const nav = [
-    { to: "/", label: "Fixtures", icon: Globe },
-    { to: "/scanner", label: "Value Finder", icon: Radar },
-    // FIRST AFTER THE VALUE FINDER, because it answers the question that screen
-    // raises: the Value Finder ranks by the model's edge, and this one checks that
-    // edge against what the two sides have actually done at this venue.
-    { to: "/verified", label: "Verified", icon: ShieldCheck },
-    { to: "/quick-scan", label: "Quick Scan", icon: Zap },
-    { to: "/combined", label: "Combined", icon: Layers },
-    { to: "/dashboard", label: "Leagues", icon: LayoutDashboard },
-    { to: "/streaks", label: "Streaks", icon: Flame },
-    // ACCOUNT HOLDERS ONLY, link and all. It is the model's projection for games that
-    // have not been played, which is the product rather than an advert for it — and a nav
-    // item that always leads to a wall teaches people the nav is lying.
-    ...(user ? [{ to: "/projections", label: "Projected", icon: TrendingUp }] : []),
-    { to: "/saved", label: "Saved", icon: Star },
-    // Signed-in only: the page is both lists ranked, and an empty one would be a
-    // nav entry that can only explain why it is empty.
-    ...(user ? [{ to: "/my-teams", label: "My Teams", icon: Bell }] : []),
-    // Signed-in only: the month is drawn around which of YOUR teams play in it, and
-    // signed out there is no "your".
-    ...(user ? [{ to: "/calendar", label: "Calendar", icon: CalendarDays }] : []),
-    // One day's games, both sides, the line and the price. Signed-in only for the same
-    // reason the value board is: the content is live prices.
-    ...(user ? [{ to: "/week-card", label: "Week Card", icon: Layers }] : []),
-    // Played games with their prices still on them, settled. Members only, like the
-    // value board it reviews.
-    ...(user ? [{ to: "/review", label: "Review", icon: History }] : []),
-    // Corner form line chart: favourites, tracked teams, or a whole league, ten a page.
-    { to: "/form", label: "Form", icon: Activity },
-    { to: "/bets", label: "Bets", icon: Receipt },
-    // WAS the one page shown to signed-out visitors, on the reasoning that it argues for
-    // all the others and cannot do that from behind a login. That reasoning still holds;
-    // the trade was made anyway, because the record is a list of the picks this site made
-    // and the picks are the product. Signing in is free, so the ask is small.
-    ...(user ? [{ to: "/results", label: "Results", icon: Trophy }] : []),
-    // SHOWN TO EVERYONE, and it is the only board here that is. The Results page is the
-    // list of picks and sits behind a free account for that reason; this one lists no
-    // pick and names no team — it is how often the model's own stated percentages come
-    // true. That is the answer to "why should I believe any of this", and it is useless
-    // behind a login because the person asking has not signed up yet.
-    { to: "/evidence", label: "Evidence", icon: ShieldCheck },
-    // NO PRICES ENTRY HERE ANY MORE. The bulk paste screen was removed as unused — see
-    // the note on this list's length below. Prices still go in on the fixture page, one
-    // game at a time, which is where a price is read anyway.
-  ];
+  // THREE TOOLS IN THE HEADER, EVERYTHING ELSE FILED. The list that used to live here
+  // carried sixteen entries, which on a laptop is a wall of equally-weighted choices and
+  // on a phone meant twelve of them had no route in at all. siteNav.js holds what moved
+  // where and the one-sentence rule that decides it; this component only draws it.
+  const nav = PRIMARY;
+  const tools = visible(TOOLS, user);
+  const yours = visible(YOURS, user);
 
   // WHICH SCREENS THE LEAGUE ACTUALLY FILTERS. It drove four of them and sat on all
   // eleven, in the widest slot of the header, where on a phone it truncated to
@@ -145,11 +110,15 @@ export default function Layout({ children }) {
                       active ? "bg-secondary text-foreground" : "text-muted-foreground hover:text-foreground hover:bg-white/5"
                     }`}
                   >
-                    <n.icon className="h-4 w-4" />
+                    <NavIcon name={n.icon} className="h-4 w-4" />
                     <span className="hidden sm:inline">{n.label}</span>
                   </button>
                 );
               })}
+              {/* THE OTHER THIRTEEN. Tools everybody shares go here; anything about YOU
+                  is in the account menu on the right. */}
+              <NavMenu items={tools} label="More" active={inTools(location.pathname)}
+                testId="nav-more" />
             </nav>
 
             <div className="ml-auto flex items-center gap-1.5 sm:gap-3">
@@ -170,6 +139,13 @@ export default function Layout({ children }) {
                   Join
                 </button>
               )}
+              {/* INSTALL, where a phone reader will see it. Renders nothing at all
+                  when the site is already installed, was recently declined, or the
+                  browser cannot install — see InstallButton. */}
+              <InstallButton />
+              {/* SIGNED IN: the avatar opens everything about you. SIGNED OUT: this is
+                  null and SignIn keeps the slot. */}
+              <AccountMenu />
               <SignIn />
               {freshness && health && (
                 <div
@@ -275,7 +251,12 @@ export default function Layout({ children }) {
         <SiteFooter className="mb-20 sm:mb-0" />
         {/* Export goes in the sheet rather than the header: it is a thing you do once in
             a while, and it was taking permanent space beside the things you do daily. */}
-        <MobileNav nav={nav} open={moreOpen} setOpen={setMoreOpen} extra={<ExportMenu />} />
+        {/* THE PHONE BAR GETS THE SAME THREE, and the sheet gets everything else —
+            tools and yours together. It used to receive the whole sixteen-entry list and
+            show the first four, which left twelve destinations with no route in on a
+            phone at all. */}
+        <MobileNav nav={[...nav, ...tools, ...yours]} open={moreOpen} setOpen={setMoreOpen}
+          extra={<><InstallButton /><ExportMenu /></>} />
       </div>
     </LeagueContext.Provider>
   );

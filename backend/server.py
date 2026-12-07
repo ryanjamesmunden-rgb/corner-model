@@ -3676,13 +3676,19 @@ def value_pick_day(when: Optional[datetime] = None) -> str:
 def value_pick_market(key: str, home: str, away: str):
     """Map a market key onto the fields settlement.resolve_market grades, or None.
 
-    RETURNS None RATHER THAN A GUESS. The value board is built from build_markets, which
-    emits overs only — `home_over_5.5`, `total_over_9.5`. A key outside that shape is
-    either a price typed against a streak projection's market (`home_under_4`) or
-    something new, and settlement cannot grade a team-corner under from
-    `resolve_market`'s team_corners branch, which forces direction "over". Freezing one
-    anyway would put a bet on the card that can never settle, which is the one failure a
-    ledger must not have.
+    RETURNS None RATHER THAN A GUESS. settlement cannot grade a team-corner under from
+    `resolve_market`'s team_corners branch, which forces direction "over", and
+    parse_market_key does not recognise `both_*` at all. Freezing either anyway would put
+    a bet on the card that can never settle, which is the one failure a ledger must not
+    have.
+
+    WHAT IT NO LONGER MEANS. This used to read "build_markets emits overs only", and that
+    sentence went stale when #374 widened the ladder to `home_under` / `away_under` /
+    `total_under` and `both`. The guard here held — nothing ungradeable was ever frozen —
+    but the Telegram path does not come through here, so those groups reached a message
+    and were printed as the opposite bet while being absent from every settled record.
+    bot_cards.POSTABLE_GROUPS is the matching guard on that side; the test that ties the
+    two together is TestNothingIsPostedThatCannotBeGraded.
     """
     parsed = parse_market_key(key)
     if parsed is None:

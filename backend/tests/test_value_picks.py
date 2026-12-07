@@ -25,6 +25,7 @@ os.environ.setdefault("MONGO_URL", "mongodb://localhost:27017")
 os.environ.setdefault("DB_NAME", "test_corner_model")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import bot_cards  # noqa: E402
 import server  # noqa: E402
 import settlement  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
@@ -407,3 +408,76 @@ class TestABetYouBackedYourselfReachesTheCard:
         out = share(db, monkeypatch)
         assert len(out["cards"][0]["rows"]) == 1
         assert out["cards"][0]["rows"][0]["odds"] is None
+
+
+class TestNothingIsPostedThatCannotBeGraded:
+    """Everything posting_rungs emits must be freezable, and say which bet it is.
+
+    THE BUG THIS PINS. Widening the ladder (#374) added `home_under` / `away_under` /
+    `total_under` and `both` to build_markets. posting_rungs grouped by whatever `group`
+    it was handed, so those competed for a side's slot — and because unders beat overs on
+    EV whenever the model's lambda sits under the book's, they usually won.
+
+    Two things then went wrong at once. value_angles names anything that is not
+    home/away/total "Match total" and renders every rung as "N+", so `total_under_7` was
+    published as "Match total 7+" — the opposite bet. And value_pick_market refuses every
+    non-over key, so the claim could never be frozen: it went out, and was then missing
+    from the results board for ever.
+
+    Seven of the ten angles in the free-channel preview on 2026-12-07 were unders written
+    as overs. These tests are the pair of locks: the posting rule drops the group, and the
+    mapping that the ledger actually uses is what decides which groups those are.
+    """
+
+    @staticmethod
+    def _rung(group, line, odds, ev):
+        return {"key": f"{group}_{'under' if group.endswith('_under') else 'over'}_{line}",
+                "group": group, "line": line, "book_odds": odds, "ev": ev,
+                "fair_odds": 1.40, "prob": 70.0}
+
+    def test_an_under_never_reaches_a_post_however_big_its_edge(self):
+        # The real Iraklis ladder: every over negative, every under hugely positive.
+        rungs = [self._rung("home", 2.5, 1.27, -45.2),
+                 self._rung("home", 3.5, 1.73, -58.1),
+                 self._rung("home_under", 2.5, 3.21, 82.5),
+                 self._rung("total_under", 6.5, 2.80, 79.7),
+                 self._rung("both", 3.5, 2.50, 40.0)]
+        picks = bot_cards.posting_rungs(rungs, min_ev=5.0)
+        assert [p["group"] for p in picks] == [], (
+            "an ungradeable group cleared the posting rule: "
+            f"{[p['group'] for p in picks]}")
+
+    def test_an_under_does_not_take_the_slot_its_own_over_would_have_used(self):
+        # Dropping the group AFTER the per-side pick would let the under win the slot and
+        # then be discarded, posting nothing where a sound over was available.
+        rungs = [self._rung("total", 8.5, 1.84, 12.0),
+                 self._rung("total_under", 6.5, 2.80, 79.7)]
+        picks = bot_cards.posting_rungs(rungs, min_ev=5.0)
+        assert [(p["group"], p["line"]) for p in picks] == [("total", 8.5)]
+
+    def test_every_group_that_can_be_posted_can_also_be_frozen(self):
+        # The invariant, stated against the two functions themselves rather than a list
+        # copied from either: if the ledger cannot write it down, it cannot be posted.
+        for group in bot_cards.POSTABLE_GROUPS:
+            direction = "under" if group.endswith("_under") else "over"
+            key = f"{group}_{direction}_4.5"
+            mapped = server.value_pick_market(key, "Home FC", "Away FC")
+            assert mapped is not None, f"{group} is postable but cannot be frozen"
+            # And it has to survive the grader, not just the mapping.
+            graded, err = settlement.grade_pick(mapped, 6, 3)
+            assert err is None, f"{group} maps to something settlement rejects: {err}"
+            assert graded in (settlement.WON, settlement.LOST, settlement.VOID)
+
+    def test_a_posted_total_is_named_as_a_total_and_a_team_as_the_team(self):
+        rows = bot_cards.value_rows([{
+            "status": "ok", "fixture_id": "f1", "home_name": "Crawley Town",
+            "away_name": "Newport County", "date": "2026-12-12T15:00:00+00:00",
+            "odds_source": "api",
+            "ladder": [self._rung("home", 4.5, 1.90, 20.0),
+                       self._rung("total", 9.5, 1.95, 15.0),
+                       self._rung("total_under", 7.5, 3.75, 63.1)],
+        }], min_ev=5.0)
+        subjects = {r["subject"] for r in rows if r.get("ev") is not None}
+        assert subjects == {"Crawley Town", "Match total"}
+        # The under's line must appear nowhere: 8+ was what it used to be published as.
+        assert all(r["line"] != 8 for r in rows)

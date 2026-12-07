@@ -845,3 +845,77 @@ def test_nothing_older_than_the_ceiling_is_ever_usable(monkeypatch):
         for kick in (-10, 0, 1, 12, 48, 120, 1000):
             assert odds_feed.price_is_stale(iso(-age), iso(kick)) is True, \
                 f"age {age}h with kickoff in {kick}h was accepted"
+
+
+# --- a typed price is not a licence to invent an edge -------------------------------
+#
+# JONG AZ v FC OSS, typed 27 November and still setting the ladder on 7 December. Sixteen
+# of its twenty-four rungs sat above every live quote, the worst at 4.50 against an
+# available 3.30, and the board published +83.2% EV on it. Two other rungs' entire edge
+# was the typed figure: priced at the real market they were -4.7% and -9.5%.
+#
+# Both halves are needed. Capping alone leaves a ten-day-old price setting rungs the feed
+# does not quote; ageing alone leaves a fresh typed price above the market unchallenged.
+
+class TestATypedPriceNeverBeatsTheMarket:
+    def test_a_typed_price_above_every_quote_is_capped_to_the_quote(self):
+        merged = odds_feed.merge_prices({"total_over_13.5": 4.50},
+                                        {"total_over_13.5": 3.30})
+        row = merged["total_over_13.5"]
+        assert row["price"] == 3.30
+        assert row["typed_price"] == 4.50
+        assert row["above_market"] is True
+
+    def test_the_capped_price_is_attributed_to_the_feed_so_the_book_can_be_named(self):
+        # feed_book_names only names a book when the source is the feed's, and gives the
+        # reason: attributing a typed number to a book that never quoted it is a false
+        # provenance. A capped price IS that book's number, so it carries their label.
+        merged = odds_feed.merge_prices({"total_over_13.5": 4.50},
+                                        {"total_over_13.5": 3.30})
+        assert merged["total_over_13.5"]["source"] == odds_feed.SOURCE
+        named = server.feed_book_names({"total_over_13.5": "1xBet"},
+                                       {"total_over_13.5": merged["total_over_13.5"]["source"]})
+        assert named == {"total_over_13.5": "1xBet"}
+
+    def test_a_typed_price_at_or_below_the_market_still_wins(self):
+        # The original rule, and it stays: the human saw the market and took a view.
+        merged = odds_feed.merge_prices({"total_over_9.5": 1.80}, {"total_over_9.5": 1.95})
+        row = merged["total_over_9.5"]
+        assert row["price"] == 1.80 and row["source"] == "manual"
+        assert row["feed_better"] is True and row["feed_price"] == 1.95
+        assert "above_market" not in row
+
+    def test_a_rung_the_feed_does_not_quote_is_left_exactly_as_typed(self):
+        merged = odds_feed.merge_prices({"home_over_8.5": 9.00}, {"total_over_9.5": 1.95})
+        assert merged["home_over_8.5"] == {"price": 9.00, "source": "manual"}
+
+
+class TestATypedPriceAgesLikeAnyOther:
+    def test_a_ten_day_old_typed_price_is_dropped_near_kick_off(self):
+        # Three hours out, allowed_age_hours gives twelve; the price is 240 hours old.
+        stale = {"fixture_id": "f", "odds": {"total_over_9.5": 4.50},
+                 "updated_at": iso(-240)}
+        assert server._merge_one(stale, {"kickoff": iso(3)}) == {}
+
+    def test_but_a_price_typed_this_morning_stands(self):
+        fresh = {"fixture_id": "f", "odds": {"total_over_9.5": 4.50},
+                 "updated_at": iso(-7)}
+        merged = server._merge_one(fresh, {"kickoff": iso(3)})
+        assert merged["total_over_9.5"]["price"] == 4.50
+
+    def test_an_aged_out_typed_price_falls_back_to_the_feed_not_to_nothing(self):
+        stale = {"fixture_id": "f", "odds": {"total_over_9.5": 4.50},
+                 "updated_at": iso(-240)}
+        feed = {"kickoff": iso(3), "fetched_at": iso(-1),
+                "odds": {"total_over_9.5": 3.30}}
+        merged = server._merge_one(stale, feed)
+        assert merged["total_over_9.5"]["price"] == 3.30
+        assert merged["total_over_9.5"]["source"] == odds_feed.SOURCE
+
+    def test_a_price_from_before_timestamps_existed_is_not_treated_as_stale(self):
+        # THE REGRESSION THE FIRST ATTEMPT CAUSED. db.odds predates `updated_at`, so
+        # reading a missing clock as "stale" deleted every legacy typed price and took the
+        # value board to zero rows. A price that cannot be aged is left to the reader.
+        legacy = {"fixture_id": "f", "odds": {"total_over_9.5": 1.80}}
+        merged = server._merge_one(legacy, {"kickoff": iso(3)})
+        assert merged["total_over_9.5"]["price"] == 1.80

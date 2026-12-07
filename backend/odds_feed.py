@@ -407,10 +407,33 @@ def clv_percent(taken, closing) -> Optional[float]:
 def merge_prices(manual: Dict[str, float], feed: Dict[str, float]) -> Dict[str, dict]:
     """Prices for one fixture, each labelled with where it came from.
 
-    MANUAL ALWAYS WINS. A human typing a price has seen the market and chosen that
-    number; a feed price is the best of whatever was quoted when the fetch ran. Where
-    both exist the human's stands and the feed's is kept beside it, so a board can show
-    that a better price is available elsewhere without silently switching to it."""
+    MANUAL WINS, BUT NEVER ABOVE THE MARKET. A human typing a price has seen the market
+    and chosen that number, so where the typed price is at or below the best quote it
+    stands and the feed's is kept beside it — a board can then show that a better price
+    exists elsewhere without silently switching to it.
+
+    A TYPED PRICE ABOVE EVERY QUOTE IS CAPPED TO THE BEST QUOTE, and this is the half that
+    had to change. "Manual always wins" was unconditional, so a number nobody was offering
+    set the price the whole model measured against. Jong AZ v FC OSS was typed on 27
+    November and read on 7 December: sixteen of its twenty-four rungs sat above every live
+    quote, the worst at 4.50 against an available 3.30. The ladder published +83.2% EV on
+    that rung, and on two others the edge was entirely an artefact of the typed figure —
+    priced at the real market they came out at -4.7% and -9.5%.
+
+    An edge that exists only at a price nobody offers is not an edge, it is a typo with a
+    percentage next to it. So the price becomes what a reader can actually get, and
+    `typed_price` keeps what was entered.
+
+    THE CAPPED PRICE IS THE FEED'S, SO IT IS LABELLED AS THE FEED'S. feed_book_names
+    refuses to name a bookmaker for a typed price and gives the reason: attributing a
+    number a person typed to a book that never quoted it is "a false provenance, which is
+    worse than none at all because it reads as checkable". The same argument runs the
+    other way here — this number IS that book's, so `source` says so and the reader gets
+    the name they can check it against.
+
+    A rung the feed does not quote at all is left exactly as typed. There is nothing to
+    compare it with, and dropping it would throw away the only price anyone has.
+    """
     out: Dict[str, dict] = {}
     for k, v in (feed or {}).items():
         p = _price(v)
@@ -421,6 +444,10 @@ def merge_prices(manual: Dict[str, float], feed: Dict[str, float]) -> Dict[str, 
         if p is None:
             continue
         alt = out.get(k, {}).get("price")
+        if alt is not None and p > alt:
+            out[k] = {"price": alt, "source": SOURCE, "typed_price": p,
+                      "above_market": True, "feed_price": alt, "feed_better": False}
+            continue
         out[k] = {"price": p, "source": "manual"}
         if alt is not None:
             out[k]["feed_price"] = alt

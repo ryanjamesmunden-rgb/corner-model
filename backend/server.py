@@ -6334,14 +6334,65 @@ def _merge_one(manual: Optional[dict], feed: Optional[dict]) -> Dict[str, dict]:
     """One fixture's two documents -> per-key prices, each labelled with its source.
 
     The staleness rule lives here rather than in merge_prices because it is about the
-    DOCUMENT's clock, not the price: a fetched number older than a sync cycle has had team
-    news happen underneath it, while a hand-typed one is left alone at any age because
-    somebody chose to put it there and nothing here knows better."""
+    DOCUMENT's clock, not the price: a number older than a sync cycle has had team news
+    happen underneath it.
+
+    IT APPLIES TO BOTH DOCUMENTS NOW. This used to read "a hand-typed one is left alone at
+    any age because somebody chose to put it there and nothing here knows better", and
+    that reasoning does not survive its own first sentence: team news happens underneath a
+    typed price exactly as it does underneath a fetched one, and the typing was a choice
+    made against the market as it stood that day, not this one.
+
+    Jong AZ v FC OSS was priced by hand on 27 November and still setting the ladder on 7
+    December — ten days, through a round of fixtures, with the typed numbers sitting above
+    every live quote. odds_feed.allowed_age_hours already scales the tolerance with the
+    distance to kick-off, which is the rule this wants: three hours before kick-off it
+    allows twelve hours and refuses that price, while the four fixtures priced by hand
+    earlier the same day are three to seven hours old and stand.
+
+    So there is one clock rule and both documents are held to it. Aged out, the typed odds
+    fall back to the feed rather than to nothing, which is the whole reason the feed is
+    fetched for fixtures that already have a price.
+    """
     feed_odds = (feed or {}).get("odds") or {}
-    if feed_odds and _feed_is_stale((feed or {}).get("fetched_at"),
-                                    (feed or {}).get("kickoff")):
+    # The kick-off is carried on the feed document, so a fixture with no feed has no
+    # distance to measure against and both halves fall back to the twelve-hour floor —
+    # deliberately the conservative end, as allowed_age_hours says of an unknown distance.
+    kickoff = (feed or {}).get("kickoff") or (manual or {}).get("kickoff")
+    if feed_odds and _feed_is_stale((feed or {}).get("fetched_at"), kickoff):
         feed_odds = {}
-    return odds_feed.merge_prices((manual or {}).get("odds"), feed_odds)
+    manual_odds = (manual or {}).get("odds") or {}
+    if manual_odds and _typed_is_stale((manual or {}).get("updated_at"), kickoff):
+        manual_odds = {}
+    return odds_feed.merge_prices(manual_odds, feed_odds)
+
+
+def _typed_is_stale(updated_at, kickoff=None) -> bool:
+    """True when a HAND-TYPED price is old enough that team news has happened under it.
+
+    THE SAME CLOCK RULE AS THE FEED, WITH ONE ASYMMETRY: no timestamp is not stale here,
+    where for a fetched price it is.
+
+    That is not a softening, it is the difference between the two stores. odds_feed writes
+    `fetched_at` on every write, so a feed document without one is malformed and refusing
+    it costs nothing. db.odds predates `updated_at` entirely — the test suite still calls
+    those documents "a price from before timestamps existed" — so treating a missing clock
+    as stale deletes every price typed before the field was added.
+
+    Which is what the first version of this did, and two tests caught it: the value board
+    went to zero rows. They were right to. That board's stated invariant is "six prices
+    in, six rows out — whatever is wrong with them", because it returns everything it
+    looked at labelled with WHY, so a screen can explain an absence instead of a fixture
+    silently not being there.
+
+    And nothing is lost by the narrower rule. The case this exists for — Jong AZ, typed on
+    27 November and read on 7 December — has a timestamp. A price that can be shown to be
+    too old is refused; one whose age cannot be known is left to the reader, as it always
+    was.
+    """
+    if not updated_at:
+        return False
+    return _feed_is_stale(updated_at, kickoff)
 
 
 def _feed_is_stale(fetched_at, kickoff=None) -> bool:
@@ -7860,9 +7911,12 @@ async def _merged_prices(manual_docs: Dict[str, dict]) -> Dict[str, dict]:
     which is not the same question as "where did the price on the market I am about to
     back come from". A fixture can now hold both kinds at once.
 
-    A STALE FETCHED PRICE IS DROPPED, NOT SHOWN. An edge measured against a price that was
-    available yesterday is not an edge; a hand-typed price is left alone because a person
-    chose to put it there and nothing here knows better.
+    A STALE PRICE IS DROPPED, NOT SHOWN, WHOEVER PUT IT THERE. An edge measured against a
+    price that was available yesterday is not an edge. This used to add "a hand-typed
+    price is left alone because a person chose to put it there and nothing here knows
+    better", which was wrong in the way that matters: the choice was made against the
+    market of the day it was typed. _merge_one carries the reasoning and the case that
+    disproved it.
     """
     # ONLY THE WINDOW IN WHICH A PRICE CAN STILL BE VALID, and this is lossless rather
     # than a trim. allowed_age_hours caps at PRICE_MAX_AGE_HOURS, so price_is_stale
@@ -7890,7 +7944,16 @@ async def _merged_prices(manual_docs: Dict[str, dict]) -> Dict[str, dict]:
     out: Dict[str, dict] = {}
     for fid in set(manual_docs) | set(feed):
         m, f = manual_docs.get(fid) or {}, feed.get(fid) or {}
-        merged = odds_feed.merge_prices(m.get("odds"), f.get("odds"))
+        # THROUGH _merge_one, NOT merge_prices DIRECTLY, so the typed-price clock rule
+        # applies to the boards and not only to the fixture page. This called
+        # merge_prices itself, which is how a hand-typed price ten days old went on
+        # setting the value board's ladder while the fixture page was being fixed. The
+        # note above says it in general terms — "written out twice and that is how the
+        # Value page and the fixture page end up disagreeing about whether a price still
+        # counts" — and this was the second copy.
+        #
+        # The feed half is already filtered above; re-testing it here is idempotent.
+        merged = _merge_one(m, f)
         if not merged:
             continue
         sources = {k: v["source"] for k, v in merged.items()}

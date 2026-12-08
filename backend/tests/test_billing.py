@@ -457,3 +457,166 @@ class TestWeeklyGetsNoTrial:
         monkeypatch.setattr(billing, "TRIAL_DAYS", 7)
         assert billing.trial_days_for({"user_id": "u5"}, prior_subscription=False,
                                       plan="anual") == 7
+
+
+class TestTheBandsAndTheTier:
+    """Six bands across two tiers, and the rules that keep existing subscribers whole.
+
+    THE SHAPE OF THE CHANGE. Membership was one boolean and two hardcoded plans. It is now
+    a catalogue of bands, each naming the environment variable that carries its Stripe
+    price and the tier it buys. What matters is not that the catalogue works but that
+    everything which existed before it still does: an account that predates premium must
+    read as standard, a band with no price must not appear, and nobody's price moves.
+    """
+
+    def _only(self, monkeypatch, **prices):
+        """Configure exactly the named bands and clear every other."""
+        for plan, row in billing.PLANS.items():
+            monkeypatch.setattr(billing, row["env"], prices.get(plan, ""))
+
+    # --- nothing that existed before changes ------------------------------------------
+
+    def test_an_account_with_no_tier_is_standard_not_premium(self):
+        # Every account written before premium existed. The default has to be the
+        # permissive one in the sense that matters: they keep what they had.
+        assert billing.tier_for(None) == billing.TIER_STANDARD
+        assert billing.tier_for("") == billing.TIER_STANDARD
+        assert billing.tier_for("monthly") == billing.TIER_STANDARD
+        assert billing.tier_for("weekly") == billing.TIER_STANDARD
+
+    def test_an_unknown_plan_is_standard_rather_than_an_error(self):
+        # price_for already refuses to raise on a plan from a query string; the tier
+        # lookup must be no stricter, or a typo in a URL becomes a locked screen.
+        assert billing.tier_for("anual") == billing.TIER_STANDARD
+        assert billing.tier_for("gold") == billing.TIER_STANDARD
+
+    def test_a_band_with_no_price_configured_is_not_offered(self, monkeypatch):
+        self._only(monkeypatch, monthly="price_monthly123456")
+        assert billing.available_plans() == ["monthly"]
+        assert billing.available_tiers() == [billing.TIER_STANDARD]
+
+    def test_monthly_still_comes_before_weekly(self, monkeypatch):
+        # The rule the two-plan version pinned, unchanged by the new bands.
+        self._only(monkeypatch, monthly="price_monthly123456", weekly="price_weekly1234567")
+        assert billing.available_plans() == ["monthly", "weekly"]
+
+    # --- the ladder --------------------------------------------------------------------
+
+    def test_the_bands_read_cheapest_per_month_first(self, monkeypatch):
+        self._only(monkeypatch, annual="price_a1234567890", quarterly="price_q1234567890",
+                   monthly="price_monthly123456", weekly="price_weekly1234567")
+        assert billing.available_plans() == ["annual", "quarterly", "monthly", "weekly"]
+
+    def test_premium_bands_are_listed_separately_from_standard(self, monkeypatch):
+        self._only(monkeypatch, monthly="price_monthly123456",
+                   premium="price_p1234567890", premium_annual="price_pa123456789")
+        assert billing.available_plans(billing.TIER_STANDARD) == ["monthly"]
+        assert billing.available_plans(billing.TIER_PREMIUM) == ["premium_annual", "premium"]
+        assert billing.available_tiers() == [billing.TIER_STANDARD, billing.TIER_PREMIUM]
+
+    def test_no_premium_price_means_no_premium_column(self, monkeypatch):
+        self._only(monkeypatch, monthly="price_monthly123456")
+        assert billing.available_plans(billing.TIER_PREMIUM) == []
+        assert billing.TIER_PREMIUM not in billing.available_tiers()
+
+    def test_each_band_resolves_to_its_own_price(self, monkeypatch):
+        self._only(monkeypatch, annual="price_a1234567890", premium="price_p1234567890",
+                   monthly="price_monthly123456")
+        assert billing.price_for("annual") == "price_a1234567890"
+        assert billing.price_for("premium") == "price_p1234567890"
+        assert billing.price_for("monthly") == "price_monthly123456"
+
+    def test_an_unknown_plan_still_falls_back_to_monthly(self, monkeypatch):
+        self._only(monkeypatch, monthly="price_monthly123456")
+        assert billing.price_for("anual") == "price_monthly123456"
+
+    # --- trials ------------------------------------------------------------------------
+
+    def test_no_free_week_in_front_of_a_prepaid_band(self, monkeypatch):
+        # A seven-day trial on a weekly plan is the whole first billing period — the
+        # original reason weekly was excluded. Quarterly and annual are prepaid in the
+        # same sense: the trial exists to convert the undecided.
+        monkeypatch.setattr(billing, "TRIAL_DAYS", 7)
+        for plan in ("weekly", "quarterly", "annual", "premium_annual"):
+            assert billing.trial_days_for({}, prior_subscription=False, plan=plan) == 0
+
+    def test_but_the_monthly_bands_keep_it(self, monkeypatch):
+        monkeypatch.setattr(billing, "TRIAL_DAYS", 7)
+        for plan in ("monthly", "premium"):
+            assert billing.trial_days_for({}, prior_subscription=False, plan=plan) == 7
+
+    def test_a_returning_subscriber_gets_no_trial_on_any_band(self, monkeypatch):
+        monkeypatch.setattr(billing, "TRIAL_DAYS", 7)
+        for plan in billing.PLANS:
+            assert billing.trial_days_for({}, prior_subscription=True, plan=plan) == 0
+
+
+class TestTheTierFollowsTheSubscription:
+    """What a live subscription grants, and what a dead one takes back.
+
+    THE RULE THIS PROTECTS is the one the module is built around: granting is safe in a
+    way revoking is not. A premium flag must not outlive the subscription that paid for
+    it, and an account whose subscription says nothing about a plan must not be demoted
+    out of something it never had — every pre-premium subscriber is in that position.
+    """
+
+    @staticmethod
+    def _sub(status, plan=None, sub_id="sub_1", user_id="u1"):
+        s = sub(status, user_id=user_id)
+        s["id"] = sub_id
+        if plan is not None:
+            s["metadata"]["plan"] = plan
+        return s
+
+    def test_a_premium_subscription_grants_the_premium_tier(self):
+        rows = [{"user_id": "u1", "member": False}]
+        run(billing.apply_subscription(FakeDb(rows), self._sub("active", "premium")))
+        assert rows[0]["member"] is True
+        assert rows[0]["tier"] == billing.TIER_PREMIUM
+
+    def test_a_standard_subscription_grants_the_standard_tier(self):
+        rows = [{"user_id": "u1", "member": False}]
+        run(billing.apply_subscription(FakeDb(rows), self._sub("active", "annual")))
+        assert rows[0]["tier"] == billing.TIER_STANDARD
+
+    def test_a_subscription_from_before_premium_existed_reads_as_standard(self):
+        # No `plan` in metadata at all — every subscription taken out before the bands.
+        # It must grant membership exactly as it always did, at standard.
+        rows = [{"user_id": "u1", "member": False}]
+        run(billing.apply_subscription(FakeDb(rows), self._sub("active")))
+        assert rows[0]["member"] is True
+        assert rows[0]["tier"] == billing.TIER_STANDARD
+
+    def test_a_lapsed_premium_subscription_does_not_leave_the_tier_behind(self, monkeypatch):
+        # The failure: they cancel, a comp later grants membership, and the stale premium
+        # flag silently hands them the band nobody gave them.
+        #
+        # active_subscriptions IS STUBBED RATHER THAN LEFT TO STRIPE. The revocation path
+        # asks Stripe whether this customer holds another live subscription, and when it
+        # cannot get an answer it deliberately does NOT revoke — "access left as it was,
+        # pending reconcile". So the outcome here depends on whether a Stripe key happens
+        # to be configured in the process, which under `--dist loadscope` depends on what
+        # else ran on the worker. Returning an empty list says "asked, none found", which
+        # is the case this test is about.
+        monkeypatch.setattr(billing, "active_subscriptions", lambda *a, **k: [])
+        rows = [{"user_id": "u1", "member": True, "member_source": "stripe",
+                 "tier": billing.TIER_PREMIUM}]
+        run(billing.apply_subscription(FakeDb(rows), self._sub("canceled", "premium")))
+        assert rows[0]["member"] is False
+        assert rows[0]["tier"] == billing.TIER_STANDARD
+
+    def test_a_comp_keeps_its_access_and_is_not_demoted_by_a_stripe_event(self):
+        # member_source is not "stripe", so the revocation rule leaves them alone — and
+        # the tier must be left alone with it rather than written to standard on the way
+        # past, which would be a change made by an event that is not about them.
+        rows = [{"user_id": "u1", "member": True, "member_source": "code",
+                 "tier": billing.TIER_PREMIUM}]
+        run(billing.apply_subscription(FakeDb(rows), self._sub("canceled", "premium")))
+        assert rows[0]["member"] is True
+        assert rows[0]["tier"] == billing.TIER_PREMIUM
+
+    def test_a_grandfathered_member_keeps_access_when_a_subscription_ends(self):
+        rows = [{"user_id": "u1", "member": True, "member_source": "stripe",
+                 "grandfathered": True}]
+        run(billing.apply_subscription(FakeDb(rows), self._sub("canceled", "premium")))
+        assert rows[0]["member"] is True

@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef } from "react";
 import { api, getToken, setToken } from "@/lib/api";
+import { buttonOptions } from "@/lib/signInButton";
 
 // Who is signed in, and the Google button that gets them there.
 //
@@ -139,7 +140,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   /** Draw Google's button into `el`. No-op until the client id has arrived. */
-  const renderButton = useCallback(async (el) => {
+  const renderButton = useCallback(async (el, { labelled = false } = {}) => {
     if (!el || !clientId) return;
     try {
       const google = await loadGsi();
@@ -148,18 +149,15 @@ export function AuthProvider({ children }) {
         initialised.current = true;
       }
       el.innerHTML = "";
-      google.accounts.id.renderButton(el, {
-        theme: "filled_black", size: "medium", shape: "pill",
-        // "Continue with Google" rather than "Sign in with": first sign-in CREATES the
-        // account (see /auth/google), so most people clicking this have no account yet
-        // and "sign in" reads as something they are not eligible for. "Continue" is
-        // true for both, which is why it is the standard wording for a combined button.
-        //
-        // On a phone the worded button eats most of a narrow header. The G on its own is
-        // universally understood, and the header is not where sign-in gets explained.
-        ...(window.matchMedia("(max-width: 639px)").matches
-          ? { type: "icon" } : { text: "continue_with" }),
-      });
+      // THE VARIANT IS CHOSEN IN lib/signInButton, WHICH HAS THE REASONING AND THE TESTS.
+      // The short version: the icon-only treatment is for the header, the caller says
+      // whether it is one, and the viewport no longer decides on behalf of a page it
+      // knows nothing about.
+      google.accounts.id.renderButton(el, buttonOptions({
+        labelled,
+        narrow: window.matchMedia("(max-width: 639px)").matches,
+        width: el.clientWidth,
+      }));
     } catch { /* script blocked; the sign-in button simply does not appear */ }
   }, [clientId, onCredential]);
 

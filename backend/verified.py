@@ -96,17 +96,32 @@ def venue_games(matches: List[dict], is_home: bool) -> List[dict]:
             if bool(m.get("home")) is bool(is_home)]
 
 
-def record_at(games: List[dict], line, key: str = "won") -> Optional[Dict]:
-    """How often these games reached `line` on `key`, or None when there are too few."""
+def record_at(games: List[dict], line, key: str = "won",
+              direction: str = "over") -> Optional[Dict]:
+    """How often these games settled `line` on `key`, or None when there are too few.
+
+    DIRECTION, BECAUSE AN UNDER IS A CLAIM TOO. This counted `v >= ln` and nothing else,
+    which made the whole record check an overs-only instrument: build_markets has priced
+    `home_under`, `away_under` and `total_under` on every fixture since the ladder was
+    widened, and not one of them could be strike-rate tested. On one board 180 under
+    rungs cleared the EV floor with no way to ask how often either side had actually done
+    it.
+
+    The line is the same integer either way and only the comparison flips. An over at 5
+    is `v >= 5`; the under beside it is `v < 5`, so the two are exact complements and
+    their percentages sum to 100 on the same games. That is the property worth having:
+    a reader can see both halves of a market and know the pair is consistent.
+    """
     ln = _num(line)
     if ln is None:
         return None
+    hit = (lambda v: v < ln) if direction == "under" else (lambda v: v >= ln)
     vals = [_num(m.get(key)) for m in (games or [])]
     vals = [v for v in vals if v is not None]
     if len(vals) < MIN_GAMES:
-        return {"hits": sum(1 for v in vals if v >= ln), "games": len(vals),
+        return {"hits": sum(1 for v in vals if hit(v)), "games": len(vals),
                 "pct": None, "thin": True}
-    hits = sum(1 for v in vals if v >= ln)
+    hits = sum(1 for v in vals if hit(v))
     return {"hits": hits, "games": len(vals),
             "pct": round(hits / len(vals) * 100, 1), "thin": False}
 
@@ -155,22 +170,29 @@ def check(rung: dict, team_games: List[dict], opp_games: List[dict]) -> dict:
     the only two populations that bear on it.
     """
     subject = rung.get("subject")
+    # OVER UNLESS THE RUNG SAYS OTHERWISE, so every caller that predates unders keeps the
+    # behaviour it had.
+    direction = (rung.get("direction") or "over").lower()
     line, price = rung.get("line"), _num(rung.get("price") or rung.get("book_odds"))
     be = break_even(price)
     if subject == "match":
-        a = record_at(team_games, line, "total")
-        b = record_at(opp_games, line, "total")
+        a = record_at(team_games, line, "total", direction)
+        b = record_at(opp_games, line, "total", direction)
         labels = ("home totals", "away totals")
     elif subject == "opponent":
         # The bet is on the OTHER side's corners: their record for, this side's record
         # of conceding them.
-        a = record_at(opp_games, line, "won")
-        b = record_at(team_games, line, "conceded")
+        a = record_at(opp_games, line, "won", direction)
+        b = record_at(team_games, line, "conceded", direction)
         labels = ("their record", "conceded")
     else:
-        a = record_at(team_games, line, "won")
-        b = record_at(opp_games, line, "conceded")
+        a = record_at(team_games, line, "won", direction)
+        b = record_at(opp_games, line, "conceded", direction)
         labels = ("own record", "opponent concedes")
+    # BOTH ENDS STILL HAVE TO CLEAR, AND ON AN UNDER THEY MEAN THE OPPOSITE THING: the
+    # attacking side's record of NOT reaching the line, and the defence's record of not
+    # conceding it. The labels are unchanged because they name the population, not the
+    # direction — "own record" reads correctly either way once the line says "under".
 
     pcts = [x["pct"] for x in (a, b) if x and x["pct"] is not None]
     # THE WEAKER END IS THE VERDICT. A rung whose attacking side clears comfortably and

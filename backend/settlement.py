@@ -110,7 +110,14 @@ def resolve_market(pick: Dict[str, Any], team_corners: int, opp_corners: int
 
     if market == "team_corners":
         # Stored as "X+" (e.g. 6 means 6 or more), which is Over (X - 0.5).
-        return float(team_corners), line - 0.5, "over"
+        #
+        # DIRECTION IS HONOURED NOW. This returned "over" unconditionally, which is why
+        # server.value_pick_market refused to freeze a team under at all: the grader
+        # would have settled it as its own opposite, turning every loser into a winner on
+        # the record. The line conversion is the same either way — a claim written down
+        # as 5 is the 4.5 handle — so an under at 5 grades as `total < 4.5`, i.e. four or
+        # fewer, which is what "under 5 corners" means to the person who backed it.
+        return float(team_corners), line - 0.5, direction
     if market in ("match_total", "asian_total", "total_corners"):
         return float(total), line, direction
     if market in ("asian_handicap", "corner_handicap"):

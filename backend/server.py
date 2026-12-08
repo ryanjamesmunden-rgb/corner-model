@@ -3706,35 +3706,35 @@ def value_pick_day(when: Optional[datetime] = None) -> str:
 def value_pick_market(key: str, home: str, away: str):
     """Map a market key onto the fields settlement.resolve_market grades, or None.
 
-    RETURNS None RATHER THAN A GUESS. settlement cannot grade a team-corner under from
-    `resolve_market`'s team_corners branch, which forces direction "over", and
-    parse_market_key does not recognise `both_*` at all. Freezing either anyway would put
-    a bet on the card that can never settle, which is the one failure a ledger must not
-    have.
+    RETURNS None RATHER THAN A GUESS. parse_market_key does not recognise `both_*` at
+    all, so a both-teams rung still cannot be written down: nothing grades "both sides
+    reached N" and freezing one would put a bet on the card that can never settle, which
+    is the one failure a ledger must not have.
 
-    WHAT IT NO LONGER MEANS. This used to read "build_markets emits overs only", and that
-    sentence went stale when #374 widened the ladder to `home_under` / `away_under` /
-    `total_under` and `both`. The guard here held — nothing ungradeable was ever frozen —
-    but the Telegram path does not come through here, so those groups reached a message
-    and were printed as the opposite bet while being absent from every settled record.
-    bot_cards.POSTABLE_GROUPS is the matching guard on that side; the test that ties the
-    two together is TestNothingIsPostedThatCannotBeGraded.
+    UNDERS ARE ACCEPTED NOW, AND THAT IS A REAL CHANGE. This refused every direction but
+    "over", because resolve_market's team_corners branch forced "over" and would have
+    settled a team under as its own opposite — every loser recorded as a winner. That
+    branch honours the claim's direction now, and asian_total always did, so both halves
+    of a total or team market can be frozen and settled.
+
+    What that unlocks is the strike-rate test: verified.record_at counts in the claim's
+    own direction too, so an under can be checked against both sides' records exactly as
+    an over is. Before this, build_markets priced unders that nothing could grade and
+    nothing could evaluate — on one board, 180 of them cleared the EV floor.
     """
     parsed = parse_market_key(key)
     if parsed is None:
         return None
     group, direction, line = parsed
-    if direction != "over":
-        return None
     if group == "total":
         # Graded against the match total at the line as typed, so a whole line can push.
         # `team` still names a side because settlement resolves which side's corners are
         # "team" from it; for a total the two sides sum either way round.
-        return {"market": "asian_total", "line": line, "direction": "over",
+        return {"market": "asian_total", "line": line, "direction": direction,
                 "team": home, "venue": "home", "subject": "match"}
     # Stored as "X+" because that is what resolve_market's team_corners branch expects:
-    # it grades `line - 0.5` as an over, so 5.5 has to be written down as 6.
-    return {"market": "team_corners", "line": line + 0.5, "direction": "over",
+    # it grades `line - 0.5` in the claim's own direction, so 5.5 is written down as 6.
+    return {"market": "team_corners", "line": line + 0.5, "direction": direction,
             "team": home if group == "home" else away,
             "venue": group, "subject": "team"}
 
@@ -8144,16 +8144,30 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
             if ev is None or book is None or ev < min_ev:
                 continue
             group = m.get("group")
-            if group in ("home", "away"):
-                subject = "team" if group == "home" else "opponent"
+            # THE UNDER IS THE SAME CLAIM FROM THE OTHER END, so it is checked against
+            # the same two populations with the comparison flipped — see record_at.
+            # `both` is still skipped: nothing can grade "both sides reached N", so there
+            # is no record to check it against and no way to settle it afterwards.
+            base = group[:-6] if (group or "").endswith("_under") else group
+            direction = "under" if (group or "").endswith("_under") else "over"
+            if base in ("home", "away"):
+                subject = "team" if base == "home" else "opponent"
                 a, b = (hg, ag)
-            elif group == "total":
+            elif base == "total":
                 subject, a, b = "match", hg, ag
             else:
-                continue            # unders and both-teams rungs are not this card's job
+                continue            # both-teams rungs are not this card's job
             row = verified.check(
-                {"subject": subject, "line": math.ceil(m["line"]) if m.get("line") else None,
-                 "label": f"{math.ceil(m['line'])}+" if m.get("line") else m.get("label"),
+                # THE LINE IS THE SAME INTEGER FOR BOTH DIRECTIONS and only the wording
+                # changes: the over at 5 is "5+", the under beside it is "under 5", and
+                # between them they cover every result exactly once. Printing an under as
+                # "5+" is the bug that put the opposite bet in a channel message, so the
+                # label is built from the direction rather than assumed.
+                {"subject": subject, "direction": direction,
+                 "line": math.ceil(m["line"]) if m.get("line") else None,
+                 "label": (f"under {math.ceil(m['line'])}" if direction == "under"
+                           else f"{math.ceil(m['line'])}+") if m.get("line")
+                          else m.get("label"),
                  "price": book, "book_name": m.get("book_name"),
                  # Whether this number came from the feed or was typed here. The card
                  # shows "yours" rather than an empty slot, because "nobody quoted this"
@@ -8166,8 +8180,11 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
                  "prob": m.get("prob"), "fair_odds": m.get("fair_odds"),
                  "market_key": m.get("key")},
                 a, b)
-            side = (fx["home_name"] if group == "home"
-                    else fx["away_name"] if group == "away" else "the match")
+            # NAMED FROM `base`, so an under is still about the side whose corners settle
+            # it. Reading `group` here would have called every under "the match", which
+            # is how `total_under_7` once went out labelled "Match total 7+".
+            side = (fx["home_name"] if base == "home"
+                    else fx["away_name"] if base == "away" else "the match")
             row.update({
                 "fixture_id": fx["fixture_id"], "kickoff": fx.get("date"),
                 "home_name": fx["home_name"], "away_name": fx["away_name"],
@@ -8183,7 +8200,7 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
                 # The column that explains the losses nobody sees coming — and which
                 # points the OTHER WAY on a match rung, where one side going clear makes
                 # the other chase.
-                "blowout": verified.blowout(hg if group != "away" else ag),
+                "blowout": verified.blowout(hg if base != "away" else ag),
             })
             out.append(row)
 

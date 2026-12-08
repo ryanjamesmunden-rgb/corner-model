@@ -1027,6 +1027,24 @@ async def require_member(request: Request) -> dict:
     return user
 
 
+async def require_premium(request: Request) -> dict:
+    """For screens on the premium band.
+
+    NOTHING USES THIS YET, AND THAT IS DELIBERATE. The bands and the tier are built; what
+    premium actually unlocks has not been decided, and gating a screen is the one step
+    that takes something away from people who already pay for it. Wiring this to an
+    endpoint is a one-line change per endpoint when that decision is made.
+
+    STANDARD IS THE DEFAULT, so an account whose tier is missing reads as standard rather
+    than as premium — see billing.TIER_STANDARD for why that direction and not the other.
+    """
+    user = await require_member(request)
+    if (user.get("tier") or billing.TIER_STANDARD) != billing.TIER_PREMIUM:
+        raise HTTPException(status_code=402,
+                            detail="This is on the premium membership")
+    return user
+
+
 class RedeemBody(BaseModel):
     code: str
 
@@ -1093,6 +1111,10 @@ def _public_user(u: dict) -> dict:
             "email": u.get("email"), "picture": u.get("picture"),
             "member": bool(u.get("member")),
             "member_source": u.get("member_source"),
+            # WHICH BAND THEY ARE ON. Absent on every account written before premium
+            # existed, which reads as standard — the same default the gate uses, so the
+            # page and the backend cannot disagree about what somebody has.
+            "tier": u.get("tier") or billing.TIER_STANDARD,
             "grandfathered": bool(u.get("grandfathered")),
             "member_since": u.get("member_since"),
             "subscription_status": u.get("subscription_status"),
@@ -3144,6 +3166,14 @@ async def public_config():
             # lookup rather than a Stripe round trip per visitor. None when Stripe cannot
             # be read, and the page falls back to its own copy rather than showing blanks.
             "plan_prices": await asyncio.to_thread(billing.plan_prices),
+            # WHICH BAND BUYS WHICH TIER, and the tiers that have any band configured.
+            # Served rather than hardcoded for the same reason `plans` is: the page groups
+            # the buttons into columns, and a column whose bands have no price behind them
+            # is a column that should not be drawn. Setting a premium price on Render is
+            # what makes the premium column appear.
+            "plan_tiers": {p: billing.tier_for(p) for p in billing.available_plans()},
+            "tiers": billing.available_tiers(),
+            "plan_labels": {p: billing.PLANS[p]["label"] for p in billing.available_plans()},
             # THE OFFER, from the backend rather than hardcoded in the bundle, so changing
             # TRIAL_DAYS on Render changes what the page PROMISES at the same moment it
             # changes what checkout DOES. A page advertising ten free days against a

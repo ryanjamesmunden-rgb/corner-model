@@ -38,6 +38,14 @@ STRIPE_PRICE_ID = os.environ.get("STRIPE_PRICE_ID", "").strip()
 #: did before this existed and what it must keep doing rather than breaking checkout — a
 #: missing weekly price is a plan nobody can choose, never a 503 on the plan that works.
 STRIPE_PRICE_ID_WEEKLY = os.environ.get("STRIPE_PRICE_ID_WEEKLY", "").strip()
+#: The bands added on top of weekly and monthly, each OPTIONAL for the same reason weekly
+#: is: a band with no price behind it is a button that does not exist, never a broken
+#: checkout. available_plans() is what the page builds from, so an unset variable here
+#: removes the band from the site and changes nothing else.
+STRIPE_PRICE_ID_QUARTERLY = os.environ.get("STRIPE_PRICE_ID_QUARTERLY", "").strip()
+STRIPE_PRICE_ID_ANNUAL = os.environ.get("STRIPE_PRICE_ID_ANNUAL", "").strip()
+STRIPE_PRICE_ID_PREMIUM = os.environ.get("STRIPE_PRICE_ID_PREMIUM", "").strip()
+STRIPE_PRICE_ID_PREMIUM_ANNUAL = os.environ.get("STRIPE_PRICE_ID_PREMIUM_ANNUAL", "").strip()
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "").strip()
 # Where Stripe sends people back to. The frontend origin, not the API's.
 SITE_URL = os.environ.get("SITE_URL", "").strip().rstrip("/")
@@ -75,6 +83,73 @@ MEMBER_SOURCE_LEGACY = "legacy"
 #: gets monthly, which is what the single-price version of this module did, so nothing that
 #: predates weekly has to know weekly exists.
 PLAN_MONTHLY, PLAN_WEEKLY = "monthly", "weekly"
+PLAN_QUARTERLY, PLAN_ANNUAL = "quarterly", "annual"
+PLAN_PREMIUM, PLAN_PREMIUM_ANNUAL = "premium", "premium_annual"
+
+#: WHAT A SUBSCRIPTION BUYS, as opposed to how often it is billed. Membership was one
+#: boolean and these two words are the whole of the change: standard is what every
+#: existing subscriber has, premium is the band above it.
+#:
+#: STANDARD IS THE DEFAULT EVERYWHERE, deliberately. An account whose tier cannot be
+#: determined — a legacy subscriber, a comp, a row written before this existed, a
+#: subscription whose metadata went missing — reads as standard and keeps exactly what it
+#: had. The alternative is an unknown tier locking a paying member out of screens they
+#: have always been able to see, which is the same failure mode the revocation rule in
+#: apply_subscription exists to prevent.
+TIER_STANDARD, TIER_PREMIUM = "standard", "premium"
+
+#: THE CATALOGUE. One row per band: which environment variable carries its Stripe price,
+#: what it buys, and whether a trial applies.
+#:
+#: WHY A TABLE AND NOT MORE BRANCHES. price_for was `if plan == PLAN_WEEKLY: ... return
+#: STRIPE_PRICE_ID`, available_plans was two ifs, plan_prices was a two-entry tuple and
+#: trial_days_for named weekly directly. Four places each knowing the same two plans is
+#: fine for two; at six it is four places to forget. A band is now one row here.
+#:
+#: ORDER IS DISPLAY ORDER, CHEAPEST PER MONTH FIRST within each tier, which is the rule
+#: the two-plan version already followed and the one its test pins: "the page renders them
+#: in order and the cheaper way to buy a month goes first". At the agreed prices that is
+#: annual (£12.50/mo), quarterly (£16.67/mo), monthly (£20/mo), weekly (£34.60/mo) — so
+#: listing weekly last is the same rule, not a new one, and an account with only monthly
+#: and weekly configured still gets monthly first exactly as before.
+#:
+#: NO TRIAL ON A PREPAID BAND. TRIAL_DAYS is seven, and a seven-day trial on a weekly
+#: subscription is the entire first billing period — the reason weekly was excluded from
+#: the start. Quarterly and annual are not that, but a free week in front of a year's
+#: commitment is a week of the thing they have already decided to buy; the trial exists to
+#: convert the undecided, and someone buying a season ticket is not that person. Monthly
+#: and premium monthly keep it.
+PLANS = {
+    PLAN_ANNUAL: {"env": "STRIPE_PRICE_ID_ANNUAL", "tier": TIER_STANDARD,
+                  "label": "Season ticket", "trial": False},
+    PLAN_QUARTERLY: {"env": "STRIPE_PRICE_ID_QUARTERLY", "tier": TIER_STANDARD,
+                     "label": "Quarterly", "trial": False},
+    PLAN_MONTHLY: {"env": "STRIPE_PRICE_ID", "tier": TIER_STANDARD,
+                   "label": "Monthly", "trial": True},
+    PLAN_WEEKLY: {"env": "STRIPE_PRICE_ID_WEEKLY", "tier": TIER_STANDARD,
+                  "label": "Weekly", "trial": False},
+    PLAN_PREMIUM_ANNUAL: {"env": "STRIPE_PRICE_ID_PREMIUM_ANNUAL", "tier": TIER_PREMIUM,
+                          "label": "Premium season ticket", "trial": False},
+    PLAN_PREMIUM: {"env": "STRIPE_PRICE_ID_PREMIUM", "tier": TIER_PREMIUM,
+                   "label": "Premium monthly", "trial": True},
+}
+
+
+def _price_id(plan: str) -> str:
+    """The configured price for a band, read from the module at call time.
+
+    READ THROUGH globals() RATHER THAN CAPTURED IN THE TABLE, because the tests and the
+    setup checker monkeypatch these module constants. A table holding the VALUES would be
+    built at import and would not see a patch, which is how a test passes against a
+    catalogue the running process does not have.
+    """
+    row = PLANS.get(plan) or {}
+    return (globals().get(row.get("env")) or "").strip()
+
+
+def tier_for(plan: Optional[str]) -> str:
+    """Which tier a plan buys. Unknown plans are standard — see TIER_STANDARD."""
+    return (PLANS.get(plan or "") or {}).get("tier") or TIER_STANDARD
 
 
 def price_for(plan: Optional[str] = None) -> str:
@@ -86,23 +161,28 @@ def price_for(plan: Optional[str] = None) -> str:
     uses to decide which buttons exist, so a bad value can only come from somebody editing
     the URL.
     """
-    if plan == PLAN_WEEKLY:
-        return STRIPE_PRICE_ID_WEEKLY
+    if plan in PLANS:
+        return _price_id(plan)
     return STRIPE_PRICE_ID
 
 
-def available_plans() -> list:
-    """Which plans actually have a price behind them, monthly first.
+def available_plans(tier: Optional[str] = None) -> list:
+    """Which plans actually have a price behind them, in PLANS order.
 
-    The join page builds its buttons from this, so a weekly price that has not been set up
-    in Stripe shows no weekly button — rather than a button that 503s when pressed.
+    The join page builds its buttons from this, so a band that has not been set up in
+    Stripe shows no button — rather than a button that 503s when pressed. That is what
+    makes adding a band a Stripe job plus one environment variable rather than a deploy:
+    until the variable exists the site carries on exactly as it did.
+
+    `tier` narrows it to one tier's bands, which is how the page draws two columns.
     """
-    out = []
-    if STRIPE_PRICE_ID:
-        out.append(PLAN_MONTHLY)
-    if STRIPE_PRICE_ID_WEEKLY:
-        out.append(PLAN_WEEKLY)
-    return out
+    return [p for p in PLANS
+            if _price_id(p) and (tier is None or PLANS[p]["tier"] == tier)]
+
+
+def available_tiers() -> list:
+    """Tiers that have at least one band configured, standard first."""
+    return [t for t in (TIER_STANDARD, TIER_PREMIUM) if available_plans(t)]
 
 
 # THE PRICES, AS STRIPE HOLDS THEM, cached.
@@ -142,7 +222,7 @@ def _price_summary(price_id: str) -> Optional[dict]:
 
 
 def plan_prices(force: bool = False) -> Optional[dict]:
-    """{"monthly": {...}, "weekly": {...}} — what Stripe will charge, or None.
+    """{plan: {...}} for every configured band — what Stripe will charge, or None.
 
     FAILS SOFT, DELIBERATELY. None means "ask the page to use its own fallback copy"
     rather than an error, because a Stripe outage must not blank out the prices on a
@@ -157,11 +237,11 @@ def plan_prices(force: bool = False) -> Optional[dict]:
     if not configured():
         return None
     out = {}
-    for plan, pid in ((PLAN_MONTHLY, STRIPE_PRICE_ID), (PLAN_WEEKLY, STRIPE_PRICE_ID_WEEKLY)):
-        if not pid:
-            continue
+    # EVERY CONFIGURED BAND, from the catalogue. One Stripe read per band, once an hour —
+    # the cache note above is what keeps that off the per-visitor path.
+    for plan in available_plans():
         try:
-            summary = _price_summary(pid)
+            summary = _price_summary(_price_id(plan))
         except Exception:                               # noqa: BLE001 - reported, not raised
             logger.exception("stripe: could not read the %s price", plan)
             continue
@@ -549,7 +629,11 @@ def trial_days_for(user: dict, prior_subscription: Optional[bool] = None,
     """
     if not TRIAL_DAYS:
         return 0
-    if plan == PLAN_WEEKLY:
+    # FROM THE CATALOGUE, not a plan named here. This read `if plan == PLAN_WEEKLY` and
+    # the reason was that a seven-day trial on a weekly subscription is the whole first
+    # billing period. The same is true of every prepaid band, so the rule lives on the
+    # band — see the note on PLANS.
+    if not (PLANS.get(plan or PLAN_MONTHLY) or {}).get("trial", True):
         return 0
     if prior_subscription is None:
         prior_subscription = bool((user or {}).get("had_subscription")
@@ -903,6 +987,16 @@ async def apply_subscription(db, sub: dict, user_id: Optional[str] = None) -> di
         # The source becomes "stripe" because that is now true, but `grandfathered` is
         # never unset — see the revocation rule above.
         fields["member_source"] = MEMBER_SOURCE_STRIPE
+        # WHICH TIER THIS SUBSCRIPTION BUYS, read from the plan recorded on the
+        # subscription when it was created. create_checkout_session writes that word into
+        # subscription metadata precisely so this does not become a lookup through the
+        # price catalogue months later.
+        #
+        # A SUBSCRIPTION WITH NO PLAN READS AS STANDARD, which is every subscription that
+        # predates the premium band, and is why existing subscribers need no migration:
+        # their metadata says "monthly" or nothing, both of which are standard, and their
+        # price is untouched.
+        fields["tier"] = tier_for((sub.get("metadata") or {}).get("plan"))
         if not account.get("member_since"):
             fields["member_since"] = datetime.now(timezone.utc).isoformat()
     elif account.get("grandfathered"):
@@ -923,6 +1017,10 @@ async def apply_subscription(db, sub: dict, user_id: Optional[str] = None) -> di
             # would hand the next cancellation the wrong id to exclude.
             fields.update(_sub_fields(survivor))
             fields["member"] = True
+            # The tier of the subscription KEEPING THEM IN, not the one that ended. A
+            # premium member who also held a lapsed standard subscription must not be
+            # demoted by the standard one's event, and vice versa.
+            fields["tier"] = tier_for((survivor.get("metadata") or {}).get("plan"))
             logger.info("stripe: subscription %s ended but %s still holds active %s "
                         "— access kept", sub.get("id"), account["user_id"], survivor.get("id"))
         elif not checked:
@@ -935,6 +1033,10 @@ async def apply_subscription(db, sub: dict, user_id: Optional[str] = None) -> di
         else:
             fields["member"] = False
             fields["member_ended_at"] = datetime.now(timezone.utc).isoformat()
+            # Back to standard as the membership ends, so a premium flag cannot outlive
+            # the subscription that bought it — a later comp grants membership, and it
+            # must not silently grant the premium band with it.
+            fields["tier"] = TIER_STANDARD
     else:
         # A comp that also happens to have a lapsed subscription. Record the subscription
         # state, change nothing about their access.

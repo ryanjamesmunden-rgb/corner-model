@@ -13499,6 +13499,18 @@ class CombinedSnapshotBody(BaseModel):
     days: int = 7
 
 
+def _priced_entries(entries) -> int:
+    """How many frozen claims carry a price — the test a re-freeze has to beat.
+
+    BOTH KEYS, because snapshot_entries deliberately writes the same number twice:
+    `book_odds` is what this board has always written and `price` is the name settlement
+    looks for. Counting only one of them would misjudge which of two freezes is the
+    better record, which is the single comparison this function exists to make.
+    """
+    return sum(1 for e in (entries or [])
+               if isinstance(e.get("price") or e.get("book_odds"), (int, float)))
+
+
 @api_router.post("/combined/snapshot")
 async def snapshot_combined(body: CombinedSnapshotBody, token: Optional[str] = None,
                             user: dict = Depends(get_current_user)):
@@ -13509,13 +13521,34 @@ async def snapshot_combined(body: CombinedSnapshotBody, token: Optional[str] = N
     say what it had shown. Written down now or not knowable.
 
     One entry per line (5+ and 6+), with the boards that agreed and the price as it stood.
-    Idempotent per tag and stale-refusing, for the reasons on snapshot_streaks.
+    Stale-refusing, for the reasons on snapshot_streaks.
+
+    IT RE-FREEZES WHEN THAT WOULD PRICE MORE CLAIMS, and this is the fix for a board that
+    could not be judged at all. 182 of 226 settled claims between 10 Nov and 8 Dec carried
+    no price, and the pattern was all-or-nothing by day: Saturday 6 December froze 22
+    claims and not one of them had a price, while 7 December priced most of its own.
+
+    The cause is upstream of this file. This endpoint was idempotent on a tag that is just
+    the date, so the first freeze of a day was the only one — and the freeze runs inside
+    sync.yml, whose schedule GitHub does not keep. Its runs over 5-8 December landed at
+    00:40, 16:02, 00:48 and 20:23 UTC, nothing like the 07:00 and 19:00 the cron asks for.
+    The odds fetch is dropped the same way: odds.yml's own note measured "22 scheduled
+    runs, not 120 — the hourly cron is actually firing about every 4.6 hours". A freeze at
+    00:40 captures a board whose prices have not been fetched yet, and the day's record
+    was then sealed with nothing to measure.
+
+    So a later run may replace an earlier one, but ONLY when the new board prices strictly
+    more of its claims. Monotone on purpose: a re-freeze can only ever add prices, never
+    remove them, so a run that happens to catch a thin board cannot overwrite a good one.
+
+    That is consistent with how the record is read rather than a new idea —
+    one_claim_per_fixture already takes the NEWEST freeze holding a claim, "the claim as
+    it last stood before kick-off". This lets that rule see a second freeze on days when
+    the first was too early to have a price.
     """
     _check_tools_token(token)
     tag = body.tag or datetime.now(timezone.utc).date().isoformat()
     existing = await db.combined_snapshots.find_one({"_id": tag}, {"_id": 0})
-    if existing:
-        return {"status": "exists", "tag": tag, "entries": len(existing.get("entries") or [])}
 
     now_ = datetime.now(timezone.utc)
     newest = await db.leagues.find({"data_source": "real"}, {"_id": 0, "synced_at": 1}) \
@@ -13532,10 +13565,36 @@ async def snapshot_combined(body: CombinedSnapshotBody, token: Optional[str] = N
 
     rows = await _combined_rows(within_days=max(1, min(body.days, 14)), user={})
     entries = combined.snapshot_entries(rows)
-    await db.combined_snapshots.insert_one(
-        {"_id": tag, "tag": tag, "created_at": now_.isoformat(), "days": body.days,
-         "rows": len(rows), "entries": entries})
-    return {"status": "created", "tag": tag, "rows": len(rows), "entries": len(entries)}
+    doc = {"_id": tag, "tag": tag, "created_at": now_.isoformat(), "days": body.days,
+           "rows": len(rows), "entries": entries}
+    if existing is None:
+        await db.combined_snapshots.insert_one(doc)
+        return {"status": "created", "tag": tag, "rows": len(rows),
+                "entries": len(entries), "priced": _priced_entries(entries)}
+
+    was, now_priced = _priced_entries(existing.get("entries")), _priced_entries(entries)
+    if now_priced <= was:
+        # Nothing to gain. Said with both counts rather than a bare "exists", because
+        # "already frozen" and "already frozen WITH prices" are the difference between a
+        # day that can be graded and one that cannot, and the workflow log is where
+        # anybody would notice the second kind.
+        return {"status": "exists", "tag": tag,
+                "entries": len(existing.get("entries") or []),
+                "priced": was, "would_be_priced": now_priced}
+    # The earlier freeze is kept, so replacing a day's snapshot never destroys what was on
+    # screen at the time. It is evidence, and a fix for a coverage problem must not be the
+    # thing that loses it.
+    #
+    # IN ITS OWN COLLECTION, not beside the live one under a suffixed id. one_claim_per_fixture
+    # reads every combined snapshot and sorts on the tag, taking the newest — and "~" sorts
+    # ABOVE every digit, so an archived "2026-12-06~00:40" would have outranked
+    # "2026-12-06" and handed the history read the very snapshot this replaced.
+    await db.combined_snapshots_archive.update_one(
+        {"_id": f"{tag}@{(existing.get('created_at') or '')[11:16]}"},
+        {"$setOnInsert": {**existing, "superseded_by": tag}}, upsert=True)
+    await db.combined_snapshots.replace_one({"_id": tag}, doc)
+    return {"status": "repriced", "tag": tag, "rows": len(rows),
+            "entries": len(entries), "priced": now_priced, "was_priced": was}
 
 
 @api_router.get("/combined/snapshot/{tag}/results")

@@ -10,11 +10,22 @@
 name: Combined board history
 
 on:
+  # EVERY MONDAY, so the record keeps itself rather than being remembered about. The
+  # settled sheet is the proof the channel is judged on, and a proof that only exists when
+  # somebody runs a workflow by hand is a proof that goes stale exactly when it matters.
+  #
+  # Monday 09:12 rather than on the hour: GitHub drops and shifts scheduled runs, and the
+  # top of the hour is the most contended minute there is. That is not a theory here —
+  # sync.yml's 07:00/19:00 cron produced runs at 00:40, 16:02, 00:48 and 20:23 over four
+  # days, which is how a whole day of claims came to be frozen before any price existed.
+  schedule:
+    - cron: "12 9 * * 1"
   workflow_dispatch:
     inputs:
       start:
-        description: "First kick-off day, YYYY-MM-DD (UTC)"
-        required: true
+        description: "First kick-off day, YYYY-MM-DD (UTC). Blank on a schedule = last 28 days"
+        required: false
+        default: ""
         type: string
       end:
         description: "Last kick-off day, YYYY-MM-DD (blank = same as start)"
@@ -38,7 +49,14 @@ jobs:
           START: ${{ inputs.start }}
           END: ${{ inputs.end }}
         run: |
+          # A SCHEDULED RUN PASSES NO INPUTS, so it would otherwise ask the backend for
+          # `start=` and get nothing. Defaulted to the last 28 days, which is the window
+          # the record is read over and long enough that a missed Monday still leaves an
+          # overlap rather than a hole.
+          START="${START:-$(date -u -d '28 days ago' +%F)}"
           end="${END:-$START}"
+          [ -n "${END:-}" ] || end=$(date -u +%F)
+          echo "range $START to $end"
           code=$(curl -s -o hist.json -w '%{http_code}' --max-time 240 \
             "$BACKEND/api/combined/history?start=$START&end=$end&token=$TOOLS_TOKEN" || echo 000)
           echo "HTTP $code"
@@ -107,6 +125,64 @@ jobs:
               print(f"| {line}+ | {len(rs)} | {w} | {rate:.1f}% | {shown} | {be} |")
           print()
 
+          # SPLIT BY THE EDGE CLAIMED AT THE TIME, which the line split cannot show.
+          #
+          # WHY THIS BAND AND NOT A RANKING. Every board here sorts by EV, and the biggest
+          # EV is nearly always the longest price — a 6.00 at +80% and a 1.75 at +15% are
+          # not the same bet with a different number on it. Banding keeps them apart, so
+          # "did the edge the board claimed turn into money" can be asked of each size of
+          # claim separately instead of averaged into one figure that describes neither.
+          #
+          # The 5-30 band is called out because it is the one a flat stake is actually
+          # placed into: below 5 is noise, and above 30 the model is usually disagreeing
+          # with the market about a long price rather than finding a mispriced short one.
+          bands = [(0, 5), (5, 10), (10, 20), (20, 30), (30, 50), (50, 10 ** 6)]
+          def band_of(ev):
+              for lo, hi in bands:
+                  if lo <= ev < hi:
+                      return (lo, hi)
+              return None
+          by_band, no_ev = collections.defaultdict(list), 0
+          for r in rows:
+              if r.get("result") not in ("win", "loss"):
+                  continue
+              ev, pr = r.get("ev"), r.get("price")
+              if not isinstance(ev, (int, float)) or not isinstance(pr, (int, float)):
+                  no_ev += 1
+                  continue
+              b = band_of(ev)
+              if b:
+                  by_band[b].append(r)
+          print("| EV band | bets | won | hit rate | units (1u flat) | ROI | avg price |")
+          print("|---|---|---|---|---|---|---|")
+          def tally(rs):
+              w = sum(1 for r in rs if r["result"] == "win")
+              u = sum((r["price"] - 1.0) if r["result"] == "win" else -1.0 for r in rs)
+              ap = sum(r["price"] for r in rs) / len(rs)
+              return w, u, ap
+          for lo, hi in bands:
+              rs = by_band.get((lo, hi))
+              if not rs:
+                  continue
+              w, u, ap = tally(rs)
+              label = f"{lo}-{hi}%" if hi < 10 ** 6 else f"{lo}%+"
+              print(f"| {label} | {len(rs)} | {w} | {w / len(rs) * 100:.1f}% | "
+                    f"{u:+.2f}u | {u / len(rs) * 100:+.1f}% | {ap:.2f} |")
+          band_5_30 = [r for (lo, hi), rs in by_band.items() if lo >= 5 and hi <= 30
+                       for r in rs]
+          if band_5_30:
+              w, u, ap = tally(band_5_30)
+              print(f"| **5-30% total** | **{len(band_5_30)}** | **{w}** | "
+                    f"**{w / len(band_5_30) * 100:.1f}%** | **{u:+.2f}u** | "
+                    f"**{u / len(band_5_30) * 100:+.1f}%** | **{ap:.2f}** |")
+          if no_ev:
+              # Said rather than folded in: a claim with no stored EV is one this split
+              # cannot place, and counting it as 0% would put it in the first band.
+              print()
+              print(f"{no_ev} settled claim(s) carried no EV or no price and are not in "
+                    f"the bands above.")
+          print()
+
           print("| Kick-off (UTC) | Team | v | Line | Price | Boards | Corners | Result |")
           print("|---|---|---|---|---|---|---|---|")
           icon = {"win": "✅", "loss": "❌", "pending": "⏳"}
@@ -125,3 +201,73 @@ jobs:
                     f"{r.get('value') if r.get('value') is not None else '–'} | "
                     f"{icon.get(res.lower(), res)} |")
           PY
+
+      # THE SETTLED SHEET, which is the thing anybody is actually shown as proof.
+      #
+      # trackers/combined-*.csv already had the right columns and the last four —
+      # Stake, Result, Corners, P/L — were empty in every file: the sheet was written
+      # before kick-off and nothing ever went back to fill it in. A record of claims with
+      # no outcomes beside them is not evidence of anything.
+      #
+      # ONE ROW PER CLAIM, settled or not. A pending game is written as pending rather
+      # than dropped, for the same reason free_results_card says it: leaving it out makes
+      # a partial week read as a finished one.
+      - name: Build the settled sheet
+        run: |
+          python3 - <<'PY'
+          import csv, json
+          d = json.load(open("hist.json"))
+          rows = d.get("results") or []
+          cols = ["Date", "Kick-off (UTC)", "League", "Fixture", "Side", "Venue", "Line",
+                  "Market", "Price", "Book", "Model %", "EV %", "Boards", "Board count",
+                  "Stake (u)", "Result", "Corners", "P/L (u)"]
+          out = []
+          for r in rows:
+              ko = (r.get("kickoff") or "")
+              res = (r.get("result") or "").lower()
+              pr = r.get("price") if isinstance(r.get("price"), (int, float)) else None
+              # STAKED ONLY WHERE THERE WAS A PRICE TO TAKE. A settled claim with no
+              # stored price is not a 1u bet that happened to break even; it is a bet
+              # nobody could have placed, and _tally keeps it out of the bank for the
+              # same reason.
+              staked = 1 if (pr and res in ("win", "loss")) else ""
+              pl = ""
+              if pr and res == "win":
+                  pl = round(pr - 1.0, 2)
+              elif pr and res == "loss":
+                  pl = -1.0
+              side = r.get("name")
+              out.append({
+                  "Date": ko[:10], "Kick-off (UTC)": ko[11:16],
+                  "League": r.get("league_name") or "", 
+                  "Fixture": f"{side} v {r.get('opponent')}", "Side": side,
+                  "Venue": "home" if r.get("is_home") else "away",
+                  "Line": f"{r.get('line')}+", "Market": r.get("market_key") or "",
+                  "Price": pr if pr else "", "Book": r.get("book_name") or "",
+                  "Model %": r.get("prob") if r.get("prob") is not None else "",
+                  "EV %": r.get("ev") if r.get("ev") is not None else "",
+                  "Boards": ", ".join(r.get("boards") or []),
+                  "Board count": r.get("board_count") or "",
+                  "Stake (u)": staked, "Result": res or "pending",
+                  "Corners": r.get("value") if r.get("value") is not None else "",
+                  "P/L (u)": pl})
+          out.sort(key=lambda x: (x["Date"], x["Kick-off (UTC)"], x["Fixture"]))
+          name = f"combined-settled-{d['start']}_{d['end']}.csv"
+          with open(name, "w", newline="") as f:
+              w = csv.DictWriter(f, fieldnames=cols)
+              w.writeheader()
+              w.writerows(out)
+          staked_rows = [x for x in out if x["Stake (u)"] == 1]
+          pl = sum(x["P/L (u)"] for x in staked_rows)
+          print(f"wrote {name}: {len(out)} claims, {len(staked_rows)} staked, {pl:+.2f}u")
+          with open("sheet_name.txt", "w") as f:
+              f.write(name)
+          PY
+
+      - name: Attach the sheet to the run
+        uses: actions/upload-artifact@v4
+        with:
+          name: combined-settled
+          path: combined-settled-*.csv
+          if-no-files-found: warn
+          retention-days: 90

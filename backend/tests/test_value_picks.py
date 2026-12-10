@@ -161,12 +161,49 @@ class TestEveryFrozenBetCanSettle:
         assert settlement.grade_pick(m, 6, 4)[0] == settlement.WON
 
     def test_a_market_settlement_cannot_grade_is_refused_rather_than_guessed(self):
-        # resolve_market's team_corners branch forces direction "over", so a team under
-        # would settle as its own opposite. Freezing one would publish a bet that can
-        # never be graded correctly.
-        assert server.value_pick_market("home_under_4", "Home", "Away") is None
+        # `both_over_N` is the remaining one: parse_market_key does not recognise it and
+        # nothing grades "both sides reached N", so freezing one would publish a bet that
+        # can never be settled.
+        #
+        # THIS USED TO NAME home_under_4, and that is no longer the right example rather
+        # than the rule having softened. resolve_market's team_corners branch forced
+        # "over" and would have graded a team under as its own opposite; it honours the
+        # claim's direction now, so the under is gradeable and the refusal would be
+        # withholding a bet that settles perfectly well.
+        assert server.value_pick_market("both_over_4", "Home", "Away") is None
         assert server.value_pick_market("nonsense", "Home", "Away") is None
         assert server.value_pick_market("", "Home", "Away") is None
+
+    def test_a_team_under_is_frozen_and_settles_as_an_under(self):
+        # A HALF LINE, because that is what build_markets emits — `home_over_5.5`,
+        # `total_over_9.5`. A whole number here would make the grader push on an exact
+        # result, which is a real behaviour but not the one this market has.
+        m = server.value_pick_market("home_under_4.5", "Home", "Away")
+        assert m["market"] == "team_corners" and m["direction"] == "under"
+        # Written down as 5, graded as `< 4.5` — four or fewer, which is what "under 5
+        # corners" means to whoever backed it. The opposite of the over at the same line.
+        assert m["line"] == 5.0
+        assert settlement.grade_pick(m, 3, 7)[0] == settlement.WON
+        assert settlement.grade_pick(m, 4, 7)[0] == settlement.WON
+        assert settlement.grade_pick(m, 5, 7)[0] == settlement.LOST
+
+    def test_an_over_and_the_under_beside_it_settle_opposite_ways(self):
+        # The property worth having: on the same game the pair covers every result
+        # exactly once, so a record that says 70% for one says 30% for the other.
+        over = server.value_pick_market("home_over_4.5", "Home", "Away")
+        under = server.value_pick_market("home_under_4.5", "Home", "Away")
+        for corners in (0, 3, 4, 5, 9):
+            a = settlement.grade_pick(over, corners, 6)[0]
+            b = settlement.grade_pick(under, corners, 6)[0]
+            assert {a, b} == {settlement.WON, settlement.LOST}, corners
+
+    def test_a_total_under_is_frozen_and_can_still_push(self):
+        m = server.value_pick_market("total_under_9", "Home", "Away")
+        assert m["market"] == "asian_total" and m["direction"] == "under"
+        assert m["line"] == 9
+        assert settlement.grade_pick(m, 5, 4)[0] == settlement.VOID   # exactly 9
+        assert settlement.grade_pick(m, 4, 4)[0] == settlement.WON
+        assert settlement.grade_pick(m, 6, 4)[0] == settlement.LOST
 
 
 # --- what may be frozen --------------------------------------------------------------
@@ -284,19 +321,30 @@ class TestTheCardsPayload:
             row(fid="f2", hours=-1),                            # kicked off
             row(fid="f3", hours=72),                            # another day
             row(fid="f4", ev=-3.0),                             # below the floor
-            row(fid="f5", key="home_under_4"),                  # cannot be settled
+            # `both_over_4` rather than `home_under_4`: the under settles now, so it is
+            # no longer an example of a market that cannot be graded.
+            #
+            # AND IT FALLS AT AN EARLIER HURDLE THAN THE UNDER DID. posting_rungs drops a
+            # group outside POSTABLE_GROUPS before the settlement mapping is ever
+            # consulted, so this reports "no safe line clears the floor" rather than
+            # "market cannot be settled". Both are true of it; the posting rule simply
+            # gets there first. The two guards now agree on exactly one set of markets,
+            # which is the point of the change — "postable" and "gradeable" used to name
+            # different sets and that gap is what put an ungradeable claim in a message.
+            row(fid="f5", key="both_over_4"),                   # cannot be settled
             {**row(fid="f6"), "status": "no_fixture", "best": None},
         ])
         out = share(db, monkeypatch, min_ev=0.0)
         assert out["cards"] == []
         assert out["drops"] == {"price not typed in": 1, "kicked off": 1, "another day": 1,
-                                "below the floor": 1, "market cannot be settled": 1,
+                                "below the floor": 1,
+                                "no safe line clears the floor": 1,
                                 # The board's own slug, in words: this line is read by a
                                 # person deciding what to do next, and "no_fixture" is the
                                 # least alarming thing on the list wearing the scariest name.
                                 "on a game already played": 1}
         for phrase in ("price not typed in", "kicked off", "another day",
-                       "below the floor", "market cannot be settled"):
+                       "below the floor", "no safe line clears the floor"):
             assert phrase in out["note"]
 
     def test_a_preview_still_gets_the_diagnosis_without_writing_anything(self, db, monkeypatch):

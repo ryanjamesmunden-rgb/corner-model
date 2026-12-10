@@ -221,3 +221,62 @@ class TestItReadsTheShapeTHE_DATABASE_ACTUALLY_STORES:
         out = verified.check({"subject": "team", "line": 6, "price": 1.80}, home, away)
         assert out["passes"] is True
         assert out["thin"] is False
+
+
+class TestAnUnderIsACheckableClaimToo:
+    """The record check in the claim's own direction.
+
+    WHAT THIS UNBLOCKS. record_at counted `v >= line` and nothing else, which made the
+    whole instrument overs-only. build_markets has priced `home_under`, `away_under` and
+    `total_under` on every fixture since the ladder was widened, and not one of them
+    could be strike-rate tested: on one board 180 under rungs cleared the EV floor with
+    no way to ask how often either side had actually done it. The EV was never the
+    missing piece — the evidence was.
+    """
+
+    # Long enough to clear MIN_GAMES, so `pct` is reported rather than withheld as thin.
+    RUN = [2, 3, 4, 7, 9, 1, 6, 4, 5, 2]         # six under 5, four at 5 or more
+
+    def test_an_under_counts_the_games_that_stayed_below_the_line(self):
+        r = verified.record_at(games(self.RUN), 5, "won", "under")
+        assert (r["hits"], r["games"]) == (6, 10)
+        assert r["pct"] == 60.0
+
+    def test_over_is_still_the_default_for_every_caller_that_predates_this(self):
+        r = verified.record_at(games(self.RUN), 5, "won")
+        assert (r["hits"], r["games"]) == (4, 10)
+
+    def test_the_two_directions_are_exact_complements(self):
+        # The property worth having: a reader seeing both halves of a market can tell
+        # the pair is consistent, because they sum to the games played.
+        gs = games([1, 4, 5, 5, 6, 11])
+        for line in (3, 5, 6, 12):
+            over = verified.record_at(gs, line, "won", "over")
+            under = verified.record_at(gs, line, "won", "under")
+            assert over["hits"] + under["hits"] == over["games"] == under["games"]
+            assert round(over["pct"] + under["pct"], 1) == 100.0
+
+    def test_a_thin_record_is_still_thin_in_either_direction(self):
+        # Too few games to judge is a property of the sample, not of the direction.
+        gs = games([2, 9])
+        for d in ("over", "under"):
+            assert verified.record_at(gs, 5, "won", d)["thin"] is True
+            assert verified.record_at(gs, 5, "won", d)["pct"] is None
+
+    def test_check_grades_an_under_against_both_ends(self):
+        # A side that rarely reaches 5, meeting a defence that rarely concedes 5.
+        team = games([1, 2, 2, 3, 4, 4, 6], conceded=2)
+        opp = games([1, 1, 2, 3, 3, 4, 8], conceded=2)
+        row = verified.check({"subject": "team", "direction": "under", "line": 5,
+                              "price": 1.80}, team, opp)
+        assert row["break_even"] == 55.6
+        # Six of seven stayed under 5; the opponent conceded under 5 in all seven.
+        assert [s["hits"] for s in row["sides"]] == [6, 7]
+        assert row["passes"] is True
+
+    def test_and_the_over_on_the_same_games_fails_where_the_under_passes(self):
+        team = games([1, 2, 2, 3, 4, 4, 6], conceded=2)
+        opp = games([1, 1, 2, 3, 3, 4, 8], conceded=2)
+        rung = {"subject": "team", "line": 5, "price": 1.80}
+        assert verified.check({**rung, "direction": "under"}, team, opp)["passes"] is True
+        assert verified.check({**rung, "direction": "over"}, team, opp)["passes"] is False

@@ -3706,35 +3706,35 @@ def value_pick_day(when: Optional[datetime] = None) -> str:
 def value_pick_market(key: str, home: str, away: str):
     """Map a market key onto the fields settlement.resolve_market grades, or None.
 
-    RETURNS None RATHER THAN A GUESS. settlement cannot grade a team-corner under from
-    `resolve_market`'s team_corners branch, which forces direction "over", and
-    parse_market_key does not recognise `both_*` at all. Freezing either anyway would put
-    a bet on the card that can never settle, which is the one failure a ledger must not
-    have.
+    RETURNS None RATHER THAN A GUESS. parse_market_key does not recognise `both_*` at
+    all, so a both-teams rung still cannot be written down: nothing grades "both sides
+    reached N" and freezing one would put a bet on the card that can never settle, which
+    is the one failure a ledger must not have.
 
-    WHAT IT NO LONGER MEANS. This used to read "build_markets emits overs only", and that
-    sentence went stale when #374 widened the ladder to `home_under` / `away_under` /
-    `total_under` and `both`. The guard here held — nothing ungradeable was ever frozen —
-    but the Telegram path does not come through here, so those groups reached a message
-    and were printed as the opposite bet while being absent from every settled record.
-    bot_cards.POSTABLE_GROUPS is the matching guard on that side; the test that ties the
-    two together is TestNothingIsPostedThatCannotBeGraded.
+    UNDERS ARE ACCEPTED NOW, AND THAT IS A REAL CHANGE. This refused every direction but
+    "over", because resolve_market's team_corners branch forced "over" and would have
+    settled a team under as its own opposite — every loser recorded as a winner. That
+    branch honours the claim's direction now, and asian_total always did, so both halves
+    of a total or team market can be frozen and settled.
+
+    What that unlocks is the strike-rate test: verified.record_at counts in the claim's
+    own direction too, so an under can be checked against both sides' records exactly as
+    an over is. Before this, build_markets priced unders that nothing could grade and
+    nothing could evaluate — on one board, 180 of them cleared the EV floor.
     """
     parsed = parse_market_key(key)
     if parsed is None:
         return None
     group, direction, line = parsed
-    if direction != "over":
-        return None
     if group == "total":
         # Graded against the match total at the line as typed, so a whole line can push.
         # `team` still names a side because settlement resolves which side's corners are
         # "team" from it; for a total the two sides sum either way round.
-        return {"market": "asian_total", "line": line, "direction": "over",
+        return {"market": "asian_total", "line": line, "direction": direction,
                 "team": home, "venue": "home", "subject": "match"}
     # Stored as "X+" because that is what resolve_market's team_corners branch expects:
-    # it grades `line - 0.5` as an over, so 5.5 has to be written down as 6.
-    return {"market": "team_corners", "line": line + 0.5, "direction": "over",
+    # it grades `line - 0.5` in the claim's own direction, so 5.5 is written down as 6.
+    return {"market": "team_corners", "line": line + 0.5, "direction": direction,
             "team": home if group == "home" else away,
             "venue": group, "subject": "team"}
 
@@ -4505,6 +4505,9 @@ TOOL_SCRIPTS = {"backfill_shots": "backfill_shots.py", "measure_features": "meas
                 # Whether game_state's verdict (chase spot / avoid) picks better spots,
                 # replayed walk-forward through the same function the value board calls.
                 "measure_chase_filter": "measure_chase_filter.py",
+                # Whether "strong side away in a UEFA tie" beats the same strength gap
+                # measured in domestic football, for the away side's UNDER.
+                "measure_euro_away": "measure_euro_away.py",
                 "measure_verified_window": "measure_verified_window.py",
                 "measure_mismatch_board": "measure_mismatch_board.py",
                 "night_results": "night_results.py",
@@ -4551,6 +4554,9 @@ TOOL_COOLDOWN = {"backfill_shots": 600, "measure_features": 120,
                  # One pass over fixture_stats with a 40-game history per team; the
                  # answer only moves when the sync adds finished games.
                  "measure_chase_filter": 120,
+                 # Same shape again, and the UEFA bucket only grows on a European
+                 # matchweek, so there is even less reason to re-run it often.
+                 "measure_euro_away": 120,
                  # Same shape as chase_filter: one pass over fixture_stats with a 20-game
                  # venue history per team, and the answer only moves when the sync adds
                  # finished games.
@@ -4616,6 +4622,12 @@ MEASURE_MODES = {
     # walk-forward with a random control; until it separates, the board shows the label
     # and does not sort on it.
     "chase_filter": ("measure_chase_filter", [], False),
+    # IS THE AWAY UNDER A EUROPEAN ANGLE OR AN AWAY-FAVOURITE ANGLE. chase_filter above
+    # already found that a side 0.4+ goals a game better has its corners overrated by
+    # 4.6-4.9 points, in domestic football. So a "strong side away in a UEFA tie" filter
+    # has to beat the same bucket measured domestically before the competition has earned
+    # a place in the rule, and this scores both on one population so they compare.
+    "euro_away": ("measure_euro_away", [], False),
     # SHOULD THE VERIFIED CARD READ 10 VENUE GAMES OR 20. `_src` hands it `real_matches`
     # (20 games, so ~10 a venue) while the fixture page's own panels read `history_matches`
     # (40, so ~20), and the two flip verdicts on real rows. Walk-forward, both windows
@@ -8144,16 +8156,30 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
             if ev is None or book is None or ev < min_ev:
                 continue
             group = m.get("group")
-            if group in ("home", "away"):
-                subject = "team" if group == "home" else "opponent"
+            # THE UNDER IS THE SAME CLAIM FROM THE OTHER END, so it is checked against
+            # the same two populations with the comparison flipped — see record_at.
+            # `both` is still skipped: nothing can grade "both sides reached N", so there
+            # is no record to check it against and no way to settle it afterwards.
+            base = group[:-6] if (group or "").endswith("_under") else group
+            direction = "under" if (group or "").endswith("_under") else "over"
+            if base in ("home", "away"):
+                subject = "team" if base == "home" else "opponent"
                 a, b = (hg, ag)
-            elif group == "total":
+            elif base == "total":
                 subject, a, b = "match", hg, ag
             else:
-                continue            # unders and both-teams rungs are not this card's job
+                continue            # both-teams rungs are not this card's job
             row = verified.check(
-                {"subject": subject, "line": math.ceil(m["line"]) if m.get("line") else None,
-                 "label": f"{math.ceil(m['line'])}+" if m.get("line") else m.get("label"),
+                # THE LINE IS THE SAME INTEGER FOR BOTH DIRECTIONS and only the wording
+                # changes: the over at 5 is "5+", the under beside it is "under 5", and
+                # between them they cover every result exactly once. Printing an under as
+                # "5+" is the bug that put the opposite bet in a channel message, so the
+                # label is built from the direction rather than assumed.
+                {"subject": subject, "direction": direction,
+                 "line": math.ceil(m["line"]) if m.get("line") else None,
+                 "label": (f"under {math.ceil(m['line'])}" if direction == "under"
+                           else f"{math.ceil(m['line'])}+") if m.get("line")
+                          else m.get("label"),
                  "price": book, "book_name": m.get("book_name"),
                  # Whether this number came from the feed or was typed here. The card
                  # shows "yours" rather than an empty slot, because "nobody quoted this"
@@ -8166,8 +8192,11 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
                  "prob": m.get("prob"), "fair_odds": m.get("fair_odds"),
                  "market_key": m.get("key")},
                 a, b)
-            side = (fx["home_name"] if group == "home"
-                    else fx["away_name"] if group == "away" else "the match")
+            # NAMED FROM `base`, so an under is still about the side whose corners settle
+            # it. Reading `group` here would have called every under "the match", which
+            # is how `total_under_7` once went out labelled "Match total 7+".
+            side = (fx["home_name"] if base == "home"
+                    else fx["away_name"] if base == "away" else "the match")
             row.update({
                 "fixture_id": fx["fixture_id"], "kickoff": fx.get("date"),
                 "home_name": fx["home_name"], "away_name": fx["away_name"],
@@ -8183,7 +8212,7 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
                 # The column that explains the losses nobody sees coming — and which
                 # points the OTHER WAY on a match rung, where one side going clear makes
                 # the other chase.
-                "blowout": verified.blowout(hg if group != "away" else ag),
+                "blowout": verified.blowout(hg if base != "away" else ag),
             })
             out.append(row)
 
@@ -13482,6 +13511,18 @@ class CombinedSnapshotBody(BaseModel):
     days: int = 7
 
 
+def _priced_entries(entries) -> int:
+    """How many frozen claims carry a price — the test a re-freeze has to beat.
+
+    BOTH KEYS, because snapshot_entries deliberately writes the same number twice:
+    `book_odds` is what this board has always written and `price` is the name settlement
+    looks for. Counting only one of them would misjudge which of two freezes is the
+    better record, which is the single comparison this function exists to make.
+    """
+    return sum(1 for e in (entries or [])
+               if isinstance(e.get("price") or e.get("book_odds"), (int, float)))
+
+
 @api_router.post("/combined/snapshot")
 async def snapshot_combined(body: CombinedSnapshotBody, token: Optional[str] = None,
                             user: dict = Depends(get_current_user)):
@@ -13492,13 +13533,34 @@ async def snapshot_combined(body: CombinedSnapshotBody, token: Optional[str] = N
     say what it had shown. Written down now or not knowable.
 
     One entry per line (5+ and 6+), with the boards that agreed and the price as it stood.
-    Idempotent per tag and stale-refusing, for the reasons on snapshot_streaks.
+    Stale-refusing, for the reasons on snapshot_streaks.
+
+    IT RE-FREEZES WHEN THAT WOULD PRICE MORE CLAIMS, and this is the fix for a board that
+    could not be judged at all. 182 of 226 settled claims between 10 Nov and 8 Dec carried
+    no price, and the pattern was all-or-nothing by day: Saturday 6 December froze 22
+    claims and not one of them had a price, while 7 December priced most of its own.
+
+    The cause is upstream of this file. This endpoint was idempotent on a tag that is just
+    the date, so the first freeze of a day was the only one — and the freeze runs inside
+    sync.yml, whose schedule GitHub does not keep. Its runs over 5-8 December landed at
+    00:40, 16:02, 00:48 and 20:23 UTC, nothing like the 07:00 and 19:00 the cron asks for.
+    The odds fetch is dropped the same way: odds.yml's own note measured "22 scheduled
+    runs, not 120 — the hourly cron is actually firing about every 4.6 hours". A freeze at
+    00:40 captures a board whose prices have not been fetched yet, and the day's record
+    was then sealed with nothing to measure.
+
+    So a later run may replace an earlier one, but ONLY when the new board prices strictly
+    more of its claims. Monotone on purpose: a re-freeze can only ever add prices, never
+    remove them, so a run that happens to catch a thin board cannot overwrite a good one.
+
+    That is consistent with how the record is read rather than a new idea —
+    one_claim_per_fixture already takes the NEWEST freeze holding a claim, "the claim as
+    it last stood before kick-off". This lets that rule see a second freeze on days when
+    the first was too early to have a price.
     """
     _check_tools_token(token)
     tag = body.tag or datetime.now(timezone.utc).date().isoformat()
     existing = await db.combined_snapshots.find_one({"_id": tag}, {"_id": 0})
-    if existing:
-        return {"status": "exists", "tag": tag, "entries": len(existing.get("entries") or [])}
 
     now_ = datetime.now(timezone.utc)
     newest = await db.leagues.find({"data_source": "real"}, {"_id": 0, "synced_at": 1}) \
@@ -13515,10 +13577,36 @@ async def snapshot_combined(body: CombinedSnapshotBody, token: Optional[str] = N
 
     rows = await _combined_rows(within_days=max(1, min(body.days, 14)), user={})
     entries = combined.snapshot_entries(rows)
-    await db.combined_snapshots.insert_one(
-        {"_id": tag, "tag": tag, "created_at": now_.isoformat(), "days": body.days,
-         "rows": len(rows), "entries": entries})
-    return {"status": "created", "tag": tag, "rows": len(rows), "entries": len(entries)}
+    doc = {"_id": tag, "tag": tag, "created_at": now_.isoformat(), "days": body.days,
+           "rows": len(rows), "entries": entries}
+    if existing is None:
+        await db.combined_snapshots.insert_one(doc)
+        return {"status": "created", "tag": tag, "rows": len(rows),
+                "entries": len(entries), "priced": _priced_entries(entries)}
+
+    was, now_priced = _priced_entries(existing.get("entries")), _priced_entries(entries)
+    if now_priced <= was:
+        # Nothing to gain. Said with both counts rather than a bare "exists", because
+        # "already frozen" and "already frozen WITH prices" are the difference between a
+        # day that can be graded and one that cannot, and the workflow log is where
+        # anybody would notice the second kind.
+        return {"status": "exists", "tag": tag,
+                "entries": len(existing.get("entries") or []),
+                "priced": was, "would_be_priced": now_priced}
+    # The earlier freeze is kept, so replacing a day's snapshot never destroys what was on
+    # screen at the time. It is evidence, and a fix for a coverage problem must not be the
+    # thing that loses it.
+    #
+    # IN ITS OWN COLLECTION, not beside the live one under a suffixed id. one_claim_per_fixture
+    # reads every combined snapshot and sorts on the tag, taking the newest — and "~" sorts
+    # ABOVE every digit, so an archived "2026-12-06~00:40" would have outranked
+    # "2026-12-06" and handed the history read the very snapshot this replaced.
+    await db.combined_snapshots_archive.update_one(
+        {"_id": f"{tag}@{(existing.get('created_at') or '')[11:16]}"},
+        {"$setOnInsert": {**existing, "superseded_by": tag}}, upsert=True)
+    await db.combined_snapshots.replace_one({"_id": tag}, doc)
+    return {"status": "repriced", "tag": tag, "rows": len(rows),
+            "entries": len(entries), "priced": now_priced, "was_priced": was}
 
 
 @api_router.get("/combined/snapshot/{tag}/results")

@@ -4505,6 +4505,9 @@ TOOL_SCRIPTS = {"backfill_shots": "backfill_shots.py", "measure_features": "meas
                 # Whether game_state's verdict (chase spot / avoid) picks better spots,
                 # replayed walk-forward through the same function the value board calls.
                 "measure_chase_filter": "measure_chase_filter.py",
+                # Whether "strong side away in a UEFA tie" beats the same strength gap
+                # measured in domestic football, for the away side's UNDER.
+                "measure_euro_away": "measure_euro_away.py",
                 "measure_verified_window": "measure_verified_window.py",
                 "measure_mismatch_board": "measure_mismatch_board.py",
                 "night_results": "night_results.py",
@@ -4551,6 +4554,9 @@ TOOL_COOLDOWN = {"backfill_shots": 600, "measure_features": 120,
                  # One pass over fixture_stats with a 40-game history per team; the
                  # answer only moves when the sync adds finished games.
                  "measure_chase_filter": 120,
+                 # Same shape again, and the UEFA bucket only grows on a European
+                 # matchweek, so there is even less reason to re-run it often.
+                 "measure_euro_away": 120,
                  # Same shape as chase_filter: one pass over fixture_stats with a 20-game
                  # venue history per team, and the answer only moves when the sync adds
                  # finished games.
@@ -4616,6 +4622,12 @@ MEASURE_MODES = {
     # walk-forward with a random control; until it separates, the board shows the label
     # and does not sort on it.
     "chase_filter": ("measure_chase_filter", [], False),
+    # IS THE AWAY UNDER A EUROPEAN ANGLE OR AN AWAY-FAVOURITE ANGLE. chase_filter above
+    # already found that a side 0.4+ goals a game better has its corners overrated by
+    # 4.6-4.9 points, in domestic football. So a "strong side away in a UEFA tie" filter
+    # has to beat the same bucket measured domestically before the competition has earned
+    # a place in the rule, and this scores both on one population so they compare.
+    "euro_away": ("measure_euro_away", [], False),
     # SHOULD THE VERIFIED CARD READ 10 VENUE GAMES OR 20. `_src` hands it `real_matches`
     # (20 games, so ~10 a venue) while the fixture page's own panels read `history_matches`
     # (40, so ~20), and the two flip verdicts on real rows. Walk-forward, both windows

@@ -3987,14 +3987,68 @@ async def _screen_mismatches():
 STREAK_SCREENS = {"home": "streaks", "away": "streaks_away",
                   "overall": "streaks_overall"}
 
+#: EVERY PRESET THE PAGE OFFERS, not just the one that was cached.
+#:
+#: Measured 12 December, all leagues, 5/5 overall team corners: the cached board answers
+#: in 10.1s and the IDENTICAL computation answers in 213.8s when one parameter pushes it
+#: off the cache — same 226 rows, 21x the time. Until now exactly three boards were built
+#: (5/5, over, team, one per venue), so of roughly 288 combinations the page can ask for,
+#: three were fast. Reported, accurately, as "it works until you change the filter".
+#:
+#: WHY THIS IS AFFORDABLE NOW AND WAS NOT BEFORE. The cost is the team scan, not the
+#: walk, and `_rebuild_screens` now runs inside `_teams_scope()` — so N boards share ONE
+#: scan instead of paying for N. The note on that scope warns it pins a copy in memory
+#: for the duration rather than freeing it per board, which is true and is the reason it
+#: was left alone on an instance that keeps restarting. What that note does not say, and
+#: what makes this safe: the peak is still ONE scan. Every uncached request already holds
+#: exactly that, for as long as it runs. Holding it longer does not hold more. What is
+#: added per board is its payload, a few hundred rows.
+#:
+#: Matches PRESETS in frontend/src/components/StreakFinder.jsx. A preset here that the
+#: page cannot ask for is a board nobody reads; one there and missing here is a filter
+#: that takes three and a half minutes, which is what this is fixing.
+STREAK_PRESETS = ((5, 4), (5, 5), (10, 7), (10, 8), (10, 9), (10, 10), (15, 11), (20, 15))
 
-def _screen_streaks_for(side: str):
-    """A builder for one venue. Closed over `side` rather than registered three times by
-    hand, so the arguments cannot drift apart between the three — which is the exact
-    class of bug this whole block exists to fix."""
+#: The metrics worth prebuilding. `team` is the default and `shots` is the other one the
+#: metric control offers — both were reported. `conceded`, `match` and the shots variants
+#: stay live for now: each one added is another board in the nightly pass, and these two
+#: are what the page opens on.
+STREAK_SUBJECTS_CACHED = ("team", "shots")
+
+
+def _streak_screen_name(side: str, window: int, min_hits: int, subject: str) -> str:
+    """The screen holding one filter combination, or None when it is not prebuilt.
+
+    The three ORIGINAL names are kept exactly as they were — /api/health's
+    `screens_fresh` keys are read by things outside this file, and renaming the home
+    board to fit a scheme would shift them for no gain.
+    """
+    if (window, min_hits) == (5, 5) and subject == "team" and side in STREAK_SCREENS:
+        return STREAK_SCREENS[side]
+    if (window, min_hits) not in STREAK_PRESETS or subject not in STREAK_SUBJECTS_CACHED:
+        return None
+    if side not in STREAK_SCREENS:
+        return None
+    return f"streaks:{side}:{window}-{min_hits}:{subject}"
+
+
+def _screen_streaks_for(side: str, window: int = 5, min_hits: int = 5,
+                        subject: str = "team"):
+    """A builder for one combination. Closed over its arguments rather than registered by
+    hand, so they cannot drift apart between boards — which is the exact class of bug
+    this whole block exists to fix.
+
+    `min_line` follows the subject because the ladders do: a shots run starts at 9 where
+    a corner run starts at 3, and prebuilding a shots board with the corner floor would
+    cache a board the page never asks for. It must match MIN_LINE in
+    frontend/src/lib/streakMetrics.js.
+    """
+    min_line = 9 if subject in ("shots", "shots_conceded") else 3
+
     async def build():
-        return await streaks(league_id="all", side=side, window=5, min_hits=5,
-                             min_line=3, direction="over", subject="team", user={})
+        return await streaks(league_id="all", side=side, window=window,
+                             min_hits=min_hits, min_line=min_line, direction="over",
+                             subject=subject, user={})
     return build
 
 
@@ -4129,9 +4183,13 @@ SCREENS = {
     "fixture_board": _screen_fixture_board,
     "chase": _screen_chase,
     "mismatches": _screen_mismatches,
-    # All three venue tabs — see STREAK_SCREENS for why one was not enough.
-    **{name: _screen_streaks_for(side)
-       for side, name in STREAK_SCREENS.items()},
+    # EVERY VENUE x PRESET x CACHED SUBJECT, which is 48 boards where it used to be 3.
+    # See STREAK_PRESETS for the measurement that made three indefensible and for why
+    # 48 costs one team scan rather than 48.
+    **{_streak_screen_name(side, w, h, subj): _screen_streaks_for(side, w, h, subj)
+       for side in STREAK_SCREENS
+       for (w, h) in STREAK_PRESETS
+       for subj in STREAK_SUBJECTS_CACHED},
     # THE HOME PAGE. Last to be added and the one that mattered most — see _screen_browse.
     "browse": _screen_browse,
     "angle_board": _screen_angle_board,
@@ -4383,14 +4441,25 @@ def _refresh_screen_later(name: str) -> None:
 
 
 async def _rebuild_screens() -> dict:
-    out = {}
-    for name in SCREENS:
-        try:
-            await _build_screen(name)
-            out[name] = "ok"
-        except Exception as exc:                              # noqa: BLE001
-            logger.exception("screen build failed: %s", name)
-            out[name] = f"error: {exc}"
+    # ONE TEAM SCAN FOR THE WHOLE PASS, which is what makes 48 streak boards cost about
+    # what 3 did. Without this each board repeats the same `find` over every team
+    # document — the expensive half by far: all leagues, 5/5 overall, cached 10.1s
+    # against 213.8s uncached for the identical 226 rows.
+    #
+    # The note on _teams_scope warns that sharing pins one copy in memory for the
+    # duration instead of freeing it per board. True, and it is why this was left alone
+    # while the instance was restarting under load. The peak is unchanged though: it is
+    # ONE scan either way, and every uncached request already holds exactly that for as
+    # long as it runs. This holds it longer, not more.
+    with _teams_scope():
+        out = {}
+        for name in SCREENS:
+            try:
+                await _build_screen(name)
+                out[name] = "ok"
+            except Exception as exc:                          # noqa: BLE001
+                logger.exception("screen build failed: %s", name)
+                out[name] = f"error: {exc}"
     logger.info("screens rebuilt: %s", out)
     return {"rebuilt": out, "at": datetime.now(timezone.utc).isoformat()}
 
@@ -9923,12 +9992,17 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
     # walk, the records and the projections are identical, and `within_days` is applied
     # at the very end as a filter on each row's next fixture (see _rows_within_days,
     # which is that block moved and nothing else). So the cached board answers it.
-    if (_cache_ok() and league_id in (None, "all") and side in STREAK_SCREENS
-            and window == 5
-            and min_hits == 5 and threshold is None and min_line == 3
-            and direction == "over" and subject == "team"
-            and max_line is None and min_streak == MIN_STREAK_LEN):
-        rows = await _screen(STREAK_SCREENS[side])
+    # EVERY PRESET AND BOTH CACHED METRICS, where this used to admit 5/5 team corners
+    # alone. The floor still has to match what the board was built with, which follows
+    # the subject — see _screen_streaks_for.
+    _want_floor = 9 if subject in ("shots", "shots_conceded") else 3
+    _screen_name = (_streak_screen_name(side, window, min_hits, subject)
+                    if (league_id in (None, "all") and threshold is None
+                        and min_line == _want_floor and direction == "over"
+                        and max_line is None and min_streak == MIN_STREAK_LEN)
+                    else None)
+    if _cache_ok() and _screen_name:
+        rows = await _screen(_screen_name)
         if within_days is not None:
             rows = _rows_within_days(rows, within_days)
         return _preview(rows, user, response)

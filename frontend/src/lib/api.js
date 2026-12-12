@@ -59,7 +59,21 @@ axios.interceptors.response.use(undefined, async (err) => {
   const cfg = err?.config;
   const status = err?.response?.status;
   const method = String(cfg?.method || "get").toLowerCase();
-  const waking = status === undefined || status === 502 || status === 503 || status === 504;
+  // A TIMEOUT IS NOT A SLEEPING BACKEND, and retrying one makes everything worse.
+  //
+  // A timeout arrives with no response, so `status === undefined` swept it in here with
+  // the cold starts — and the two want opposite treatment. A 502 from a waking instance
+  // is answered in a second once it is up, which is what the ladder below is for. A
+  // timeout means the request was being SERVED and did not finish in time, which on this
+  // endpoint means an uncached streak scan: four more attempts cannot make that scan
+  // faster, they multiply the wait by five (45s became up to 245s the moment a timeout
+  // was added) and they put five copies of the slowest query in the repo onto an instance
+  // that is already falling over. Measured 12 December: one failure already costs five
+  // requests and 21s before the reader is told anything.
+  const timedOut = err?.code === "ECONNABORTED" || err?.code === "ETIMEDOUT"
+                   || /timeout/i.test(err?.message || "");
+  const waking = !timedOut
+    && (status === undefined || status === 502 || status === 503 || status === 504);
   if (!cfg || method !== "get" || !String(cfg.url || "").startsWith(API) || !waking) {
     throw err;
   }
@@ -217,7 +231,19 @@ export const api = {
   // Its own call rather than part of the board payload: the board is fetched on
   // every filter change and this answer does not move between them.
   bookTable: (params) => axios.get(`${API}/books/table`, { params }).then((r) => r.data),
-  streaks: (params) => axios.get(`${API}/streaks`, { params }).then(withPreview),
+  // A TIMEOUT, BECAUSE WITHOUT ONE A HANG IS INDISTINGUISHABLE FROM SLOWNESS. axios
+  // waits for ever by default, so a scan that never finishes never reaches a `.catch`
+  // and the table sits on "Scanning…" until the reader gives up and calls the page
+  // broken. That is what it is: /api/streaks serves exactly one prebuilt board — 5/5,
+  // over, team corners, every league — and any other filter runs a live walk of every
+  // team document. Measured on 12 December: the cached board 12.7s cold, and the shots
+  // scan still had not sent a byte at 200s.
+  //
+  // 45s is chosen to clear the slowest LEGITIMATE answer and nothing beyond it. The
+  // number belongs here rather than on the axios default: the fixture page honestly
+  // takes 8s on this instance, and a global cap tight enough to help here would break it.
+  streaks: (params) => axios.get(`${API}/streaks`, { params, timeout: 45000 })
+    .then(withPreview),
   matchups: (id, side) => axios.get(`${API}/leagues/${id}/matchups`, { params: { side } }).then((r) => r.data),
   cornerTable: (id) => axios.get(`${API}/leagues/${id}/corner-table`).then((r) => r.data),
   trends: (params) => axios.get(`${API}/trends`, { params }).then(withPreview),

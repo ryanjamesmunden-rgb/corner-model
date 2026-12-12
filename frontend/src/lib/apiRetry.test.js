@@ -86,3 +86,37 @@ describe("waiting out a cold start", () => {
     expect(await retried(err({ status: 502, url: "https://example.com/x" }))).toBe(false);
   });
 });
+
+// A TIMEOUT MUST NOT WALK THE WAKE LADDER. Added 12 December: a timeout arrives with no
+// response, so `status === undefined` swept it in with the cold starts. The two want
+// opposite treatment — a 502 from a waking instance answers in a second once it is up, a
+// timeout means the request was being served and did not finish, and four more attempts
+// only multiply the wait and put five copies of the slowest query on the instance.
+describe("a timeout is not a cold start", () => {
+  const rejected = () => {
+    const h = axios.interceptors.response.handlers.filter(Boolean);
+    return h[h.length - 1].rejected;
+  };
+  const cfg = { method: "get", url: `${API}/streaks` };
+
+  it("rethrows an axios timeout instead of retrying it", async () => {
+    const err = { config: { ...cfg }, code: "ECONNABORTED",
+                  message: "timeout of 45000ms exceeded" };
+    await expect(rejected()(err)).rejects.toBe(err);
+    // Untouched: the ladder marks every attempt it makes.
+    expect(err.config.__wakeTries).toBeUndefined();
+  });
+
+  it("rethrows ETIMEDOUT too", async () => {
+    const err = { config: { ...cfg }, code: "ETIMEDOUT", message: "socket hang up" };
+    await expect(rejected()(err)).rejects.toBe(err);
+  });
+
+  it("still retries a 502, which is what the ladder is for", async () => {
+    const spy = jest.spyOn(axios, "request").mockResolvedValue({ data: [] });
+    const err = { config: { ...cfg }, response: { status: 502 } };
+    await rejected()(err);
+    expect(spy).toHaveBeenCalled();
+    spy.mockRestore();
+  });
+});

@@ -3,6 +3,7 @@ import { rowOpenProps } from "@/lib/openFixture";
 import { useNavigate } from "react-router-dom";
 import { Flame, ArrowRight, Target, TrendingDown, History, SlidersHorizontal, ChevronDown } from "lucide-react";
 import { api } from "@/lib/api";
+import { boardErrorText } from "@/lib/boardError";
 import TeamStar from "@/components/TeamStar";
 import ShareButtons from "@/components/ShareButtons";
 import { withFlag } from "@/lib/countryFlag";
@@ -230,6 +231,19 @@ export default function StreakFinder({ leagueId }) {
   const [loading, setLoading] = useState(true);
   // Set by the API when the server trimmed the board for a non-member.
   const [preview, setPreview] = useState(null);
+  // WHY A FAILED REQUEST NEEDED ITS OWN STATE. This used to be `.catch(() => setRows([]))`,
+  // so a 502, a timeout and a board with genuinely nothing on it all produced the same
+  // screen — and that screen says "No teams match this streak. Try a lower line or a
+  // wider window." The page was blaming the reader's filters for its own failure, and it
+  // did so on exactly the filters that are slowest: only 5/5 over team corners is served
+  // from a cached board, so every other combination runs a live scan that can take tens
+  // of seconds and then not arrive. Reported as "the 5/5 streaks come up and nothing
+  // else does", which is a precise description of a cache boundary and reads as a broken
+  // filter.
+  const [failed, setFailed] = useState(null);
+  // Bumped by the retry button. In the dependency list below, so pressing it re-runs the
+  // same fetch rather than needing the reader to jiggle a filter to provoke one.
+  const [attempt, setAttempt] = useState(0);
 
   // THE API SUBJECT, composed from the two controls. Every ladder, floor and cap —
   // here and on the server — is keyed on this one string.
@@ -253,11 +267,25 @@ export default function StreakFinder({ leagueId }) {
     const need = daysNeededFor(day);
     if (need !== null) params.within_days = Math.max(need, Number(params.within_days) || 0);
     setLoading(true);
+    setFailed(null);
     api.streaks(params)
       .then((d) => { setRows(d); setPreview(d?.preview ? { total: d.total } : null); })
-      .catch(() => { setRows([]); setPreview(null); })
+      .catch((e) => {
+        // THE ROWS ARE CLEARED TOO, because leaving the previous filter's board on screen
+        // under the new filter's heading is the worse failure of the two: it reads as an
+        // answer. What replaces them is a message that says the request failed.
+        setRows([]);
+        setPreview(null);
+        // THE WORDING LIVES IN lib/boardError, WHERE IT IS TESTED. Jest here cannot
+        // resolve react-router, so nothing asserted about this component can be asserted
+        // in a test beside it — the same reason streakViews.js exists. Keeping the
+        // decision in a module means the sentence a reader sees is the sentence under
+        // test, rather than a second copy of it that drifts.
+        setFailed({ status: e?.response?.status, detail: boardErrorText(e) });
+      })
       .finally(() => setLoading(false));
-  }, [scope, side, direction, wire, preset, threshold, days, day, leagueId, isUnder]);
+  }, [scope, side, direction, wire, preset, threshold, days, day, leagueId, isUnder,
+      attempt]);
 
   // COLOUR MEANS QUALITY, NOT DIRECTION — matching the fixture board and Best Bets.
   // Every row used to be the same colour whether it was 5/5 or 5/10, because the colour
@@ -473,7 +501,32 @@ export default function StreakFinder({ leagueId }) {
           </thead>
           <tbody className="font-mono-data text-sm">
             {loading ? (
-              <tr><td colSpan={14} className="px-4 py-12 text-center text-muted-foreground animate-pulse">Scanning corner streaks…</td></tr>
+              <tr><td colSpan={14} className="px-4 py-12 text-center text-muted-foreground animate-pulse">
+                {/* NAMES WHAT IS BEING SCANNED. This said "corner streaks" whatever the
+                    metric was, so a reader waiting on a shots scan — the slowest one
+                    there is — was told it was scanning something else. */}
+                Scanning {SUBJECT_LABEL[wire]?.toLowerCase() || "corner"} streaks…
+              </td></tr>
+            ) : failed ? (
+              /* A FAILED REQUEST IS NOT AN EMPTY BOARD, and telling them apart is the
+                 whole point of this branch. The old code could only say "no teams match
+                 this streak", which sent the reader to change a filter that was never
+                 the problem. */
+              <tr><td colSpan={14} className="px-4 py-10 text-center" data-testid="streaks-failed">
+                <div className="text-foreground font-sans">Couldn’t load these streaks.</div>
+                <div className="text-muted-foreground text-xs mt-1 font-sans max-w-md mx-auto">
+                  {failed.detail} This filter is not one of the prebuilt boards, so it runs
+                  a live scan — which can time out when the server is busy.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAttempt((n) => n + 1)}
+                  data-testid="streaks-retry"
+                  className="mt-3 px-3 py-1.5 text-sm font-sans rounded-md bg-secondary
+                             hover:bg-white/10 transition-colors">
+                  Try again
+                </button>
+              </td></tr>
             ) : shown.length === 0 ? (
               <tr><td colSpan={14} className="px-4 py-12 text-center text-muted-foreground">
                 {rows.length > 0

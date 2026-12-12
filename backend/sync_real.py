@@ -657,6 +657,20 @@ async def sync_league(hc, my_lid):
     all_blocked = [m["blocked_shots_for"] for t in team_docs for m in (t.get("real_matches") or [])
                    if m.get("blocked_shots_for") is not None]
     avg_blocked = round(sum(all_blocked) / len(all_blocked), 2) if all_blocked else None
+    # CORNERS PER SIDE PER GAME, stored for the same reason avg_shots is: so a reader can
+    # be told whether an opponent is leaky FOR ITS DIVISION rather than against a flat
+    # number. Six conceded a game is leaky in a 4.8-corner league and ordinary in a 6.3
+    # one, and a rating that did not divide through would really be reporting the
+    # competition. Computed here, once a sync, because the alternative — deriving it per
+    # request — is a scan of every team in the league on a page that already costs
+    # seconds; see the note above `lg_teams` in server.py, which is that same query after
+    # it had to be projected down to stop it moving megabytes.
+    #
+    # `is not None` and not truthiness: a side can win zero corners in a game, and
+    # dropping those would bias the league average upward.
+    all_corners = [m["corners_for"] for t in team_docs for m in (t.get("real_matches") or [])
+                   if m.get("corners_for") is not None]
+    avg_corners = round(sum(all_corners) / len(all_corners), 2) if all_corners else None
     await db.leagues.update_one({"league_id": my_lid},
                                 {"$set": {"league_id": my_lid, "name": meta["name"],
                                           "country": meta["country"], "data_source": "real",
@@ -664,6 +678,7 @@ async def sync_league(hc, my_lid):
                                           "season": season, "avg_shots": avg_shots,
                                           "prev_season_team_ids": prev_team_ids,
                                           "avg_blocked": avg_blocked,
+                                          "avg_corners": avg_corners,
                                           "synced_at": datetime.now(timezone.utc).isoformat()}},
                                 upsert=True)
     # `odds_docs` used to be built here by the synthetic-odds generator. That generator was

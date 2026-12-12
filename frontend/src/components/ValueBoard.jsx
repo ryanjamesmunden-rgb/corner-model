@@ -16,7 +16,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import CopyDay from "@/components/CopyDay";
 import { dayOptions, boardParams } from "@/lib/valueQuery";
 import { valueErrorMessage } from "@/lib/valueError";
-import { gameStateBadge, gameStateReasons, UNMEASURED_HINT } from "@/lib/gameState";
+import { gameStateBadge, gameStateReasons, UNMEASURED_HINT,
+         favouritismChip, oppCornersChip } from "@/lib/gameState";
 
 // Everywhere you have found an edge, on one screen.
 //
@@ -123,6 +124,10 @@ function Row({ r, muted = false, open, setOpen, navigate }) {
   const named = r.home_name || r.away_name;
   const gsBadge = muted ? null : gameStateBadge(r);
   const gsReasons = muted ? [] : gameStateReasons(r);
+  // Hidden on a muted row for the same reason the badge is: a row the reader has
+  // already filtered past should not be competing for attention with chips.
+  const favChip = muted ? null : favouritismChip(r);
+  const oppChip = muted ? null : oppCornersChip(r);
   return (
     <div data-testid="value-row" data-status={r.status || "ok"}
       className={`px-3 py-2.5 sm:px-4 sm:py-3 hover:bg-white/5 transition-colors ${muted ? "opacity-70" : ""}`}>
@@ -155,6 +160,32 @@ function Row({ r, muted = false, open, setOpen, navigate }) {
                   className={`ml-1.5 align-middle rounded border px-1 py-px text-[9px] uppercase
                     tracking-wide font-sans ${gsBadge.cls}`}>
                   {gsBadge.label}
+                </span>
+              )}
+              {/* HOW BIG A FAVOURITE, AND HOW LEAKY THE OPPONENT. Asked for by a reader,
+                  and unlike the badge above these two ARE measured — the strength gap
+                  separated monotonically across 19,738 team-matches where the chase and
+                  park traits did not. The gap is shown signed the reader's way round:
+                  positive means THIS side is the better one. */}
+              {favChip && (
+                <span data-testid="value-favouritism" data-band={favChip.band}
+                  title={favChip.title}
+                  className={`ml-1.5 align-middle rounded border px-1 py-px text-[9px] uppercase
+                    tracking-wide font-sans ${favChip.cls}`}>
+                  {favChip.label}
+                  {typeof favChip.edge === "number" && favChip.band !== "even" && (
+                    <span className="ml-1 opacity-70 normal-case">
+                      {favChip.edge > 0 ? "+" : ""}{favChip.edge.toFixed(1)}
+                    </span>
+                  )}
+                </span>
+              )}
+              {oppChip && (
+                <span data-testid="value-opp-corners" data-rating={oppChip.rating}
+                  title={oppChip.title}
+                  className={`ml-1.5 align-middle rounded border px-1 py-px text-[9px] uppercase
+                    tracking-wide font-sans ${oppChip.cls}`}>
+                  {oppChip.label}
                 </span>
               )}
             </p>

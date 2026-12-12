@@ -149,6 +149,22 @@ def shots_per_game(matches: List[dict], window: int = FORM_WINDOW) -> Optional[f
     return sum(pool) / len(pool) if pool else None
 
 
+def _avg_field(matches: List[dict], field: str,
+               window: int = FORM_WINDOW) -> Optional[float]:
+    """Mean of one numeric field over the last `window` games that carry it.
+
+    `is not None` rather than truthiness, unlike shots_per_game above, and the difference
+    matters for the field this was added for: a side CAN concede zero corners in a game,
+    and dropping those would quietly rate the tightest defences as leakier than they are.
+    shots_per_game filters on truthiness deliberately — sync_real writes `shots or 0`, so
+    a zero there is a provider gap rather than a count — but corners are stored as they
+    happened.
+    """
+    pool = [m[field] for m in (matches or [])
+            if isinstance(m.get(field), (int, float))][-window:]
+    return sum(pool) / len(pool) if pool else None
+
+
 def match_winner(entry: dict) -> Optional[dict]:
     """The market's view of who wins, from the Match Winner prices on an /odds entry.
 
@@ -188,7 +204,8 @@ def match_winner(entry: dict) -> Optional[dict]:
 
 def side_verdict(team_matches: List[dict], opp_matches: List[dict],
                  league_shots: Optional[float] = None,
-                 opp_win_prob: Optional[float] = None) -> dict:
+                 opp_win_prob: Optional[float] = None,
+                 league_corners: Optional[float] = None) -> dict:
     """Everything above for ONE side of one fixture, plus a verdict and the reasons.
 
     `team_matches` / `opp_matches` are real_matches-shaped rows, oldest first, carrying
@@ -272,4 +289,122 @@ def side_verdict(team_matches: List[dict], opp_matches: List[dict],
         # Said on every row, because the board shows this beside a price and a reader
         # will otherwise take it as a measured edge.
         "measured": False,
+        # THE TWO A READER ASKED FOR, and the only parts of this dict that ARE measured.
+        # They sit beside `verdict` rather than inside it on purpose: the composite blends
+        # the gap with the chase and park traits, and those came back flat across 19,738
+        # team-matches, which is how `chase_spot` ends up naming the second-worst bucket.
+        # These two are the gap on its own, which separated monotonically.
+        "favouritism": favouritism(gap),
+        "opponent_corners": opponent_corner_rating(
+            _avg_field(opp_matches, "corners_against"), league_corners),
     }
+
+
+# ---------------------------------------------------------------------------------
+# HOW BIG A FAVOURITE, AND HOW LEAKY THE OPPONENT
+#
+# Asked for by a reader: "Performance as clear fav, slight fav, 50-50 game and slight
+# dog, clear dog. Further Corner rating of opponent (high/mid/low)."
+#
+# IT IS THE ONE THING ON THIS PAGE THAT IS ACTUALLY MEASURED, which is why it is worth
+# building rather than another label. measure_chase_filter, replayed over 19,738
+# team-matches, found the chase and park traits flat inside the random band (+0.5/+0.7/
+# +0.1 against a control that wanders +/-0.9) while the strength gap separated hard and
+# monotonically. The composite `verdict` above blends the two, and that is how it ends up
+# pointing the wrong way: `chase_spot` is DEFINED as weaker-or-level and responsive, so it
+# inherits the weakness penalty and reads +2.1/+2.9/+2.2 — the second-worst bucket wearing
+# the encouraging name — while `caution` sits on the best one at -1.6/-2.8/-3.0, because
+# sides that lead a lot are good sides.
+#
+# So this exposes the gap on its own, in the reader's own words, and carries the measured
+# bias with each band instead of an adjective.
+#
+# SIGN. `gap` is the OPPONENT's goal difference per game minus ours, so NEGATIVE means we
+# are the stronger side. Getting that backwards would label every favourite an underdog,
+# which is the whole feature inverted, so it is asserted in the tests rather than trusted.
+
+#: The five bands, in the reader's words, split on the two thresholds this module already
+#: uses — symmetric around an even game. `bias` is model% minus actual% at 4+/5+/6+ from
+#: measure_chase_filter: POSITIVE means the model OVERRATES this side's corners there, so
+#: an over is worse than the board says and the under is the side with the edge.
+#: SYMMETRIC ABOUT AN EVEN GAME, and the first version was not. Written as ranges with
+#: `low <= gap < high` throughout, a gap of exactly +1.0 landed in "clear underdog" while
+#: -1.0 — the same mismatch seen from the stronger side — landed in "slight favourite",
+#: because one boundary was closed and its mirror was open. The comparisons are spelled
+#: out in order below so the two halves can be read against each other, and the tests
+#: check each threshold from both sides.
+FAVOURITISM = (
+    ("clear_fav",  "Clear favourite", -4.8),
+    ("slight_fav", "Slight favourite", -4.8),
+    ("even",       "50-50 game",        0.0),
+    ("slight_dog", "Slight underdog",  +2.0),
+    ("clear_dog",  "Clear underdog",   +8.6),
+)
+FAVOURITISM_BY_KEY = {k: (label, bias) for k, label, bias in FAVOURITISM}
+
+
+def favouritism_band(gap: float) -> str:
+    """Which of the five, as a key. `gap` is the OPPONENT minus us, so negative is good."""
+    if gap <= -MISMATCH_GD:
+        return "clear_fav"
+    if gap <= CLOSE_LOW:
+        return "slight_fav"
+    if gap < -CLOSE_LOW:
+        return "even"
+    if gap < MISMATCH_GD:
+        return "slight_dog"
+    return "clear_dog"
+
+
+def favouritism(gap: Optional[float]) -> Optional[dict]:
+    """Which of the five bands this side is in, with the measured corner bias.
+
+    Returns None when there is not enough history to know, rather than guessing "even":
+    an unknown gap and a level game are different facts and a reader acts on them
+    differently.
+    """
+    if gap is None:
+        return None
+    key = favouritism_band(gap)
+    label, bias = FAVOURITISM_BY_KEY[key]
+    if bias > 1:
+        note = (f"The model overrates this side's corners by about {bias:.1f} points "
+                "here — the under is the side with the edge.")
+    elif bias < -1:
+        note = (f"The model underrates this side's corners by about {abs(bias):.1f} "
+                "points here.")
+    else:
+        note = "The model is about right here."
+    return {"band": key, "label": label, "gap": round(gap, 2), "corner_bias": bias,
+            # Unlike `verdict` above, this one IS measured — 19,738 team-matches — and the
+            # number beside it is that measurement rather than a description of one.
+            "measured": True, "note": note}
+
+
+#: How far either side of its league a defence has to sit before it is worth naming.
+#: The same shape as BLUNT_SHOTS above — a share of the league rather than a count — so
+#: that a 4.8-corner division and a 6.3-corner one are judged on the same scale.
+LEAKY_RATIO = 1.15
+TIGHT_RATIO = 0.85
+
+
+def opponent_corner_rating(conceded: Optional[float],
+                           league_avg: Optional[float]) -> Optional[dict]:
+    """How freely the opponent gives corners up: high, mid or low, against its league.
+
+    AGAINST THE LEAGUE, NEVER A FLAT NUMBER. Six conceded a game is a leaky defence in a
+    division averaging 4.8 and an ordinary one in a division averaging 6.3, and a rating
+    that did not divide through would mark every side in a high-corner league as leaky —
+    telling a reader about the competition rather than the opponent.
+    """
+    if not conceded or not league_avg or league_avg <= 0:
+        return None
+    ratio = conceded / league_avg
+    if ratio >= LEAKY_RATIO:
+        rating, label = "high", "Leaky — concedes corners freely"
+    elif ratio <= TIGHT_RATIO:
+        rating, label = "low", "Tight — gives few corners up"
+    else:
+        rating, label = "mid", "About average for this league"
+    return {"rating": rating, "label": label, "conceded": round(conceded, 2),
+            "league_avg": round(league_avg, 2), "ratio": round(ratio, 2)}

@@ -8225,7 +8225,13 @@ def _game_state_for(best: Optional[dict], home: dict, away: dict, league: dict,
     try:
         return game_state.side_verdict(_src(us), _src(them),
                                        (league or {}).get("avg_shots") or REF_SHOTS,
-                                       opp_win)
+                                       opp_win,
+                                       # Corners per side per game in this competition,
+                                       # so `opponent_corners` rates a defence against
+                                       # its own division rather than a flat number —
+                                       # six conceded is leaky in a 4.8 league and
+                                       # ordinary in a 6.3 one.
+                                       league_corners=(league or {}).get("avg_corners"))
     except Exception as e:                       # a label must never take the board down
         logger.warning(f"game_state verdict failed: {e}")
         return None

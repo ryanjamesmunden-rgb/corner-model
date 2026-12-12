@@ -3930,6 +3930,26 @@ SCREEN_SCHEMA = 6   # 4: fixture-board angles gained `mismatch`, and rows gained
 # Must match TOP_TEAMS_LIMIT in frontend/src/components/BestTeams.jsx, or that screen
 # misses its cache on every visit.
 TOP_TEAMS_LIMIT = 60
+
+#: HOW LONG A FAILED BUILD IS LEFT ALONE, and why this has to live in the database.
+#
+# `_refreshing` below already stops two rebuilds of one screen running at once, and that
+# is enough for a build that RAISES: the `finally` clears the name and the next visitor
+# gets a fresh attempt. It is no help at all for a build that takes the PROCESS with it.
+#
+# Seen on 12 December: a combined rebuild was started, the worker was killed under it, and
+# the instance then answered exactly one request before dying again — ten times over. The
+# note on `_screen` already describes the shape ("the outage feeds itself") and the fix it
+# describes — serve stale, rebuild in the background — stops the REQUEST hanging but not
+# the process dying. `_combined_rows` loads every team document five times over, and when
+# that is killed it takes the serving worker with it.
+#
+# A set in memory cannot break that loop, because the memory holding it is what died. So
+# the attempt is written to the screen document BEFORE the build starts, and a restarted
+# worker reads it back and declines. Stale is served instead, which is the whole point of
+# the cache; what the reader loses is some movement on one board, against a site that
+# answers at all.
+SCREEN_RETRY_COOLDOWN_MINUTES = 20
 _building_screen = contextvars.ContextVar("building_screen", default=False)
 _screen_locks: Dict[str, asyncio.Lock] = {}
 
@@ -4205,7 +4225,28 @@ async def _screen_is_stale(doc: dict) -> bool:
     return (datetime.now(timezone.utc) - built).total_seconds() > SCREEN_STALE_HOURS * 3600
 
 
+def _retry_cooldown_left(cached: Optional[dict]) -> float:
+    """Seconds still to wait before this screen may be built again. 0 means go ahead.
+
+    Read from `last_attempt_at`, which `_build_screen` writes BEFORE it builds — so an
+    attempt that never came back is indistinguishable from one that failed, which is
+    exactly right. A killed process leaves no other trace.
+    """
+    at = _iso_to_dt((cached or {}).get("last_attempt_at"))
+    if at is None:
+        return 0.0
+    waited = (datetime.now(timezone.utc) - at).total_seconds()
+    return max(0.0, SCREEN_RETRY_COOLDOWN_MINUTES * 60 - waited)
+
+
 async def _build_screen(name: str) -> dict:
+    # STAMPED BEFORE THE BUILD, NOT AFTER, because the failure this guards against never
+    # reaches an `after`. A build that is killed must still leave the mark that stops the
+    # next worker repeating it; one that succeeds overwrites the whole document below.
+    await db.screens.update_one(
+        {"_id": name},
+        {"$set": {"last_attempt_at": datetime.now(timezone.utc).isoformat()}},
+        upsert=True)
     token = _building_screen.set(True)
     try:
         payload = await SCREENS[name]()
@@ -4235,18 +4276,35 @@ async def _screen(name: str):
 
     The per-screen lock still matters: without it the first visitors after a sync would
     all miss together and each kick off the same full scan.
+
+    A DOCUMENT IS NOT THE SAME THING AS A PAYLOAD, which matters since `_build_screen`
+    stamps `last_attempt_at` before it builds: a screen whose first build was killed
+    leaves a row with the mark and nothing else. Reading `payload` off that row is a
+    KeyError on every request for the board, so what counts as cached is a payload rather
+    than the presence of a row.
     """
-    cached = await db.screens.find_one({"_id": name})
+    doc = await db.screens.find_one({"_id": name})
+    cached = doc if (doc and doc.get("payload") is not None) else None
     if cached and not await _screen_is_stale(cached):
         return cached["payload"]
     if cached:
         _refresh_screen_later(name)
         return cached["payload"]
+    # NEVER BUILT, so there is nothing to serve and this one has to block — but it must
+    # not block on a build that has just been killed. Without this the first worker after
+    # a crash runs the same doomed build, dies, and the one after it does it again; with
+    # it, one board answers 503 for twenty minutes and the rest of the site stays up.
+    left = _retry_cooldown_left(doc)
+    if left > 0:
+        raise HTTPException(
+            status_code=503,
+            detail=f"{name} is being rebuilt after a failed attempt; try again in "
+                   f"{int(left // 60) + 1} min")
     lock = _screen_locks.setdefault(name, asyncio.Lock())
     async with lock:
-        cached = await db.screens.find_one({"_id": name})  # may have been rebuilt while waiting
-        if cached:
-            return cached["payload"]
+        doc = await db.screens.find_one({"_id": name})  # may have been rebuilt while waiting
+        if doc and doc.get("payload") is not None:
+            return doc["payload"]
         return (await _build_screen(name))["payload"]
 
 
@@ -4288,6 +4346,12 @@ def _refresh_screen_later(name: str) -> None:
     started from has already been answered from the stale copy, and a build that dies
     must leave that copy in place rather than take anything down with it. The log line
     is how it is noticed.
+
+    `_refreshing` STOPS TWO AT ONCE; THE COOLDOWN STOPS TWO IN A ROW. The set is enough
+    for a build that raises, because the `finally` clears the name and the next visitor is
+    owed a fresh go. It does nothing for a build that takes the process with it — the set
+    lived in that process. So the cooldown is read from the screen row, which is the only
+    thing that outlives the worker.
     """
     if name in _refreshing:
         return
@@ -4295,6 +4359,16 @@ def _refresh_screen_later(name: str) -> None:
 
     async def go():
         try:
+            doc = await db.screens.find_one({"_id": name}, {"last_attempt_at": 1})
+            left = _retry_cooldown_left(doc)
+            if left > 0:
+                # Checked HERE rather than before the task is created so the read is off
+                # the request path too: the point of this function is that a visitor who
+                # finds a stale screen pays nothing for the rebuild, and a database round
+                # trip is not nothing on a tenth of a CPU.
+                logger.warning("screen rebuild skipped, %ds of cooldown left: %s",
+                               int(left), name)
+                return
             await _build_screen(name)
             logger.info("screen refreshed in the background: %s", name)
         except Exception:                                     # noqa: BLE001

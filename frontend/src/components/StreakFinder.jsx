@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { rowOpenProps } from "@/lib/openFixture";
 import { useNavigate } from "react-router-dom";
 import { Flame, ArrowRight, Target, TrendingDown, History, SlidersHorizontal, ChevronDown } from "lucide-react";
@@ -11,7 +11,8 @@ import { kickoffLabel } from "@/lib/kickoff";
 import { streakShare } from "@/lib/shareText";
 import { COMFORT, comfortFilter, tightestWin, lastMargin } from "@/lib/cushion";
 import { bestRung, ladderOf, rungText } from "@/lib/ladder";
-import { dayChips, daysNeededFor, onDay } from "@/lib/fixtureDay";
+import { dayChips, onDay, londonDay } from "@/lib/fixtureDay";
+import { streakParams, paramsKey, streakBoardCache } from "@/lib/streakFetch";
 import TierBadge from "@/components/TierBadge";
 import PreviewWall from "@/components/PreviewWall";
 import { lockClass, lockCounts } from "@/lib/locked";
@@ -208,7 +209,10 @@ function LadderCell({ row }) {
 export default function StreakFinder({ leagueId }) {
   const navigate = useNavigate();
   const [scope, setScope] = useState("all");
-  const [side, setSide] = useState("home");
+  // OPENS ON OVERALL AND TODAY, the question people arrive with ("what is on tonight,
+  // whatever the venue"). Both are free: overall is a prebuilt board, and the day is
+  // filtered on the phone from the rows already loaded (see lib/streakFetch).
+  const [side, setSide] = useState("overall");
   const [direction, setDirection] = useState("over");
   const [metric, setMetric] = useState("corners");
   const [subject, setSubject] = useState("team");
@@ -218,7 +222,7 @@ export default function StreakFinder({ leagueId }) {
   // WHICH DAY, as opposed to how many days ahead. See fixtureDay.js: the
   // timeframe control answers "what is coming up" and this answers "what am I
   // betting tonight", which is the question people actually sit down with.
-  const [day, setDay] = useState("all");
+  const [day, setDay] = useState(() => londonDay(new Date()));
   // Applied on the client: the margin of every leg is already in each row, so
   // narrowing by it costs nothing and does not need the scan re-run.
   const [comfort, setComfort] = useState("any");
@@ -250,42 +254,60 @@ export default function StreakFinder({ leagueId }) {
   const wire = wireSubject(metric, subject);
   const ladder = LADDERS[`${direction}-${wire}`] || [];
   const isUnder = direction === "under";
+  // The line menu names what is being counted: a shots ladder read "10+ corners".
+  const unit = metric === "shots" ? "shots" : "corners";
 
   // a line from the previous ladder is meaningless on the new one
   const switchTo = (setter) => (v) => { setter(v); setThreshold("auto"); };
 
+  // THE REQUEST, built in lib/streakFetch where it is tested. `day` only reaches it when
+  // a numeric timeframe is too short for the picked day; on "All" the day chips filter
+  // the rows already loaded and never go back to the server.
+  const fetchParams = streakParams({
+    preset: PRESETS.find((x) => x.v === preset), scope, leagueId, side, direction, wire,
+    minLine: MIN_LINE[wire], threshold, days, day,
+  });
+  const fetchKey = paramsKey(fetchParams);
+  const lastAttempt = useRef(attempt);
+
   useEffect(() => {
-    const p = PRESETS.find((x) => x.v === preset);
-    const params = {
-      league_id: scope === "current" ? leagueId : "all",
-      side, window: p.window, min_hits: p.min_hits, direction, subject: wire,
-    };
-    if (!isUnder) params.min_line = MIN_LINE[wire];
-    if (threshold !== "auto") params.threshold = threshold;
-    if (days !== "all") params.within_days = days;
-    // The picker can never ask for a day the fetch did not reach.
-    const need = daysNeededFor(day);
-    if (need !== null) params.within_days = Math.max(need, Number(params.within_days) || 0);
+    // A RETRY BYPASSES THE CACHE, otherwise every other board seen this session comes
+    // straight back from memory.
+    const retrying = lastAttempt.current !== attempt;
+    lastAttempt.current = attempt;
+    const hit = retrying ? undefined : streakBoardCache.get(fetchKey);
+    if (hit) {
+      setRows(hit);
+      setPreview(hit?.preview ? { total: hit.total } : null);
+      setFailed(null);
+      setLoading(false);
+      return undefined;
+    }
+    // A slower answer to an OLDER filter must not land on top of the current one.
+    let current = true;
     setLoading(true);
     setFailed(null);
-    api.streaks(params)
-      .then((d) => { setRows(d); setPreview(d?.preview ? { total: d.total } : null); })
+    api.streaks(fetchParams)
+      .then((d) => {
+        streakBoardCache.set(fetchKey, d);
+        if (!current) return;
+        setRows(d); setPreview(d?.preview ? { total: d.total } : null);
+      })
       .catch((e) => {
+        if (!current) return;
         // THE ROWS ARE CLEARED TOO, because leaving the previous filter's board on screen
         // under the new filter's heading is the worse failure of the two: it reads as an
         // answer. What replaces them is a message that says the request failed.
         setRows([]);
         setPreview(null);
-        // THE WORDING LIVES IN lib/boardError, WHERE IT IS TESTED. Jest here cannot
-        // resolve react-router, so nothing asserted about this component can be asserted
-        // in a test beside it — the same reason streakViews.js exists. Keeping the
-        // decision in a module means the sentence a reader sees is the sentence under
-        // test, rather than a second copy of it that drifts.
+        // THE WORDING LIVES IN lib/boardError, WHERE IT IS TESTED.
         setFailed({ status: e?.response?.status, detail: boardErrorText(e) });
       })
-      .finally(() => setLoading(false));
-  }, [scope, side, direction, wire, preset, threshold, days, day, leagueId, isUnder,
-      attempt]);
+      .finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+    // fetchParams is fully described by fetchKey.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fetchKey, attempt]);
 
   // COLOUR MEANS QUALITY, NOT DIRECTION — matching the fixture board and Best Bets.
   // Every row used to be the same colour whether it was 5/5 or 5/10, because the colour
@@ -409,7 +431,7 @@ export default function StreakFinder({ leagueId }) {
               <SelectItem value="auto" className="text-xs">Best line (auto)</SelectItem>
               {ladder.map((l) => (
                 <SelectItem key={l} value={String(l)} className="text-xs">
-                  {isUnder ? `Under ${l} corners` : `${l}+ corners`}
+                  {isUnder ? `Under ${l} ${unit}` : `${l}+ ${unit}`}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -575,8 +597,8 @@ export default function StreakFinder({ leagueId }) {
                 </td>
                 <td className="hidden md:table-cell px-2 py-1.5 sm:px-4 sm:py-2.5">
                   <span className={`inline-flex items-center gap-1 text-xs px-2 py-1 rounded border ${isSolid(r) ? SOLID : THIN}`}
-                    title={`${subject === "conceded" ? "Corners conceded — the bet is their opponent's team corners"
-                             : subject === "match" ? "Match total corners" : "Team corners"} — ${
+                    title={`${wire === "conceded" ? "Corners conceded — the bet is their opponent's team corners"
+                             : wire === "match" ? "Match total corners" : SUBJECT_LABEL[wire] || "Team corners"} — ${
                       isSolid(r) ? "solid: landed in 4 of every 5 settled games"
                                  : "thin: under 4 in 5, so treat it as a lead rather than a signal"}`}>
                     {isUnder ? <TrendingDown className="h-3 w-3" /> : <Target className="h-3 w-3" />} {lineLabel(r.line, r.direction, wire)}

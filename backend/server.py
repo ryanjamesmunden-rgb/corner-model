@@ -3214,7 +3214,7 @@ async def health():
     screens = {}
     if db_ok:
         try:
-            built = {d["_id"]: d for d in await db.screens.find({}, {"payload": 0}).to_list(50)}
+            built = {d["_id"]: d for d in await db.screens.find({}, {"payload": 0}).to_list(None)}
             screens = {name: bool(built.get(name)) and not await _screen_is_stale(built[name])
                        for name in SCREENS}
         except Exception:                                     # noqa: BLE001
@@ -4472,7 +4472,7 @@ async def screens_rebuild(user: dict = Depends(get_current_user)):
 @api_router.get("/screens/status")
 async def screens_status(user: dict = Depends(get_current_user)):
     version = await _data_version()
-    docs = {d["_id"]: d for d in await db.screens.find({}, {"payload": 0}).to_list(50)}
+    docs = {d["_id"]: d for d in await db.screens.find({}, {"payload": 0}).to_list(None)}
     return {"data_version": version,
             "screens": {name: {"built_at": (docs.get(name) or {}).get("built_at"),
                                "fresh": bool(docs.get(name)) and not await _screen_is_stale(docs[name])}

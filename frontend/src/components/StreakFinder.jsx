@@ -254,6 +254,8 @@ export default function StreakFinder({ leagueId }) {
   const wire = wireSubject(metric, subject);
   const ladder = LADDERS[`${direction}-${wire}`] || [];
   const isUnder = direction === "under";
+  // The line menu names what is being counted: a shots ladder read "10+ corners".
+  const unit = metric === "shots" ? "shots" : "corners";
 
   // a line from the previous ladder is meaningless on the new one
   const switchTo = (setter) => (v) => { setter(v); setThreshold("auto"); };
@@ -429,7 +431,7 @@ export default function StreakFinder({ leagueId }) {
               <SelectItem value="auto" className="text-xs">Best line (auto)</SelectItem>
               {ladder.map((l) => (
                 <SelectItem key={l} value={String(l)} className="text-xs">
-                  {isUnder ? `Under ${l} corners` : `${l}+ corners`}
+                  {isUnder ? `Under ${l} ${unit}` : `${l}+ ${unit}`}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -595,8 +597,8 @@ export default function StreakFinder({ leagueId }) {
                 </td>
                 <td className="hidden md:table-cell px-2 py-1.5 sm:px-4 sm:py-2.5">
                   <span className={`inline-flex items-center gap-1 text-xs px-2 py-1 rounded border ${isSolid(r) ? SOLID : THIN}`}
-                    title={`${subject === "conceded" ? "Corners conceded — the bet is their opponent's team corners"
-                             : subject === "match" ? "Match total corners" : "Team corners"} — ${
+                    title={`${wire === "conceded" ? "Corners conceded — the bet is their opponent's team corners"
+                             : wire === "match" ? "Match total corners" : SUBJECT_LABEL[wire] || "Team corners"} — ${
                       isSolid(r) ? "solid: landed in 4 of every 5 settled games"
                                  : "thin: under 4 in 5, so treat it as a lead rather than a signal"}`}>
                     {isUnder ? <TrendingDown className="h-3 w-3" /> : <Target className="h-3 w-3" />} {lineLabel(r.line, r.direction, wire)}

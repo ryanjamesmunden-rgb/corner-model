@@ -3,6 +3,7 @@ import { rowOpenProps } from "@/lib/openFixture";
 import { useNavigate } from "react-router-dom";
 import { Crosshair, ArrowRight, Info } from "lucide-react";
 import { api } from "@/lib/api";
+import { boardErrorText } from "@/lib/boardError";
 import PreviewWall from "@/components/PreviewWall";
 import { lockClass, lockCounts } from "@/lib/locked";
 import { withFlag } from "@/lib/countryFlag";
@@ -45,17 +46,35 @@ export default function PerfectGames() {
   const [loading, setLoading] = useState(true);
   // Set by the API when the server trimmed this board for a non-member.
   const [preview, setPreview] = useState(null);
+  // A FAILED REQUEST IS NOT AN EMPTY BOARD. `.catch(() => setRows([]))` turned a timeout
+  // into "No fixture has both a run and a favourable matchup in this window", which tells
+  // the reader to widen a filter that was never the problem — reported as "Perfect games
+  // isn't loading on the site" on 14 December, when the endpoint was taking 235 seconds.
+  // Same bug, same fix, same module as StreakFinder: see lib/boardError.js.
+  const [failed, setFailed] = useState(null);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
+    let current = true;
     setLoading(true);
+    setFailed(null);
     api.perfectGames({ within_days: Number(days), min_hits: Number(minHits), limit: 30 })
       .then((d) => {
+        if (!current) return;
         setRows(Array.isArray(d) ? d : []);
         setPreview(d?.preview ? { total: d.total } : null);
       })
-      .catch(() => { setRows([]); setPreview(null); })
-      .finally(() => setLoading(false));
-  }, [days, minHits]);
+      .catch((e) => {
+        if (!current) return;
+        // Cleared too: the previous filter's board under the new filter's heading reads
+        // as an answer, which is the worse of the two failures.
+        setRows([]);
+        setPreview(null);
+        setFailed({ status: e?.response?.status, detail: boardErrorText(e) });
+      })
+      .finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+  }, [days, minHits, attempt]);
 
   return (
     <section className="bg-card border border-border rounded-lg" data-testid="perfect-games">
@@ -112,6 +131,24 @@ export default function PerfectGames() {
             {loading ? (
               <tr><td colSpan={9} className="px-4 py-12 text-center text-muted-foreground animate-pulse">
                 Pairing runs with matchups…
+              </td></tr>
+            ) : failed ? (
+              /* THE BRANCH THAT TELLS A TIMEOUT FROM AN EMPTY BOARD. Without it the row
+                 below claimed no fixture qualified, on a request that never answered. */
+              <tr><td colSpan={9} className="px-4 py-10 text-center" data-testid="perfect-failed">
+                <div className="text-foreground font-sans">Couldn’t load Perfect Games.</div>
+                <div className="text-muted-foreground text-xs mt-1 font-sans max-w-md mx-auto">
+                  {failed.detail} This board pairs a run with a matchup across every team,
+                  so it can time out while the server is rebuilding it.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAttempt((n) => n + 1)}
+                  data-testid="perfect-retry"
+                  className="mt-3 px-3 py-1.5 text-sm font-sans rounded-md bg-secondary
+                             hover:bg-white/10 transition-colors">
+                  Try again
+                </button>
               </td></tr>
             ) : rows.length === 0 ? (
               <tr><td colSpan={9} className="px-4 py-12 text-center text-muted-foreground">

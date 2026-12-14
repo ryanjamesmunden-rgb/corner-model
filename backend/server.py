@@ -3966,6 +3966,48 @@ async def _screen_mismatches():
     return await top_mismatches(within_days=7, limit=30, user={})
 
 
+#: Every (within_days, min_hits) pair the Perfect Games page can ask for.
+#:
+#: SIX BOARDS COST NO EXTRA SCAN. `perfect_games` reads two things: `streaks`, which is
+#: already prebuilt at both 4-of-5 and 5-of-5 (see STREAK_PRESETS), and
+#: `_all_mismatches`, which scans the whole team collection with WIDE_TEAM_PROJECTION —
+#: the scan `_screen_mismatches` ALREADY makes in the nightly pass. `_rebuild_screens`
+#: runs inside `_teams_scope()`, where an identical scan happens once, so these six reuse
+#: it and add nothing to the build.
+#:
+#: Live, each request WAS that scan. /api/perfect-games took 235 SECONDS on 14 December
+#: with the page's own defaults (within_days=7, min_hits=4, limit=30) and returned a
+#: correct 65KB board that no browser waited for. The page's `.catch(() => setRows([]))`
+#: then rendered "No fixture has both a run and a favourable matchup in this window",
+#: which blames the filter for a timeout — the same bug lib/boardError.js was written for.
+#:
+#: Must match WINDOWS x RUNS in frontend/src/components/PerfectGames.jsx.
+PERFECT_PRESETS = ((3, 4), (3, 5), (7, 4), (7, 5), (14, 4), (14, 5))
+
+
+def _perfect_screen_name(within_days: int, min_hits: int) -> Optional[str]:
+    """The screen holding one Perfect Games filter pair, or None when it is not prebuilt."""
+    if (within_days, min_hits) not in PERFECT_PRESETS:
+        return None
+    return f"perfect_{within_days}d_{min_hits}of5"
+
+
+def _screen_perfect_games_for(within_days: int, min_hits: int):
+    """A builder for one pair, closed over its arguments like _screen_streaks_for, so the
+    screen's name and the board it holds cannot drift apart.
+
+    Built at the endpoint's own cap of 100 rather than the page's 30: `limit` is applied
+    at the very end of `perfect_games` and is not part of the computation, so one board
+    answers every limit the page asks for.
+    """
+
+    async def build():
+        return await perfect_games(within_days=within_days, min_hits=min_hits,
+                                   limit=100, user={})
+
+    return build
+
+
 # The streak board's three venue tabs, each prebuilt.
 #
 # ONE SIDE WAS CACHED AND THE OTHER TWO WERE NOT, which is a worse arrangement than
@@ -4183,6 +4225,11 @@ SCREENS = {
     "fixture_board": _screen_fixture_board,
     "chase": _screen_chase,
     "mismatches": _screen_mismatches,
+    # EVERY WINDOW x RUN THE PERFECT GAMES PAGE OFFERS. Six boards that share the team
+    # scan `mismatches` above already makes — see PERFECT_PRESETS for the 235 seconds
+    # this replaces.
+    **{_perfect_screen_name(d, h): _screen_perfect_games_for(d, h)
+       for (d, h) in PERFECT_PRESETS},
     # EVERY VENUE x PRESET x CACHED SUBJECT, which is 48 boards where it used to be 3.
     # See STREAK_PRESETS for the measurement that made three indefensible and for why
     # 48 costs one team scan rather than 48.
@@ -10509,6 +10556,11 @@ async def perfect_games(within_days: int = 7, limit: int = 20, min_hits: int = 4
     many of the opponent's last ten it must have conceded the streak's line in — the
     default of five means it has to have happened at least half the time.
 
+    THE PAGE'S OWN FILTERS ARE PREBUILT — see PERFECT_PRESETS. Only `within_days` and
+    `min_hits` are on the page, so the six boards cover every request it can make; a
+    caller that changes `side`, `window` or `min_opp_leak` falls through to the live path,
+    which is the 235-second one.
+
     A COUNT RATHER THAN THE AVERAGE, because `opp_conceded` already carried the average
     and an average hides the shape: a side conceding 9, 9, 1, 1 averages the same as one
     conceding 5 every week, and only the second is a fixture worth backing.
@@ -10517,6 +10569,17 @@ async def perfect_games(within_days: int = 7, limit: int = 20, min_hits: int = 4
     waved through. This board's whole claim is that several things agree, so a leg that
     could not be checked is not a leg.
     """
+    # THE PREBUILT BOARD ANSWERS THE PAGE. `limit` is applied at the very end of this
+    # function and nowhere in the computation, so a board built at the cap of 100 serves
+    # any limit below it — the same reasoning that lets one streak board answer every
+    # `within_days`. The three arguments the page cannot change are checked against the
+    # values the screens were built with rather than assumed.
+    _screen_name = (_perfect_screen_name(within_days, min_hits)
+                    if (side == "overall" and window == 5 and min_opp_leak == 5)
+                    else None)
+    if _cache_ok() and _screen_name:
+        rows = await _screen(_screen_name)
+        return _preview(rows[:max(1, min(limit, 100))], user, response)
     within = max(1, min(within_days, 60))
     runs = await streaks(league_id="all", side=side, window=window, min_hits=min_hits,
                          threshold=None, min_line=3, within_days=within, direction="over",

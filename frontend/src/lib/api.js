@@ -267,7 +267,12 @@ export const api = {
   // piece of evidence worth showing someone who has given nothing yet.
   calibration: (params) => axios.get(`${API}/calibration`, { params }).then((r) => r.data),
   topCornerTeams: (params) => axios.get(`${API}/top-corner-teams`, { params }).then((r) => r.data),
-  perfectGames: (params) => axios.get(`${API}/perfect-games`, { params }).then(withPreview),
+  // 45s, matching streaks. WITHOUT A TIMEOUT THERE IS NO ERROR TO SHOW: axios waits
+  // forever by default, so a slow board left the page on its loading row indefinitely —
+  // which is what "Perfect games isn't loading" looked like from the outside. The board
+  // is prebuilt now (see PERFECT_PRESETS), so this only fires while a screen rebuilds.
+  perfectGames: (params) =>
+    axios.get(`${API}/perfect-games`, { params, timeout: 45000 }).then(withPreview),
   // Quick Scan + Streaks + Perfect Games merged per team and fixture, priced at 5+/6+.
   combined: (params) => axios.get(`${API}/combined`, { params }).then(withPreview),
   // Every priced +EV rung ahead, graded against both sides' own venue records.

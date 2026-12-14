@@ -1,5 +1,6 @@
-import { Target, Check, Minus } from "lucide-react";
+import { Target, Check, Minus, ShieldAlert } from "lucide-react";
 import { reason, suggest } from "@/lib/suggestion";
+import { suppression } from "@/lib/suppression";
 
 // WHETHER THIS GAME IS WORTH ANYTHING, BEFORE THE READER SCROLLS.
 //
@@ -66,8 +67,12 @@ const Row = ({ row, dim }) => {
   );
 };
 
-export default function FixtureSuggestion({ groups }) {
+export default function FixtureSuggestion({ groups, defences }) {
   const { rows, main } = suggest(groups);
+  // A CAUTION, NOT A VETO. It sits under the rows rather than replacing them, because a
+  // suppressed game still has lines worth taking — lower down the ladder than either
+  // side's own record suggests. See lib/suppression.js for the game that prompted it.
+  const quiet = suppression(defences || {});
   if (!rows.length) return null;
 
   return (
@@ -89,6 +94,16 @@ export default function FixtureSuggestion({ groups }) {
         )}
       </div>
       {rows.map((row) => <Row key={row.key} row={row} dim={!row.value} />)}
+      {quiet && (
+        <div data-testid="suggestion-suppression"
+          className="flex items-start gap-2 mt-2.5 rounded border bg-tone-streak/15 border-tone-streak/40 px-2.5 py-2">
+          <ShieldAlert className="h-3.5 w-3.5 shrink-0 mt-0.5 text-tone-streak-fg" />
+          <div className="min-w-0">
+            <p className="text-xs text-tone-streak-fg font-medium">{quiet.title}</p>
+            <p className="text-[11px] text-muted-foreground mt-0.5 leading-snug">{quiet.detail}</p>
+          </div>
+        </div>
+      )}
       <p className="text-[11px] text-muted-foreground/70 mt-2.5 leading-snug">
         Priced 1.60–7.00, +5% EV or better, and the venue record at or above what the price
         needs. The ladders below are the evidence this reads.

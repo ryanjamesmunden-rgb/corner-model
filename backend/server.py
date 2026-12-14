@@ -7555,11 +7555,20 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
     #
     # `_src` reads real_matches then matches, so those two arrays' `corners_for` is the
     # whole requirement. Nothing else in this block touches `lg_teams`.
+    # `shots_for` RIDES ALONG ON THE SAME QUERY. The suppression note needs a shots
+    # baseline for the same reason it needs a corners one: "11.6 shots" means nothing
+    # without the league it was taken in. Two more fields on a projection this block
+    # already makes, so it costs no extra round trip.
     lg_teams = await db.teams.find({"league_id": {"$in": sorted(set(side_lids.values()))}},
                                    {"_id": 0, "real_matches.corners_for": 1,
-                                    "matches.corners_for": 1}).to_list(200)
-    lg_vals = [m["corners_for"] for t in lg_teams for m in _src(t)]
+                                    "real_matches.shots_for": 1,
+                                    "matches.corners_for": 1,
+                                    "matches.shots_for": 1}).to_list(200)
+    lg_src = [m for t in lg_teams for m in _src(t)]
+    lg_vals = [m["corners_for"] for m in lg_src if m.get("corners_for") is not None]
     lg_avg = (sum(lg_vals) / len(lg_vals)) if lg_vals else 0.0
+    lg_shots = [m["shots_for"] for m in lg_src if m.get("shots_for") is not None]
+    lg_shot_avg = (sum(lg_shots) / len(lg_shots)) if lg_shots else 0.0
     _mark("league_avg")
 
     # THE COMPETITION'S OWN GAMES, on a cup tie.
@@ -7673,6 +7682,10 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
             "fixture": fx,
             "model": model if full else _blur_model(model),
             "league_avg_corners": round(lg_avg, 2),
+            # THE SHOTS TWIN, for the suppression note. Zero means the league's games
+            # carry no shot data, which the note reads as "cannot measure" rather than
+            # as a league where nobody shoots.
+            "league_avg_shots": round(lg_shot_avg, 2),
             # WHAT IS ALREADY RUNNING INTO THIS GAME. Rides along on the fixture payload
             # rather than a second endpoint: the page has to load this anyway to show it,
             # and a separate call would just be a second thing to keep in step.

@@ -124,19 +124,82 @@ def margin(rung: dict) -> Optional[float]:
     return None if prob is None or be is None else round(prob - be, 2)
 
 
-def qualifies(rung: dict) -> bool:
+#: THE RECORD FLOOR, AND WHY MARGIN ALONE WAS NOT ENOUGH.
+#:
+#: `margin` below ranks on record minus break-even, which was chosen over EV because EV
+#: grows with the price. It turns out margin does too, just more quietly. Over the 109
+#: rungs on the board of 13 December:
+#:
+#:     price 1.30-1.80   avg weaker record 78.7%   avg margin 15.4pp
+#:     price 1.80-2.30                     65.1%                14.8pp
+#:     price 2.30-3.00                     49.3%                11.5pp
+#:     price 3.00-4.50                     38.2%                11.0pp
+#:     price 4.50+                         24.3%                 8.5pp
+#:
+#: Price against the weaker record is r = -0.76; price against margin only r = -0.26. So
+#: the margin is nearly FLAT while the strike rate collapses from 79% to 24%, and ranking
+#: on it treats a 24% shot at 5.00 as near the equal of a 79% shot at 1.50.
+#:
+#: FOUND THE EXPENSIVE WAY. Blackpool 6+ at 2.85 led the card of 12 December on +31.6pp
+#: with records of 7/10 and 6/9 — the biggest margin and the WORST records of the three
+#: candidates that day. It got 3 corners in a 3-1 defeat, outshot 23-8. Basel (8/10 and
+#: 8/10) and Start (10/11 and 7/9) both had better records and smaller margins.
+#:
+#: So a rung now has to clear an ABSOLUTE bar as well as a relative one: the weaker end
+#: at MIN_RECORD_WEAK and neither end below MIN_RECORD_BOTH.
+MIN_RECORD_WEAK = 70.0
+MIN_RECORD_BOTH = 60.0
+
+
+def record_ends(rung: dict) -> Optional[Tuple[float, float]]:
+    """(weaker, stronger) as percentages from a rung's `sides`, or None when unchecked.
+
+    `sides` is what verified.check attaches: one entry per end of the bet, each with
+    `hits` and `games`. A rung that never went through that check has none, and None
+    here means "not known" rather than "zero" — see `qualifies` for why that is refused
+    rather than waved through.
+    """
+    sides = rung.get("sides") or []
+    pcts = [s["hits"] / s["games"] * 100.0 for s in sides
+            if isinstance(s, dict) and s.get("games")]
+    return (min(pcts), max(pcts)) if len(pcts) >= 2 else None
+
+
+def clears_record(rung: dict) -> bool:
+    """Both ends of the bet have actually happened often enough to stake on.
+
+    UNKNOWN IS REFUSED, NOT WAVED THROUGH. A rung with no `sides` has not been through
+    the record check, and admitting it would make the floor silently optional — the card
+    would look like it had one while the rungs that most need it, the ones nobody
+    checked, sailed past. Every rung on this card comes off the verified board, which
+    attaches `sides` to all of them, so refusing costs nothing real.
+    """
+    ends = record_ends(rung)
+    if ends is None:
+        return False
+    weak, strong = ends
+    return weak >= MIN_RECORD_WEAK and min(weak, strong) >= MIN_RECORD_BOTH
+
+
+def qualifies(rung: dict, require_record: bool = True) -> bool:
     """Does this rung meet the strict criteria?
 
     PRICE AND EDGE AND GRADEABILITY, all three. The group check is not a formatting
     concern: an under or a both-teams rung cannot be frozen, so posting one would put a
     claim on the card that never settles.
+
+    AND THE RECORD, which is the fourth and was added after Blackpool — see
+    MIN_RECORD_WEAK. `require_record` exists so the price-and-edge rules can still be
+    tested on their own; it is not a way to post a card without the floor.
     """
     if rung.get("group") not in POSTABLE_GROUPS:
         return False
     price, ev = _num(rung.get("book_odds")), _num(rung.get("ev"))
     if price is None or ev is None:
         return False
-    return MIN_ODDS <= price <= MAX_ODDS and ev >= MIN_EV
+    if not (MIN_ODDS <= price <= MAX_ODDS and ev >= MIN_EV):
+        return False
+    return clears_record(rung) if require_record else True
 
 
 def pick_rungs(rungs: List[dict], cap: int = MAX_RUNGS_PER_FIXTURE) -> List[dict]:

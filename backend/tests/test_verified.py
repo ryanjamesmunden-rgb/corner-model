@@ -280,3 +280,60 @@ class TestAnUnderIsACheckableClaimToo:
         rung = {"subject": "team", "line": 5, "price": 1.80}
         assert verified.check({**rung, "direction": "under"}, team, opp)["passes"] is True
         assert verified.check({**rung, "direction": "over"}, team, opp)["passes"] is False
+
+
+class TestTheTopStakeFloor:
+    """Written after Blackpool 6+ @2.85 topped a board at +31.6pp and got 3 corners.
+
+    The margin is measured against break-even, and break-even falls as the price
+    lengthens, so margin alone ranks partly on price. Over one board's 109 rungs the
+    correlation of price with the weaker end's record was r = -0.76 while price with
+    margin was only r = -0.26. The absolute floor is what the margin cannot say.
+    """
+
+    def test_blackpool_clears_the_margin_and_still_is_not_a_top_stake(self):
+        # 7/10 own, 6/9 opponent concedes, @2.85 needs 35.1%. Margin +31.6pp.
+        assert verified.stake_tier(66.7, 70.0, 31.6) == "standard"
+
+    def test_start_and_basel_keep_it(self):
+        # Start 5+ @2.05: 10/11 own, 7/9 opponent. Basel 4+ @1.73: 8/10 both ends.
+        assert verified.stake_tier(77.8, 90.9, 29.0) == "top"
+        assert verified.stake_tier(80.0, 80.0, 22.2) == "top"
+
+    def test_a_lopsided_pair_is_not_a_top_stake_however_good_one_end_is(self):
+        # 100% at one end cannot carry a 50% end: the hole is what settles it.
+        assert verified.stake_tier(50.0, 100.0, 20.0) == "standard"
+
+    def test_the_weak_floor_is_inclusive_at_seventy(self):
+        assert verified.stake_tier(70.0, 70.0, 5.0) == "top"
+        assert verified.stake_tier(69.9, 90.0, 5.0) == "standard"
+
+    def test_both_ends_must_also_clear_sixty(self):
+        # Weak end fine, other end below 60 -> not top. (min() of the two is the test,
+        # so this is the case where the "weaker" end by record is still above 60.)
+        assert verified.stake_tier(59.9, 59.9, 10.0) == "standard"
+
+    def test_a_failing_margin_is_no_stake_at_all_even_with_a_great_record(self):
+        # 90% record against a price needing 95% is not a small bet, it is not a bet.
+        assert verified.stake_tier(90.0, 95.0, -5.0) == "none"
+
+    def test_an_unknown_record_is_no_stake_rather_than_a_smaller_one(self):
+        assert verified.stake_tier(None, None, None) == "none"
+        assert verified.stake_tier(80.0, None, 20.0) == "none"
+
+    def test_check_attaches_the_tier_and_both_ends(self):
+        team = games([7, 8, 6, 9, 7, 8, 6, 7, 9, 8], conceded=6)
+        opp = games([3, 3, 3, 3, 3, 3, 3, 3, 3, 3], conceded=7, home=False)
+        row = verified.check({"subject": "team", "line": 6, "price": 1.80}, team, opp)
+        assert row["weak_pct"] == 100.0 and row["strong_pct"] == 100.0
+        assert row["stake_tier"] == "top"
+
+    def test_rank_puts_a_top_stake_above_a_bigger_margin_that_is_not_one(self):
+        blackpool = {"passes": True, "margin": 31.6, "stake_tier": "standard"}
+        start = {"passes": True, "margin": 29.0, "stake_tier": "top"}
+        assert verified.rank([blackpool, start]) == [start, blackpool]
+
+    def test_and_margin_still_orders_within_a_tier(self):
+        a = {"passes": True, "margin": 29.0, "stake_tier": "top"}
+        b = {"passes": True, "margin": 22.2, "stake_tier": "top"}
+        assert verified.rank([b, a]) == [a, b]

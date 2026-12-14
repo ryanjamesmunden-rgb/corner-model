@@ -22,9 +22,20 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import daily_card  # noqa: E402
 
 
-def rung(group, line, price, ev, prob, fair=None, key=None):
+def sides(weak=80, strong=80):
+    """Two record ends as the verified board attaches them, as whole percentages."""
+    return [{"label": "own record", "hits": int(round(weak / 10)), "games": 10},
+            {"label": "opponent concedes", "hits": int(round(strong / 10)), "games": 10}]
+
+
+def rung(group, line, price, ev, prob, fair=None, key=None, record=None):
+    """`record` defaults to a pair that CLEARS the floor, so the tests either side of
+    this helper keep testing what they were written to test — price, edge, the caps and
+    the layout — rather than all failing on a rule none of them is about. The floor has
+    its own tests, where the record is set deliberately."""
     return {"key": key or f"{group}_over_{line}", "group": group, "line": line,
             "book_odds": price, "ev": ev, "prob": prob,
+            "sides": record if record is not None else sides(),
             "fair_odds": fair if fair is not None else round(100.0 / prob, 2)}
 
 
@@ -276,3 +287,80 @@ class TestFourRungsAFixture:
                             "2026-11-30T15:00:00+00:00", padded + [hidden])
         kept = daily_card.select([padded_fx, strong], max_games=1)[0][1]
         assert [g["fixture_id"] for g in kept] == ["strong"]
+
+
+class TestTheRecordFloor:
+    """Added after Blackpool, 12 December.
+
+    `Blackpool 6+ @ 2.85` led the card on +31.6pp with records of 7/10 and 6/9 — the
+    biggest margin and the WORST records of the three candidates that day. It got 3
+    corners in a 3-1 defeat, outshot 23-8.
+
+    The cause is structural, not variance: margin is record minus break-even, so a longer
+    price has a lower bar and clears it by more. Over the 109 rungs on the 13 December
+    board, price against the weaker record was r = -0.76 while price against margin was
+    only r = -0.26 — the margin nearly flat while the strike rate fell from 79% to 24%.
+    """
+
+    def test_blackpool_would_no_longer_make_the_card(self):
+        # 7/10 and 6/9: weaker end 67%, under the 70 floor.
+        blackpool = rung("away", 5.5, 2.85, 62.0, 44.0,
+                         record=[{"hits": 7, "games": 10}, {"hits": 6, "games": 9}])
+        assert not daily_card.qualifies(blackpool)
+        # and it is the RECORD that stopped it, not the price or the edge
+        assert daily_card.qualifies(blackpool, require_record=False)
+
+    def test_the_two_that_should_have_led_still_do(self):
+        basel = rung("away", 3.5, 1.73, 7.8, 66.0,
+                     record=[{"hits": 8, "games": 10}, {"hits": 8, "games": 10}])
+        start = rung("home", 4.5, 2.05, 34.2, 60.0,
+                     record=[{"hits": 10, "games": 11}, {"hits": 7, "games": 9}])
+        assert daily_card.qualifies(basel)
+        assert daily_card.qualifies(start)
+
+    def test_a_strong_end_cannot_carry_a_weak_one(self):
+        # 100% one side and 50% the other is a bet with a hole in it, and the hole is
+        # usually what settles it.
+        lopsided = rung("home", 4.5, 2.60, 40.0, 55.0,
+                        record=[{"hits": 10, "games": 10}, {"hits": 5, "games": 10}])
+        assert not daily_card.qualifies(lopsided)
+
+    def test_the_floor_is_inclusive_at_seventy(self):
+        on = rung("home", 4.5, 2.00, 20.0, 60.0,
+                  record=[{"hits": 7, "games": 10}, {"hits": 8, "games": 10}])
+        assert daily_card.clears_record(on)
+        under = rung("home", 4.5, 2.00, 20.0, 60.0,
+                     record=[{"hits": 69, "games": 100}, {"hits": 8, "games": 10}])
+        assert not daily_card.clears_record(under)
+
+    def test_an_unchecked_rung_is_refused_rather_than_waved_through(self):
+        # Admitting it would make the floor silently optional, and the rungs that most
+        # need checking are exactly the ones nobody checked.
+        naked = {"group": "home", "line": 4.5, "book_odds": 2.0, "ev": 20.0, "prob": 60.0}
+        assert daily_card.record_ends(naked) is None
+        assert not daily_card.clears_record(naked)
+        assert not daily_card.qualifies(naked)
+
+    def test_one_end_alone_is_not_a_check(self):
+        half = {"group": "home", "line": 4.5, "book_odds": 2.0, "ev": 20.0, "prob": 60.0,
+                "sides": [{"hits": 9, "games": 10}]}
+        assert daily_card.record_ends(half) is None
+        assert not daily_card.qualifies(half)
+
+    def test_a_side_with_no_games_does_not_divide_by_zero(self):
+        r = {"group": "home", "line": 4.5, "book_odds": 2.0, "ev": 20.0, "prob": 60.0,
+             "sides": [{"hits": 0, "games": 0}, {"hits": 8, "games": 10}]}
+        assert daily_card.record_ends(r) is None
+        assert not daily_card.qualifies(r)
+
+    def test_the_floor_reaches_the_card_and_not_just_the_predicate(self):
+        # select() must apply it too, or the rule exists and the post ignores it.
+        good = fixture("f1", "A", "B", "L", "England", "2026-12-20T15:00:00+00:00",
+                       [rung("home", 4.5, 2.00, 20.0, 60.0,
+                             record=[{"hits": 8, "games": 10}, {"hits": 8, "games": 10}])])
+        bad = fixture("f2", "C", "D", "L", "England", "2026-12-20T15:00:00+00:00",
+                      [rung("home", 4.5, 2.85, 62.0, 44.0,
+                            record=[{"hits": 7, "games": 10}, {"hits": 6, "games": 9}])])
+        kept = {g["fixture_id"] for _, games in daily_card.select([good, bad])
+                for g in games}
+        assert kept == {"f1"}

@@ -323,3 +323,61 @@ class TestTheFeedsBetterPriceIsSurfaced:
                           {"home_over_4.5": 1.95})
         assert rows["home_over_4.5"]["feed_price"] == 1.95
         assert rows["away_over_4.5"]["feed_price"] is None
+
+
+# --- an under has to say where its price came from ------------------------------------
+#
+# THE BUG. build_extra_markets was never passed `books` or `better`, so every under on
+# the site reported `book_name: None` and `typed: False` whatever its price was. Two
+# things broke behind that: an under could not go on a card, because nothing named the
+# bookmaker or checked the number; and the hand-typed-price warning could not fire on
+# half the board, which is the warning that exists because a stale typed price cost 1.69u.
+#
+# On 14 December that cut 48 of 88 live rungs, and they held the largest edges on
+# the board. These pin the two halves agreeing.
+class TestAnUnderNamesItsBook:
+    def test_a_quoted_under_carries_the_book_name(self):
+        rows = extra(odds={"total_under_10.5": 1.95},
+                     books={"total_under_10.5": "Bet365"})
+        row = next(r for r in rows if r["key"] == "total_under_10.5")
+        assert row["book_odds"] == 1.95
+        assert row["book_name"] == "Bet365"
+        # Quoted AND in the feed's book map, so it was not typed by hand.
+        assert row["typed"] is False
+
+    def test_a_price_absent_from_the_book_map_is_typed(self):
+        # What a hand-entered price looks like: a number with no book behind it.
+        rows = extra(odds={"home_under_4.5": 2.40}, books={})
+        row = next(r for r in rows if r["key"] == "home_under_4.5")
+        assert row["book_odds"] == 2.40
+        assert row["typed"] is True
+        assert row["book_name"] is None
+
+    def test_an_unpriced_under_claims_nothing(self):
+        # No price means no provenance to report, not a book named beside a blank.
+        rows = extra(odds={}, books={"away_under_3.5": "Pinnacle"})
+        row = next(r for r in rows if r["key"] == "away_under_3.5")
+        assert row["book_odds"] is None
+        assert row["book_name"] is None
+        assert row["typed"] is False
+
+    def test_the_feed_price_is_carried_through(self):
+        rows = extra(odds={"total_under_9.5": 2.10},
+                     books={"total_under_9.5": "Betano"},
+                     better={"total_under_9.5": 2.25})
+        row = next(r for r in rows if r["key"] == "total_under_9.5")
+        assert row["feed_price"] == 2.25
+
+    def test_every_extra_row_has_the_three_fields(self):
+        # Shaped "exactly like build_markets' rows" is the docstring's claim, and these
+        # three were the ones missing from it.
+        for row in extra(odds={"total_under_10.5": 1.95}):
+            for field in ("book_name", "typed", "feed_price"):
+                assert field in row, (row["key"], field)
+
+    def test_it_still_works_with_no_maps_at_all(self):
+        # Both default to {}: `key not in books` must not raise on None.
+        rows = extra(odds={"total_under_10.5": 1.95})
+        row = next(r for r in rows if r["key"] == "total_under_10.5")
+        assert row["typed"] is True
+        assert row["book_name"] is None

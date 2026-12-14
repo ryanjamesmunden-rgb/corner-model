@@ -904,7 +904,10 @@ def build_markets(lambdas: dict, odds: Dict[str, float],
         lambdas, odds, team_ge=nb_ge, total_ge=poisson_ge, fair_odds=fair_odds,
         ev_percent=ev_percent, tier_for_ev=tier_for_ev,
         team_lines=TEAM_LINES, total_lines=TOTAL_LINES,
-        pairs=markets.pair_counts(home, away) if (home or away) else None))
+        pairs=markets.pair_counts(home, away) if (home or away) else None,
+        # THE TWO MAPS THE OVER PATH ABOVE ALREADY USES. Without them every under on the
+        # site reported no bookmaker and `typed: False` — see build_extra_markets.
+        books=books, better=better))
     return rows
 
 

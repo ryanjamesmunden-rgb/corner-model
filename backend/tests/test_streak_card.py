@@ -46,7 +46,29 @@ class TestWhatARowMayClaim:
 
     def test_the_quote_and_the_ev_print_together(self):
         line = streak_card.render_row(row(fair=2.24, book=2.50, ev=11.6))
-        assert "2.24" in line and "💰2.50" in line and "+12%" in line
+        assert "2.24 📉 2.50" in line and "+12%" in line
+
+    def test_a_priced_row_breaks_onto_a_second_line(self):
+        # Three numbers plus a date runs past a phone's width and wraps mid-figure
+        # wherever the client decides, so the break is made here instead.
+        out = streak_card.render_row(row(name="Tottenham", line="3+", run=25,
+                                         fair=1.24, book=1.06, ev=-16.0),
+                                     with_date=False)
+        head, price = out.split("\n")
+        assert head.endswith("3+ Tottenham 25/25")
+        assert price == "1.24 📉 1.06 ❌ -16%"
+
+    def test_an_unpriced_row_stays_on_one_line(self):
+        # A second line holding a single number would read as a missing quote.
+        out = streak_card.render_row(row(fair=3.42, book=None), with_date=False)
+        assert "\n" not in out and out.endswith("3.42")
+
+    def test_the_mark_follows_the_sign_of_the_ev(self):
+        assert "✅" in streak_card.render_row(row(book=2.5, ev=11.6))
+        assert "❌" in streak_card.render_row(row(book=1.06, ev=-16.0))
+
+    def test_no_money_bag(self):
+        assert "💰" not in streak_card.render_row(row(book=2.5, ev=11.6))
 
     def test_the_streak_column_is_the_run_not_the_window(self):
         # The endpoint is asked for 5-from-5, so hits/window reads "5/5" on every row and
@@ -73,9 +95,11 @@ class TestTheDateSwitch:
         assert "Date" in streak_card.render([row()], with_date=True)
         assert "Date" not in streak_card.render([row()], with_date=False)
 
-    def test_the_header_names_an_odds_column_only_when_some_row_is_priced(self):
-        assert "Odds" not in streak_card.render([row(book=None)])
-        assert "Odds" in streak_card.render([row(book=2.5, ev=10.0)])
+    def test_the_second_header_line_appears_only_when_some_row_breaks(self):
+        # It describes the second line of a row; with nothing priced it would promise an
+        # odds column the post does not have.
+        assert "Best odds" not in streak_card.render([row(book=None)])
+        assert "Best odds" in streak_card.render([row(book=2.5, ev=10.0)])
 
 
 class TestOrdering:

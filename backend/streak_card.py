@@ -147,20 +147,25 @@ def render_row(row: dict, with_date: bool = True) -> str:
     run = run_length(row)
     bits = [f"{flag_for(row.get('league_id'))} {row['line_label']} {row['name']}",
             f"{run}/{run}"]
-    if fair is not None:
-        bits.append(f"{fair:.2f}")
-    # THE BOOK PRICE AND THE EV TRAVEL TOGETHER OR NOT AT ALL. An EV is a comparison
-    # between the model and a quote; printed without the quote it is a number the reader
-    # cannot check and cannot bet.
-    if book is not None:
-        bits.append(f"💰{book:.2f}")
-        if ev is not None:
-            bits.append(f"{ev:+.0f}%")
     if with_date:
         k = kickoff(row)
         if k:
             bits.append(f"📅 {k.astimezone(LONDON):%a %H:%M}")
-    return "🚩 " + " ".join(bits)
+    head = "🚩 " + " ".join(bits)
+
+    # THE BOOK PRICE AND THE EV TRAVEL TOGETHER OR NOT AT ALL. An EV is a comparison
+    # between the model and a quote; printed without the quote it is a number the reader
+    # cannot check and cannot bet.
+    #
+    # A PRICED ROW BREAKS, AN UNPRICED ONE DOES NOT. Three numbers plus a date runs past
+    # the width of a phone and wraps wherever the client decides, which puts the break
+    # mid-figure. A row carrying only the model price is short enough to stay on one line,
+    # and giving it a second line holding one number would look like a missing quote.
+    if book is None:
+        return head if fair is None else f"{head} {fair:.2f}"
+    mark = "✅" if (ev is not None and ev >= 0) else "❌"
+    price = f"{fair:.2f} 📉 {book:.2f}" if fair is not None else f"📉 {book:.2f}"
+    return f"{head}\n{price} {mark}" + (f" {ev:+.0f}%" if ev is not None else "")
 
 
 def render(rows: List[dict], with_date: bool = True, total: Optional[int] = None,
@@ -172,12 +177,15 @@ def render(rows: List[dict], with_date: bool = True, total: Optional[int] = None
     """
     picked = sorted([r for r in rows if eligible(r, now)], key=rank_key)[:MAX_ROWS]
     header = ["🔥 Corner streak finder (highest stats overall)"]
-    cols = ["Line & team", "Streak", "Model price"]
-    if any((r.get("projection") or {}).get("book_odds") is not None for r in picked):
-        cols.append("Odds")
+    cols = ["Line & team", "Streak"]
     if with_date:
         cols.append("Date")
+    cols.append("Model price")
     header.append("🚩 " + " / ".join(cols))
+    # The second header line describes the second ROW line, so it appears only when some
+    # row actually breaks — otherwise it promises an odds column the post does not have.
+    if any((r.get("projection") or {}).get("book_odds") is not None for r in picked):
+        header.append("📊 Model 📉 Best odds / EV")
     body = [render_row(r, with_date) for r in picked]
     more = (total if total is not None else len(rows)) - len(picked)
     tail = [f"+{more} more on the site {SITE}"] if more > 0 else [SITE]

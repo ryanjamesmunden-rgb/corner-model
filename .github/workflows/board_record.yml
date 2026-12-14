@@ -35,6 +35,10 @@ on:
         description: "How far back for the projection record (blank = 90)"
         required: false
         default: ""
+      top:
+        description: "How many of the highest-projected settled games to list (blank = 25)"
+        required: false
+        default: ""
 
 concurrency:
   group: corner-board-record
@@ -61,6 +65,7 @@ jobs:
           TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
           WEEKS: ${{ inputs.weeks }}
           DAYS: ${{ inputs.days }}
+          TOP: ${{ inputs.top }}
         run: |
           set -u
           get () {
@@ -76,9 +81,10 @@ jobs:
           get "results/boards?weeks=${WEEKS:-26}&token=$TOOLS_TOKEN" boards.json && ok_boards=1
           get "projections/record?days=${DAYS:-90}&token=$TOOLS_TOKEN" proj.json && ok_proj=1
 
-          python3 - "$ok_boards" "$ok_proj" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 - "$ok_boards" "$ok_proj" "${TOP:-25}" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import json, sys
           ok_boards, ok_proj = sys.argv[1] == "1", sys.argv[2] == "1"
+          top_n = max(1, min(int(sys.argv[3] or 25), 200))
 
           def num(v, suffix="", dp=1):
               return "—" if v is None else f"{v:.{dp}f}{suffix}"
@@ -108,9 +114,69 @@ jobs:
               print("A projection is a number about a game, not a bet, so there is no "
                     "win or loss here: what is graded is which side of each line the "
                     "number called, and how far out it was.\n")
-              print("```")
-              print(json.dumps(p, indent=1)[:3000])
-              print("```")
+              print(f"{p.get('settled', 0)} settled of {p.get('games', 0)} over "
+                    f"{p.get('snapshots', 0)} snapshots · bias "
+                    f"{num(p.get('bias'), ' corners', 2)} · mean absolute error "
+                    f"{num(p.get('mean_abs_error'), '', 2)}\n")
+
+              print("### Where it is accurate, and where it is not\n")
+              print("| Band | Settled | Projected | Actual | Bias |")
+              print("|---|---|---|---|---|")
+              for b in p.get("bands") or []:
+                  print(f"| {b.get('band')} | {b.get('settled', 0)} "
+                        f"| {num(b.get('avg_projected'), '', 2)} "
+                        f"| {num(b.get('avg_actual'), '', 2)} "
+                        f"| {num(b.get('bias'), '', 2)} |")
+              print()
+
+              print("### By line — which side the number called, and whether it landed\n")
+              print("| Line | Settled | Overall | Over called | Over hit | "
+                    "Under called | Under hit |")
+              print("|---|---|---|---|---|---|---|")
+              for L in p.get("lines") or []:
+                  o, u = L.get("over") or {}, L.get("under") or {}
+                  print(f"| {L.get('line')} | {L.get('settled', 0)} "
+                        f"| {num(L.get('rate'), '%')} | {o.get('called', 0)} "
+                        f"| {num(o.get('rate'), '%')} | {u.get('called', 0)} "
+                        f"| {num(u.get('rate'), '%')} |")
+              print()
+
+              # THE ROWS, NOT A SAMPLE OF THEM. The endpoint carries the settled games so a
+              # reader can check any line of the summary against a match they remember, and
+              # the first version of this printed the whole payload truncated to 3,000
+              # characters — which cut the rows off entirely and left the summary
+              # unverifiable, the one thing they are there to prevent.
+              #
+              # SORTED BY WHAT THE MODEL SAID, NOT BY WHAT HAPPENED. Ranking these by actual
+              # corners would be picking the winners after the fact: the question is whether
+              # the games the board called busiest actually were.
+              rows = [r for r in (p.get("rows") or []) if r.get("actual") is not None]
+              rows.sort(key=lambda r: -(r.get("projected") or 0))
+              pick = rows[:top_n]
+              print(f"### The {len(pick)} highest-projected settled games\n")
+              if not pick:
+                  print("None settled in this range.\n")
+              else:
+                  print("| Kick-off | Fixture | Projected | Actual | Diff |")
+                  print("|---|---|---|---|---|")
+                  for r in pick:
+                      ko = str(r.get("kickoff") or "")[:16].replace("T", " ")
+                      print(f"| {ko} | {r.get('home')} v {r.get('away')} "
+                            f"| {num(r.get('projected'), '', 2)} | {r.get('actual')} "
+                            f"| {num(r.get('error'), '', 1)} |")
+                  print()
+                  # WHAT AN ACCA OFF THIS LIST WOULD HAVE DONE, at the lines these games are
+                  # actually bought at. Every leg must land, so the product of the hit rates
+                  # is the number that matters and a per-leg rate flatters it badly.
+                  acts = [r["actual"] for r in pick]
+                  print("| Line | Legs landing | Rate | All of them |")
+                  print("|---|---|---|---|")
+                  for line in (8.5, 9.5, 10.5, 11.5):
+                      hit = sum(1 for a in acts if a > line)
+                      rate = hit / len(acts)
+                      print(f"| over {line} | {hit}/{len(acts)} | {rate * 100:.1f}% "
+                            f"| {'yes' if hit == len(acts) else 'NO'} |")
+                  print()
           else:
               print("## Projection board\n\nCould not be fetched — see the log above.\n")
           PY

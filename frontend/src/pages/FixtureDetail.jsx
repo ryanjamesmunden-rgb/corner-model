@@ -8,6 +8,7 @@ import {
 import FixtureSuggestion from "@/components/FixtureSuggestion";
 import { BackButton, BackPanel } from "@/components/BackBet";
 import StarButton from "@/components/StarButton";
+import TeamLink from "@/components/TeamLink";
 import ShareButtons from "@/components/ShareButtons";
 import PostPick from "@/components/PostPick";
 import { fixtureStreakShare, mismatchShare } from "@/lib/shareText";
@@ -265,8 +266,16 @@ export default function FixtureDetail() {
               be found. */}
           <div className="flex items-start gap-2">
             <StarButton fixtureId={fixture.fixture_id} size="lg" />
+            {/* THE NAMES ARE LINKS NOW. They were the most clicked-looking text on the
+                page and went nowhere; each one opens that side's own page, with its venue
+                splits and what it has coming up. Plain text when the fixture document
+                carries no team id, rather than a dead link. */}
             <h1 className="font-head text-2xl sm:text-3xl font-bold tracking-tight">
-              {fixture.home_name} <span className="text-muted-foreground font-normal">vs</span> {fixture.away_name}
+              <TeamLink teamId={fixture.home_team_id} name={fixture.home_name}
+                testId="fixture-home-link" />
+              {" "}<span className="text-muted-foreground font-normal">vs</span>{" "}
+              <TeamLink teamId={fixture.away_team_id} name={fixture.away_name}
+                testId="fixture-away-link" />
             </h1>
           </div>
           <p className="font-mono-data text-xs text-muted-foreground mt-1">
@@ -423,8 +432,10 @@ export default function FixtureDetail() {
 
       {/* Who is playing, in words. */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 sm:gap-4">
-        <TeamRead name={fixture.home_name} profile={home_team.profile} where="home" />
-        <TeamRead name={fixture.away_name} profile={away_team.profile} where="away" />
+        <TeamRead name={fixture.home_name} profile={home_team.profile} where="home"
+          teamId={fixture.home_team_id} />
+        <TeamRead name={fixture.away_name} profile={away_team.profile} where="away"
+          teamId={fixture.away_team_id} />
       </div>
 
       {/* WHAT A POSTED PICK QUOTES. Directly under the two "in words" cards, because it
@@ -2297,12 +2308,14 @@ const TRAIT_TONE = {
 };
 const TRAIT_ICON = { attack: Flame, defence: Shield, venue: MapPin };
 
-function TeamRead({ name, profile, where }) {
+function TeamRead({ name, profile, where, teamId }) {
   if (!profile) return null;
   return (
     <div className="bg-card border border-border rounded-lg p-4" data-testid={`team-read-${where}`}>
       <div className="flex items-center gap-2 mb-2">
-        <h3 className="font-head font-semibold text-sm truncate" title={name}>{name}</h3>
+        <h3 className="font-head font-semibold text-sm truncate" title={name}>
+          <TeamLink teamId={teamId} name={name} testId={`team-read-link-${where}`} />
+        </h3>
         <span className="ml-auto shrink-0 font-mono-data text-[10px] text-muted-foreground">
           {profile.games} {where} game{profile.games === 1 ? "" : "s"}
         </span>

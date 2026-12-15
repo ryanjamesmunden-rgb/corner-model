@@ -4701,6 +4701,7 @@ TOOL_SCRIPTS = {"backfill_shots": "backfill_shots.py", "measure_features": "meas
                 # Whether "strong side away in a UEFA tie" beats the same strength gap
                 # measured in domestic football, for the away side's UNDER.
                 "measure_euro_away": "measure_euro_away.py",
+                "measure_suppression": "measure_suppression.py",
                 "measure_verified_window": "measure_verified_window.py",
                 "measure_mismatch_board": "measure_mismatch_board.py",
                 "night_results": "night_results.py",
@@ -4750,6 +4751,9 @@ TOOL_COOLDOWN = {"backfill_shots": 600, "measure_features": 120,
                  # Same shape again, and the UEFA bucket only grows on a European
                  # matchweek, so there is even less reason to re-run it often.
                  "measure_euro_away": 120,
+                 # Same shape again: one pass over fixture_stats with a venue history
+                 # per team, and the answer only moves when the sync adds finished games.
+                 "measure_suppression": 120,
                  # Same shape as chase_filter: one pass over fixture_stats with a 20-game
                  # venue history per team, and the answer only moves when the sync adds
                  # finished games.
@@ -4821,6 +4825,13 @@ MEASURE_MODES = {
     # has to beat the same bucket measured domestically before the competition has earned
     # a place in the rule, and this scores both on one population so they compare.
     "euro_away": ("measure_euro_away", [], False),
+    # DO TWO TIGHT DEFENCES SUPPRESS THE TOTAL, OR IS IT THE STRENGTH GAP. The fixture
+    # page prints a note when both sides concede below 0.85 of their league at the venue
+    # they are about to play. "Both defences tight" and "one side is much better" travel
+    # together -- Benfica v Braga was both -- and chase_filter already measured the second
+    # at 4.6-4.9 points. So every bucket here is also cut by the gap band, and the note
+    # only earns its place if a both-tight mismatch beats an ordinary mismatch.
+    "suppression": ("measure_suppression", [], False),
     # SHOULD THE VERIFIED CARD READ 10 VENUE GAMES OR 20. `_src` hands it `real_matches`
     # (20 games, so ~10 a venue) while the fixture page's own panels read `history_matches`
     # (40, so ~20), and the two flip verdicts on real rows. Walk-forward, both windows

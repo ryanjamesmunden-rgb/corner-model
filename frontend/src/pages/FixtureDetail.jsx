@@ -5,6 +5,7 @@ import {
   ArrowLeft, TrendingUp, TrendingDown, ClipboardPaste, Flame, Shield, MapPin, Swords,
   Lock, History, BarChart3, Video, Search,
 } from "lucide-react";
+import FixtureSuggestion from "@/components/FixtureSuggestion";
 import StarButton from "@/components/StarButton";
 import ShareButtons from "@/components/ShareButtons";
 import PostPick from "@/components/PostPick";
@@ -208,6 +209,54 @@ export default function FixtureDetail() {
     { key: "away", label: `${fixture.away_name} Corners`, team: away_team, venue: false },
   ];
 
+  // THE SUGGESTION PANEL'S INPUTS, BUILT FROM THE SAME ARRAYS THE LADDERS COLOUR BY.
+  //
+  // Derived here rather than inside the panel so the two cannot disagree. Two things have
+  // to match the ladders exactly or the panel contradicts the evidence under it:
+  //
+  //   VENUE. A team's rungs are coloured by its games at THIS venue — `recent` filtered
+  //   on `home`, counting `won` for its own corners and `conceded` for the opponent's.
+  //
+  //   WINDOW. The ladders default to the last ten (clampWindow: `Math.min(10, max)`).
+  //   Benfica carry 19 home games in `recent`, so a panel reading all of them printed
+  //   "53% in 19 games" above a ladder showing ten — the same claim, two samples.
+  //
+  // BOTH ENDS, because one is not a matchup. See the note on `score`.
+  const PANEL_WINDOW = 10;
+  const atVenue = (team, atHome, field) =>
+    (team?.recent || []).filter((g) => g.home === atHome && g[field] != null)
+      .slice(0, PANEL_WINDOW).map((g) => g[field]);
+  const matchTotals = (team, atHome) =>
+    (team?.recent || []).filter((g) => g.home === atHome && g.total != null)
+      .slice(0, PANEL_WINDOW).map((g) => g.total);
+  const suggestionGroups = [
+    { key: "total", label: "Match total",
+      markets: model.markets.filter((m) => m.group === "total"),
+      // Both sides' games at the venue they are about to play, which is how the
+      // match-total table counts them. No opponent end: a total has only the one.
+      values: [...matchTotals(home_team, true), ...matchTotals(away_team, false)] },
+    { key: "home", label: fixture.home_name,
+      markets: model.markets.filter((m) => m.group === "home"),
+      values: atVenue(home_team, true, "won"),
+      against: atVenue(away_team, false, "conceded") },
+    { key: "away", label: fixture.away_name,
+      markets: model.markets.filter((m) => m.group === "away"),
+      values: atVenue(away_team, false, "won"),
+      against: atVenue(home_team, true, "conceded") },
+  ];
+  // WHAT EACH DEFENCE ALLOWS AT THIS VENUE, for the suppression note. Off the splits
+  // rather than `recent`, because the rows carry corners but no shots — and the split
+  // keeps the two game counts apart, so a shot-coverage gap reads as a thinner sample
+  // instead of dragging the average toward zero.
+  const defences = {
+    home: home_team?.splits?.home?.[String(PANEL_WINDOW)],
+    away: away_team?.splits?.away?.[String(PANEL_WINDOW)],
+    leagueCorners: data.league_avg_corners,
+    leagueShots: data.league_avg_shots,
+    homeName: fixture.home_name,
+    awayName: fixture.away_name,
+  };
+
   return (
     <div className="space-y-2.5 sm:space-y-4" data-testid="fixture-detail-page">
       <button onClick={() => navigate(-1)} data-testid="back-btn" className="flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition-colors duration-150">
@@ -303,6 +352,12 @@ export default function FixtureDetail() {
           </div>
         </div>
       </div>
+
+      {/* WHETHER THE GAME IS WORTH ANYTHING, BEFORE ANY SCROLLING. Directly under the
+          header because that is the question a reader arrives with, and answering it at
+          the bottom of three ladders is answering it after they have left. Blurred
+          boards have no prices to read, so it shows nothing rather than "No value". */}
+      {!blurred && <FixtureSuggestion groups={suggestionGroups} defences={defences} />}
 
       {/* THE CAVEAT SITS ABOVE THE NUMBERS, not in a footnote under them.
           Everything below this line — the splits, the traits, the corner ladders, the

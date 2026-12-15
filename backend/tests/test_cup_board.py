@@ -672,3 +672,34 @@ class TestTheCompetitionsOwnGames:
                         played=[self.tie("ucl-9", BUSY, QUIET, 8, 2,
                                          "2026-11-03T20:00:00Z")])
         assert d["home_team"]["recent"], "the domestic games were dropped"
+
+
+class TestTheShotsYardstick:
+    """`league_avg_shots` is the yardstick the suppression note measures a defence against
+    — the one that says Benfica facing 7.4 shots at home is quiet rather than ordinary.
+
+    It is computed from the same pool as `league_avg_corners`, which is what this pins: a
+    cup tie reaches outside the fixture's own league for its teams, and if the shots half
+    had been built off a narrower query it would come back 0.0 on exactly the fixtures the
+    corner half was widened to cover. Zero is not a lie — the note reads it as "cannot
+    measure" — but it would silence the note on every cup tie for no reason."""
+
+    def detail(self, monkeypatch, teams, fixtures, fid):
+        monkeypatch.setattr(server, "db", FakeDB(teams, fixtures))
+        return run(server.fixture_detail(fid, user={"user_id": "u1", "member": True}))
+
+    def test_a_league_fixture_carries_one(self, monkeypatch):
+        d = self.detail(monkeypatch, [BUSY, BUSY2],
+                        [fixture(DOMESTIC, "eng-pl", BUSY, BUSY2)], DOMESTIC)
+        assert d["league_avg_shots"] > 0
+
+    def test_a_cup_tie_carries_one_too(self, monkeypatch):
+        d = self.detail(monkeypatch, [BUSY, QUIET],
+                        [fixture(CUP_TIE, "ucl", BUSY, QUIET)], CUP_TIE)
+        assert d["league_avg_shots"] > 0
+
+    def test_it_is_measured_from_the_same_pool_as_the_corner_average(self, monkeypatch):
+        # BUSY takes 16 shots a game, QUIET 10, so a pool holding both averages 13.
+        d = self.detail(monkeypatch, [BUSY, QUIET],
+                        [fixture(CUP_TIE, "ucl", BUSY, QUIET)], CUP_TIE)
+        assert 12.5 <= d["league_avg_shots"] <= 13.5

@@ -1,4 +1,5 @@
-import { bestOf, breakEven, eligible, reason, recordPct, score, suggest } from "./suggestion";
+import { bestOf, breakEven, eligible, reason, recordPct, runAcross, runOf, score,
+         suggest } from "./suggestion";
 
 const mk = (over) => ({ key: "home_over_4.5", group: "home", line: 4.5, label: "Over 4.5",
                         prob: 60, fair_odds: 1.67, book_odds: 2.00, ev: 20, ...over });
@@ -225,5 +226,163 @@ describe("measuring both ends", () => {
     const s = score(rung, [], bragaShipped);
     expect(s.pct).toBeNull();
     expect(s.weak).toBe(0);
+  });
+});
+
+// ─────────────────── THE LANDING FLOOR AND THE THREE TIERS ───────────────────
+//
+// Added after a reader found `Over 13.5 @ 5.50` leading a fixture page. Arithmetically
+// it was value: 13.5 at that price needs 18.2%, and a side clearing 14 corners in 4 of
+// 20 games has a positive margin and a positive EV. As the first thing on the page it
+// loses four times in five.
+
+const mkt = (over) => ({ key: "k", label: "Over 9.5", group: "total", line: 9.5,
+                         book_odds: 2.00, ev: 20, ...over });
+
+describe("MIN_LAND_PCT", () => {
+  it("refuses the long line that started this — positive margin, 20% record", () => {
+    // 14+ in 4 of 20. At 5.50 break-even is 18.2%, so margin is +1.8 and EV is positive.
+    const values = [...Array(4).fill(15), ...Array(16).fill(8)];
+    const m = mkt({ label: "Over 13.5", line: 13.5, book_odds: 5.50, ev: 10 });
+    const s = score(m, values, undefined, [values]);
+    expect(s.weak).toBe(20);
+    expect(s.margin).toBeGreaterThan(0);        // the old rule admitted it
+    expect(bestOf([m], values, undefined, [values])).toBe(null);
+  });
+
+  it("admits the same shape once it lands more often than not", () => {
+    const values = [...Array(11).fill(15), ...Array(9).fill(8)];   // 55%
+    const m = mkt({ label: "Over 13.5", line: 13.5, book_odds: 5.50, ev: 10 });
+    expect(bestOf([m], values, undefined, [values])).not.toBe(null);
+  });
+
+  it("holds the boundary at the floor itself", () => {
+    const at = [...Array(10).fill(12), ...Array(10).fill(2)];      // exactly 50%
+    const under = [...Array(9).fill(12), ...Array(11).fill(2)];    // 45%
+    const m = mkt();
+    expect(bestOf([m], at, undefined, [at])).not.toBe(null);
+    expect(bestOf([m], under, undefined, [under])).toBe(null);
+  });
+
+  it("still allows an unmeasured rung, which is not the same as a refuted one", () => {
+    expect(bestOf([mkt()], [], undefined, [])).not.toBe(null);
+  });
+});
+
+describe("runOf", () => {
+  it("counts the CURRENT run, from the most recent game", () => {
+    expect(runOf([12, 12, 12, 4, 12, 12], 10)).toBe(3);
+  });
+
+  it("is zero when the most recent game missed", () => {
+    // A side that cleared the line six times then missed last week is not on a run.
+    expect(runOf([4, 12, 12, 12, 12, 12, 12], 10)).toBe(0);
+  });
+
+  it("counts them all when none missed", () => {
+    expect(runOf([12, 12, 12], 10)).toBe(3);
+  });
+
+  it("has no run with no games", () => {
+    expect(runOf([], 10)).toBe(0);
+    expect(runOf(undefined, 10)).toBe(0);
+  });
+});
+
+describe("runAcross", () => {
+  it("takes the shorter of the two ends", () => {
+    // One side on 8, the opponent on 2. The fire emoji may not claim 8.
+    expect(runAcross([[12, 12, 12, 12, 12, 12, 12, 12], [12, 12, 3]], 10)).toBe(2);
+  });
+
+  it("ignores an empty sequence rather than scoring it zero", () => {
+    expect(runAcross([[12, 12, 12, 12, 12, 12], []], 10)).toBe(6);
+  });
+
+  it("is null when nothing can be measured", () => {
+    expect(runAcross([[], []], 10)).toBe(null);
+    expect(runAcross(undefined, 10)).toBe(null);
+  });
+});
+
+describe("tiers", () => {
+  const hot = [...Array(9).fill(12), 2];                 // 90%, run of 9
+  const warm = [2, ...Array(9).fill(12)];                // 90%, run of 0
+  const ok = [2, ...Array(6).fill(12), 2, 2, 2];         // 60%, run of 0
+
+  it("calls a current run of 5 at both ends a streak", () => {
+    expect(score(mkt(), hot, hot, [hot, hot]).tier).toBe("streak");
+  });
+
+  it("calls 8 in 10 without a current run hot, not a streak", () => {
+    const s = score(mkt(), warm, warm, [warm, warm]);
+    expect(s.weak).toBe(90);
+    expect(s.run).toBe(0);
+    expect(s.tier).toBe("hot");
+  });
+
+  it("calls an ordinary winner value", () => {
+    expect(score(mkt(), ok, undefined, [ok]).tier).toBe("value");
+  });
+
+  it("will not call it a streak when the opponent's run is short", () => {
+    // The Benfica 9+ mistake in a brighter colour: one side on 9, the other on 1.
+    const opp = [12, 2, 12, 12, 12, 12, 12, 12, 12, 12];
+    const s = score(mkt(), hot, opp, [hot, opp]);
+    expect(s.run).toBe(1);
+    expect(s.tier).not.toBe("streak");
+  });
+
+  it("has no tier with no record", () => {
+    expect(score(mkt(), [], undefined, []).tier).toBe(null);
+  });
+});
+
+describe("the headline leads with the strongest tier", () => {
+  const streaky = [...Array(10).fill(12)];                // 100%, run of 10
+  const thin = [2, ...Array(11).fill(12), ...Array(8).fill(2)]; // 55%, run of 0
+
+  it("puts a streak above a bigger margin that is only value", () => {
+    const groups = [
+      { key: "total", label: "Match total",
+        markets: [mkt({ label: "Over 9.5", book_odds: 3.00, ev: 60 })],
+        values: thin, sequences: [thin] },
+      { key: "home", label: "Home",
+        markets: [mkt({ label: "Over 9.5", book_odds: 1.80, ev: 10 })],
+        values: streaky, against: streaky, sequences: [streaky, streaky] },
+    ];
+    const { main } = suggest(groups);
+    expect(main.key).toBe("home");
+    expect(main.tier).toBe("streak");
+  });
+
+  it("puts the longer run first when both are streaks", () => {
+    const five = [...Array(5).fill(12), 2, 12, 12, 12, 12];
+    const groups = [
+      { key: "total", label: "Match total", markets: [mkt()],
+        values: five, sequences: [five] },
+      { key: "home", label: "Home", markets: [mkt()],
+        values: streaky, sequences: [streaky] },
+    ];
+    expect(suggest(groups).main.key).toBe("home");
+  });
+
+  it("carries the tier onto every row for the colour", () => {
+    const { rows } = suggest([{ key: "home", label: "Home", markets: [mkt()],
+                               values: streaky, sequences: [streaky] }]);
+    expect(rows[0].tier).toBe("streak");
+  });
+});
+
+describe("the reason names the run", () => {
+  it("spells out what the fire emoji is claiming", () => {
+    const streaky = [...Array(10).fill(12)];
+    const row = { best: score(mkt(), streaky, streaky, [streaky, streaky]) };
+    expect(reason(row)).toContain("run of 10");
+  });
+
+  it("says nothing about a run when there is not one", () => {
+    const ok = [2, ...Array(6).fill(12), 2, 2, 2];   // 60%, most recent missed
+    expect(reason({ best: score(mkt(), ok, undefined, [ok]) })).not.toContain("run of");
   });
 });

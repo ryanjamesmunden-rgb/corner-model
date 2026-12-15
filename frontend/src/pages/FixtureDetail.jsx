@@ -234,7 +234,12 @@ export default function FixtureDetail() {
       markets: model.markets.filter((m) => m.group === "total"),
       // Both sides' games at the venue they are about to play, which is how the
       // match-total table counts them. No opponent end: a total has only the one.
-      values: [...matchTotals(home_team, true), ...matchTotals(away_team, false)] },
+      values: [...matchTotals(home_team, true), ...matchTotals(away_team, false)],
+      // THE RUN IS MEASURED ON EACH SIDE SEPARATELY. `values` above is two teams'
+      // games joined end to end, which is right for a hit rate and wrong for a streak:
+      // a run counted across the join is the home side's run wearing the fixture's
+      // name. Passed apart, the streak is the one BOTH sides are currently on.
+      sequences: [matchTotals(home_team, true), matchTotals(away_team, false)] },
     { key: "home", label: fixture.home_name,
       markets: model.markets.filter((m) => m.group === "home"),
       values: atVenue(home_team, true, "won"),

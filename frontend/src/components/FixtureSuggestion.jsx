@@ -1,5 +1,11 @@
-import { Target, Check, Minus } from "lucide-react";
-import { reason, suggest } from "@/lib/suggestion";
+import { useEffect, useMemo, useState } from "react";
+import { Target, Check, Minus, Video } from "lucide-react";
+import { pickIndex, reason, suggest, whyNotSuggested } from "@/lib/suggestion";
+import { BackButton, BackPanel } from "@/components/BackBet";
+import StoryButton from "@/components/StoryButton";
+import { renderSuggestionStory, renderSuggestionWide } from "@/lib/storyImage";
+import { canRecord, extFor, recordStoryVideo } from "@/lib/storyVideo";
+import { suggestionThread } from "@/lib/suggestionShare";
 
 // WHETHER THIS GAME IS WORTH ANYTHING, BEFORE THE READER SCROLLS.
 //
@@ -23,6 +29,13 @@ import { reason, suggest } from "@/lib/suggestion";
 // Cyan is the site's own accent (--primary), so the strongest claim wears the brand
 // colour and the ordinary one wears the green that means "edge" everywhere else here.
 // The tier itself is decided in lib/suggestion.js; this file only paints it.
+//
+// THE LINE PICKER, AND WHY THE SUGGESTION IS STILL THE DEFAULT. Each row carries the whole
+// priced ladder and a slider across it, so a reader can move off the suggested rung and
+// see what the next one up costs. The slider STARTS on the suggested line, so a reader who
+// touches nothing sees what this panel showed before the picker existed; moving it is an
+// explicit act, and a chosen line the floors would refuse says so in words rather than
+// quietly keeping the tick.
 
 const TONE = {
   streak: { text: "text-primary", chip: "bg-primary/15 border-primary/45 text-primary" },
@@ -32,59 +45,114 @@ const TONE = {
 };
 const tone = (tier) => TONE[tier] || TONE.value;
 
-const Row = ({ row, dim }) => {
-  const r = reason(row);
-  const t = tone(row.tier);
+const Row = ({ row, dim, fixtureId, picked, onPick, backing, onBacking }) => {
+  const ladder = row.ladder || [];
+  // Resolved from the market key each render rather than held as an index, so a ladder
+  // that changes length under us (a price arriving, a sync) cannot leave the slider
+  // pointing at a different rung than the one named beside it.
+  const at = pickIndex(ladder, picked, row.startKey);
+  const pick = ladder[at] || row.best;
+  const t = tone(pick?.tier || row.tier);
+  const r = reason({ best: pick });
+  const warn = whyNotSuggested(pick);
+  const m = pick?.market;
+  const isBacking = m && backing === m.key;
+
   return (
     <div data-testid={`suggestion-${row.key}`}
-      className="flex items-start justify-between gap-3 py-2 border-t border-border/50 first:border-t-0">
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5">
-          {row.tier === "streak"
-            ? <span className="text-[13px] leading-none shrink-0" aria-hidden="true">🔥</span>
-            : row.value
-              ? <Check className={`h-3.5 w-3.5 shrink-0 ${t.text}`} />
-              : <Minus className="h-3.5 w-3.5 shrink-0 text-muted-foreground/50" />}
-          <span className={`text-xs uppercase tracking-wider ${dim ? "text-muted-foreground/60" : "text-muted-foreground"}`}>
-            {row.label}
-          </span>
-        </div>
-        {row.value ? (
-          <>
-            <p className="font-mono-data text-sm mt-1 ml-5">
-              <span className="text-foreground">{row.best.market.label}</span>
-              <span className="text-muted-foreground"> @ </span>
-              <span className="text-foreground">{row.best.price.toFixed(2)}</span>
-              {row.best.market.book_name && (
-                <span className="text-muted-foreground text-xs"> {row.best.market.book_name}</span>
+      className="py-2 border-t border-border/50 first:border-t-0">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            {pick?.tier === "streak"
+              ? <span className="text-[13px] leading-none shrink-0" aria-hidden="true">🔥</span>
+              : pick?.suggestable
+                ? <Check className={`h-3.5 w-3.5 shrink-0 ${t.text}`} />
+                : <Minus className="h-3.5 w-3.5 shrink-0 text-muted-foreground/50" />}
+            <span className={`text-xs uppercase tracking-wider ${dim ? "text-muted-foreground/60" : "text-muted-foreground"}`}>
+              {row.label}
+            </span>
+          </div>
+          {pick ? (
+            <>
+              <p className="font-mono-data text-sm mt-1 ml-5">
+                <span className="text-foreground">{m.label}</span>
+                <span className="text-muted-foreground"> @ </span>
+                <span className="text-foreground">{pick.price.toFixed(2)}</span>
+                {m.book_name && (
+                  <span className="text-muted-foreground text-xs"> {m.book_name}</span>
+                )}
+                {/* A HAND-TYPED PRICE SAYS SO HERE TOO. The ladder flags it further down,
+                    but this panel is what a reader acts on, and the one that cost 1.69u
+                    was a typed price nobody re-checked. */}
+                {!m.book_name && m.typed && (
+                  <span className="text-tone-streak-fg text-xs"> typed</span>
+                )}
+              </p>
+              {/* THE MODEL'S OWN NUMBERS, ALONGSIDE. Asked for directly: the panel printed
+                  the book price and an EV percentage, which is the conclusion without
+                  either of the two figures it was computed from. */}
+              <p className="font-mono-data text-[11px] text-muted-foreground mt-0.5 ml-5">
+                Model: {m.fair_odds != null ? Number(m.fair_odds).toFixed(2) : "—"}
+                {m.prob != null && ` (${Number(m.prob).toFixed(0)}%)`}
+                {pick.be !== null && ` · needs ${pick.be.toFixed(0)}%`}
+              </p>
+              {r && <p className="text-[11px] text-muted-foreground mt-0.5 ml-5 leading-snug">{r}</p>}
+              {warn && (
+                <p data-testid={`suggestion-warn-${row.key}`}
+                  className="text-[11px] text-tone-streak-fg mt-0.5 ml-5 leading-snug">{warn}</p>
               )}
-              {/* A HAND-TYPED PRICE SAYS SO HERE TOO. The ladder flags it further down,
-                  but this panel is what a reader acts on, and the one that cost 1.69u
-                  was a typed price nobody re-checked. */}
-              {!row.best.market.book_name && row.best.market.typed && (
-                <span className="text-tone-streak-fg text-xs"> typed</span>
-              )}
+            </>
+          ) : (
+            <p className="text-[11px] text-muted-foreground/70 mt-1 ml-5 leading-snug">
+              No line here clears the price it needs.
             </p>
-            {r && <p className="text-[11px] text-muted-foreground mt-0.5 ml-5 leading-snug">{r}</p>}
-          </>
-        ) : (
-          <p className="text-[11px] text-muted-foreground/70 mt-1 ml-5 leading-snug">
-            No line here clears the price it needs.
-          </p>
+          )}
+        </div>
+        {pick && (
+          <div className="shrink-0 text-right">
+            <div className={`font-mono-data text-sm ${pick.suggestable ? t.text : "text-muted-foreground"}`}>
+              {pick.ev > 0 ? "+" : ""}{pick.ev.toFixed(0)}%
+            </div>
+            {pick.margin !== null && (
+              // HOW OFTEN IT LANDS, not only how far it clears break-even. A reader asked
+              // for "8/10 or more" in a colour, so the number behind the colour is here.
+              <div className="font-mono-data text-[11px] text-muted-foreground">
+                {pick.weak.toFixed(0)}% · {pick.margin >= 0 ? "+" : ""}{pick.margin.toFixed(0)}pp
+              </div>
+            )}
+          </div>
         )}
       </div>
-      {row.value && (
-        <div className="shrink-0 text-right">
-          <div className={`font-mono-data text-sm ${t.text}`}>
-            {row.best.ev > 0 ? "+" : ""}{row.best.ev.toFixed(0)}%
-          </div>
-          {row.measured && (
-            // HOW OFTEN IT LANDS, not only how far it clears break-even. A reader asked
-            // for "8/10 or more" in a colour, so the number behind the colour is here.
-            <div className="font-mono-data text-[11px] text-muted-foreground">
-              {row.best.weak.toFixed(0)}% · +{row.best.margin.toFixed(0)}pp
-            </div>
+
+      {/* THE SLIDER. One step per priced rung, and only where there is more than one — a
+          single-rung ladder with a slider across it is a control that does nothing. */}
+      {ladder.length > 1 && (
+        <div className="flex items-center gap-2.5 mt-2 ml-5">
+          <input type="range" min={0} max={ladder.length - 1} step={1} value={at}
+            onChange={(e) => onPick(ladder[Number(e.target.value)]?.market?.key)}
+            aria-label={`Line for ${row.label}`}
+            data-testid={`suggestion-line-${row.key}`}
+            className="flex-1 min-w-0 h-1.5 accent-primary cursor-pointer" />
+          <span className="font-mono-data text-[11px] text-muted-foreground whitespace-nowrap">
+            {at + 1}/{ladder.length}
+            {row.bestKey && m?.key !== row.bestKey && (
+              <button onClick={() => onPick(row.bestKey)}
+                data-testid={`suggestion-reset-${row.key}`}
+                className="ml-1.5 underline underline-offset-2 decoration-dotted hover:text-foreground">
+                best
+              </button>
+            )}
+          </span>
+          {m && (
+            <BackButton market={m} open={!!isBacking}
+              onToggle={() => onBacking(isBacking ? null : m.key)} />
           )}
+        </div>
+      )}
+      {isBacking && (
+        <div className="mt-2 ml-5">
+          <BackPanel fixtureId={fixtureId} market={m} onDone={() => onBacking(null)} />
         </div>
       )}
     </div>
@@ -98,8 +166,31 @@ const Row = ({ row, dim }) => {
 // defences -- lambda is built from corners conceded -- so the note was repeating the
 // price back and then pointing the wrong way on top of it. Do not re-add it without
 // re-running that harness.
-export default function FixtureSuggestion({ groups }) {
+export default function FixtureSuggestion({ groups, fixture, fixtureId }) {
   const { rows, main } = suggest(groups);
+  // Keyed by group, holding a MARKET KEY rather than an index — see `at` in Row.
+  const [picked, setPicked] = useState({});
+  const [backing, setBacking] = useState(null);
+  // 9:16 for a story, 16:9 for X. Same toggle and the same two shapes as the form share
+  // further down the page, so a reader learns it once.
+  const [wide, setWide] = useState(false);
+  const id = fixtureId || fixture?.fixture_id || null;
+
+  // A different fixture is a different ladder, so a market key held from the last one
+  // would resolve to index -1 and silently show that group's lowest rung.
+  useEffect(() => { setPicked({}); setBacking(null); }, [id]);
+
+  const chosen = useMemo(() => rows
+    .map((row) => {
+      const ladder = row.ladder || [];
+      const at = pickIndex(ladder, picked[row.key], row.startKey);
+      return { row, pick: ladder[at] || row.best };
+    })
+    .filter((x) => x.pick), [rows, picked]);
+
+  const thread = useMemo(() => suggestionThread(fixture, chosen), [fixture, chosen]);
+  const shapeKey = `sg-${id}-${chosen.map((c) => c.pick.market?.key).join("_")}-${wide ? "w" : "s"}`;
+
   if (!rows.length) return null;
 
   return (
@@ -121,11 +212,66 @@ export default function FixtureSuggestion({ groups }) {
           </span>
         )}
       </div>
-      {rows.map((row) => <Row key={row.key} row={row} dim={!row.value} />)}
+      {rows.map((row) => (
+        <Row key={row.key} row={row} dim={!row.value} fixtureId={id}
+          picked={picked[row.key]}
+          onPick={(k) => setPicked((p) => ({ ...p, [row.key]: k }))}
+          backing={backing} onBacking={setBacking} />
+      ))}
+
+      {/* SHARING WHAT IS ON SCREEN, not what the panel would have suggested. The share key
+          carries every chosen market, so moving a slider and sharing again redraws rather
+          than handing back the cached file for the lines you moved off. */}
+      {thread && (
+        <div className="flex items-center gap-2 flex-wrap mt-3 pt-2.5 border-t border-border/50">
+          <div className="flex rounded-md bg-secondary p-0.5" data-testid="suggestion-shape">
+            {[[false, "Story"], [true, "Wide"]].map(([v, label]) => (
+              <button key={String(v)} onClick={() => setWide(v)}
+                data-testid={`suggestion-shape-${v ? "wide" : "story"}`}
+                title={v ? "16:9 for X — a portrait file gets pillarboxed there"
+                         : "9:16 for a Telegram or Instagram story"}
+                className={`text-[11px] px-2 py-1 rounded transition-colors ${
+                  wide === v ? "bg-primary text-primary-foreground font-medium"
+                             : "text-muted-foreground"}`}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <StoryButton
+            days={[{ key: shapeKey }]}
+            testId="suggestion-story"
+            label="Image"
+            title="A picture of these lines for Telegram or X"
+            render={(canvas) => (wide ? renderSuggestionWide : renderSuggestionStory)(canvas, { thread })}
+          />
+          {canRecord() && (
+            <StoryButton
+              days={[{ key: shapeKey }]}
+              testId="suggestion-video"
+              icon={Video}
+              label="Video"
+              title="A 5-second video — the rows draw in one at a time"
+              makeFile={async (day) => {
+                const canvas = document.createElement("canvas");
+                const draw = wide ? renderSuggestionWide : renderSuggestionStory;
+                const { blob, mime, type, ext } = await recordStoryVideo(canvas, (p) =>
+                  draw(canvas, { thread, progress: p }));
+                // `type`, not `mime`: a file typed "video/mp4;codecs=avc1…" is refused by
+                // the Android share sheet. Same reason the form share does this.
+                const container = extFor(mime);
+                return new File([blob], `corner-model-${day.key}.${ext || container}`,
+                                { type: type || `video/${container}` });
+              }}
+            />
+          )}
+        </div>
+      )}
+
       <p className="text-[11px] text-muted-foreground/70 mt-2.5 leading-snug">
         Priced 1.60–7.00, +5% EV or better, landed in more than half its games, and the
         venue record at or above what the price needs. 🔥 is a current run of 5 at both
-        ends; cyan is 8 in 10 or better. The ladders below are the evidence this reads.
+        ends; cyan is 8 in 10 or better. Drag a slider to price another line. The ladders
+        below are the evidence this reads.
       </p>
     </div>
   );

@@ -152,6 +152,11 @@ export const api = {
   favourites: () => axios.get(`${API}/favourites`).then((r) => r.data),
   addFavourite: (fixtureId) => axios.post(`${API}/favourites/${fixtureId}`).then((r) => r.data),
   removeFavourite: (fixtureId) => axios.delete(`${API}/favourites/${fixtureId}`).then((r) => r.data),
+  // One side on its own page: venue splits, last games, and what is coming up. No prices
+  // — a price belongs to a fixture and a bookmaker, not to a team — so no gate either.
+  team: (teamId, withinDays) =>
+    axios.get(`${API}/team/${teamId}`, { params: { within_days: withinDays } })
+      .then((r) => r.data),
   // Followed TEAMS, separate from starred fixtures: a fixture star is spent once the
   // game kicks off, a team follow is meant to outlive seasons.
   favouriteTeams: (withinDays = 30) =>

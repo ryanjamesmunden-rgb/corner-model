@@ -208,6 +208,61 @@ export const bestOf = (markets, values, against, sequences) => {
 };
 
 /**
+ * EVERY priced rung in one group, scored, in line order — what the picker walks.
+ *
+ * NOT `bestOf`'s list. That one drops anything the floors refuse, which is right for a
+ * suggestion and wrong for a picker: a reader moving the slider onto `9+` wants to be
+ * TOLD it lands in 1 of 11, not to find the line missing with no explanation. So the
+ * filters come off here and each rung carries `suggestable` instead, which is the same
+ * three tests stated as a fact about the rung rather than used to hide it.
+ *
+ * `eligible` stays on, because an unpriced rung has no odds to show and a rung outside
+ * 1.60-7.00 is outside what this site will ever suggest — those are not lines a reader
+ * is choosing between, and putting them on the slider would make most of its travel
+ * dead. Line order rather than rank order: a slider whose steps jump about by EV is not
+ * a ladder, and the ladder is the thing being chosen from.
+ */
+export const ladderOf = (markets, values, against, sequences) => (markets || [])
+  .filter(eligible)
+  .map((m) => {
+    const s = score(m, values, against, sequences);
+    return {
+      market: m,
+      ...s,
+      suggestable: (s.margin === null || s.margin >= 0)
+        && (s.weak === null || s.weak >= MIN_LAND_PCT),
+    };
+  })
+  .sort((a, b) => (num(a.market?.line) ?? 0) - (num(b.market?.line) ?? 0));
+
+/**
+ * The refused rung that comes closest, or null — where a group with no suggestion opens.
+ *
+ * RANKED ON HOW OFTEN IT LANDS, NOT ON THE SHORTFALL. Ranking on margin looks like the
+ * obvious reading of "nearest" and is the same trap MIN_RECORD_WEAK was added to close:
+ * break-even falls as the price rises, so on a 10% record a 6.50 is only 5.4pp short
+ * while a 1.70 is 48.8pp short, and "nearest miss" by margin is the longest price on the
+ * ladder every time. Found by a test fixture I had written backwards, which is the only
+ * reason the two readings were ever compared.
+ *
+ * So the group opens on the line most likely to actually happen, with the shortfall
+ * spelled out beside it. Margin breaks a tie, which is where it belongs.
+ *
+ * A rung with no record is an unknown rather than a near miss, so it only wins when the
+ * group holds nothing measured at all.
+ */
+export const nearestMiss = (ladder = []) => {
+  const measured = (ladder || []).filter((p) => p.weak !== null);
+  const pool = measured.length ? measured : (ladder || []);
+  if (!pool.length) return null;
+  return [...pool].sort((a, b) => {
+    const dw = (b.weak ?? -Infinity) - (a.weak ?? -Infinity);
+    if (dw) return dw;
+    return (b.margin ?? -Infinity) - (a.margin ?? -Infinity);
+  })[0];
+};
+
+/**
  * The panel: one row per group, plus the single best as the headline.
  *
  * `groups` is [{ key, label, markets, values, against }], in the order they should be
@@ -220,10 +275,25 @@ export const bestOf = (markets, values, against, sequences) => {
 export const suggest = (groups = []) => {
   const rows = (groups || []).map((g) => {
     const best = bestOf(g.markets, g.values, g.against, g.sequences);
+    const ladder = ladderOf(g.markets, g.values, g.against, g.sequences);
     return {
       key: g.key,
       label: g.label,
       best,
+      // THE WHOLE LADDER, for the line picker. `best` stays the default selection, so a
+      // reader who touches nothing sees exactly what the panel showed before the picker
+      // existed; moving it is an explicit act and the panel says when the chosen line is
+      // not the suggested one.
+      ladder,
+      bestKey: best ? best.market?.key ?? null : null,
+      // WHERE THE SLIDER OPENS. The suggestion when there is one; otherwise the NEAREST
+      // MISS — the refused rung whose record comes closest to its price — rather than
+      // whichever rung happens to be lowest. A group with nothing to suggest still has
+      // something to say, and "here is the closest it gets, and by how much it falls
+      // short" is more use than the shortest price on the ladder with the same warning
+      // attached. `bestKey` stays null in that case, so the "best" reset link does not
+      // appear and nothing on the row claims to be endorsed.
+      startKey: (best ? best.market?.key : nearestMiss(ladder)?.market?.key) ?? null,
       // Lifted onto the row so the component colours without reaching into `best`.
       tier: best ? best.tier : null,
       // `value` is the single thing the eye lands on, so it is a boolean and not a scale.
@@ -279,4 +349,34 @@ export const reason = (row) => {
   const run = row.best.run;
   const tail = run && run >= STREAK_RUN ? ` Both ends on a run of ${run}.` : "";
   return `${parts.join(", ")} — needs ${be.toFixed(0)}%.${tail}`;
+};
+
+// WHICH RUNG THE SLIDER SITS ON, and the fallback is `row.startKey`, never index 0.
+//
+// `findIndex` returns -1 for "not chosen yet", and clamping that to 0 put every slider on
+// its ladder's LOWEST rung on first paint — so a panel whose whole job is to lead with the
+// best line opened on `Over 5.5 @ 2.00 — lands in 38%, not a suggestion` for two of three
+// groups on the first fixture it was pointed at. Caught in a browser, not by a test, which
+// is why there is now a test.
+//
+// `startKey` is the suggestion where there is one and the nearest miss where there is not
+// (see `nearestMiss`), so an untouched panel shows exactly what it showed before the picker
+// existed, and a group with nothing to suggest still opens on its most informative rung.
+export const pickIndex = (ladder = [], picked, startKey) => {
+  const want = picked ?? startKey;
+  const at = ladder.findIndex((p) => p.market?.key === want);
+  return at >= 0 ? at : 0;
+};
+
+// A rung the reader picked that the panel would not have suggested. Said plainly, with
+// WHICH test it fails, because "this is not the suggestion" on its own reads as a glitch.
+export const whyNotSuggested = (pick) => {
+  if (!pick || pick.suggestable) return null;
+  if (pick.weak !== null && pick.weak < 50) {
+    return `Lands in ${pick.weak.toFixed(0)}% of its games — under half. Not a suggestion.`;
+  }
+  if (pick.margin !== null && pick.margin < 0) {
+    return `Record is ${Math.abs(pick.margin).toFixed(0)}pp short of what this price needs.`;
+  }
+  return "Below the panel's floor. Not a suggestion.";
 };

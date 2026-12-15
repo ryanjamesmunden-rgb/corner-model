@@ -2604,6 +2604,101 @@ async def list_favourite_teams(user: dict = Depends(require_user), within_days: 
     return {"teams": out, "missing": len(favs) - len(out), "within_days": within_days}
 
 
+#: How far ahead a team page looks. A month covers the run a reader is deciding about and
+#: keeps a side in a cup competition from filling the list with one-off ties months away.
+TEAM_PAGE_DAYS = 45
+
+#: Past games shown on a team page. The same 20 the form graph uses, so the two agree.
+TEAM_PAGE_PAST = FAVOURITE_FORM_GAMES
+
+
+def _upcoming_for_team(rows, team_id, now, horizon):
+    """This side's fixtures inside the window, soonest first, each with its opponent.
+
+    A fixture whose date will not parse is DROPPED rather than defaulted to now: a row
+    with no usable kick-off placed at the top of "next up" is the worst possible answer,
+    because it reads as the most imminent game.
+
+    A stored date with no timezone is read as UTC, which is what sync writes; treating it
+    as local would move every kick-off by the container's offset and silently drop the
+    games either side of the window's edges.
+    """
+    out = []
+    for fx in rows or []:
+        try:
+            dt = datetime.fromisoformat((fx.get("date") or "").replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        if dt < now or dt > horizon:
+            continue
+        is_home = fx.get("home_team_id") == team_id
+        out.append({
+            "fixture_id": fx.get("fixture_id"), "date": fx.get("date"),
+            "round": fx.get("round"), "is_home": is_home,
+            "opponent": (fx.get("away_name") if is_home else fx.get("home_name")) or "",
+            # The OPPONENT'S id as well as their name, so the next page is one tap away
+            # and the reader can walk a run of fixtures without going back to a board.
+            "opponent_id": fx.get("away_team_id") if is_home else fx.get("home_team_id"),
+            "league_id": fx.get("league_id"),
+        })
+    out.sort(key=lambda f: str(f["date"] or ""))
+    return out
+
+
+@api_router.get("/team/{team_id}")
+async def team_page(team_id: str, within_days: int = TEAM_PAGE_DAYS,
+                    user: dict = Depends(get_current_user)):
+    """One side on its own: its venue splits, its last games, and what is coming up.
+
+    WHY THIS EXISTS. Every board on this site names two teams and links to the fixture
+    between them, so the only way to ask "what else has this side got on" was to go back
+    to a list and search for them. A team name is the most clicked-looking text on the
+    page and it went nowhere.
+
+    NO GATE BEYOND WHAT THE FIXTURE PAGE ALREADY SHOWS. The splits and the per-game
+    corner counts are the same numbers `/fixtures/{id}` serves to everyone; there are no
+    prices here at all, so there is nothing to blur. A price belongs to a fixture and a
+    bookmaker, not to a team.
+
+    UPCOMING FIXTURES ARE THE POINT, so a side with none comes back with an empty list
+    and a reason rather than a 404 — a team between seasons, or one whose league has
+    stopped syncing, is a different thing from a team that does not exist, and collapsing
+    the two is how "no such team" ends up on screen for a side the reader was just
+    looking at.
+    """
+    team = await db.teams.find_one({"team_id": team_id}, {"_id": 0})
+    if not team:
+        raise HTTPException(status_code=404, detail="No such team")
+
+    league = await db.leagues.find_one({"league_id": team.get("league_id")}, {"_id": 0}) or {}
+    now = datetime.now(timezone.utc)
+    horizon = now + timedelta(days=max(1, min(within_days, 120)))
+    rows = await db.fixtures.find(
+        {"$or": [{"home_team_id": team_id}, {"away_team_id": team_id}]},
+        {"_id": 0}).to_list(500)
+
+    upcoming = _upcoming_for_team(rows, team_id, now, horizon)
+
+    return {
+        "team_id": team_id,
+        "name": team.get("name", ""),
+        "league_id": team.get("league_id"),
+        "league_name": league.get("name", ""),
+        "current_season": league.get("season"),
+        "league_avg_corners": league.get("avg_corners"),
+        "real_samples": team.get("real_samples", 0),
+        # Same three venues and four windows the fixture page shows, from the same helper,
+        # so a number here can be checked against a number there.
+        "splits": {sp: {str(w): team_split(_src(team), sp, w) for w in [3, 5, 10, 0]}
+                   for sp in ["home", "away", "overall"]},
+        "form": _favourite_team_form(team, TEAM_PAGE_PAST),
+        "fixtures": upcoming,
+        "within_days": within_days,
+    }
+
+
 @api_router.post("/favourites/teams/{team_id}")
 async def add_favourite_team(team_id: str, user: dict = Depends(require_user)):
     """Idempotent — following twice is a double tap, not an error."""

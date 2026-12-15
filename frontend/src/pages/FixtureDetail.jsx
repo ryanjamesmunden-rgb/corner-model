@@ -234,7 +234,12 @@ export default function FixtureDetail() {
       markets: model.markets.filter((m) => m.group === "total"),
       // Both sides' games at the venue they are about to play, which is how the
       // match-total table counts them. No opponent end: a total has only the one.
-      values: [...matchTotals(home_team, true), ...matchTotals(away_team, false)] },
+      values: [...matchTotals(home_team, true), ...matchTotals(away_team, false)],
+      // THE RUN IS MEASURED ON EACH SIDE SEPARATELY. `values` above is two teams'
+      // games joined end to end, which is right for a hit rate and wrong for a streak:
+      // a run counted across the join is the home side's run wearing the fixture's
+      // name. Passed apart, the streak is the one BOTH sides are currently on.
+      sequences: [matchTotals(home_team, true), matchTotals(away_team, false)] },
     { key: "home", label: fixture.home_name,
       markets: model.markets.filter((m) => m.group === "home"),
       values: atVenue(home_team, true, "won"),
@@ -244,18 +249,6 @@ export default function FixtureDetail() {
       values: atVenue(away_team, false, "won"),
       against: atVenue(home_team, true, "conceded") },
   ];
-  // WHAT EACH DEFENCE ALLOWS AT THIS VENUE, for the suppression note. Off the splits
-  // rather than `recent`, because the rows carry corners but no shots — and the split
-  // keeps the two game counts apart, so a shot-coverage gap reads as a thinner sample
-  // instead of dragging the average toward zero.
-  const defences = {
-    home: home_team?.splits?.home?.[String(PANEL_WINDOW)],
-    away: away_team?.splits?.away?.[String(PANEL_WINDOW)],
-    leagueCorners: data.league_avg_corners,
-    leagueShots: data.league_avg_shots,
-    homeName: fixture.home_name,
-    awayName: fixture.away_name,
-  };
 
   return (
     <div className="space-y-2.5 sm:space-y-4" data-testid="fixture-detail-page">
@@ -357,7 +350,7 @@ export default function FixtureDetail() {
           header because that is the question a reader arrives with, and answering it at
           the bottom of three ladders is answering it after they have left. Blurred
           boards have no prices to read, so it shows nothing rather than "No value". */}
-      {!blurred && <FixtureSuggestion groups={suggestionGroups} defences={defences} />}
+      {!blurred && <FixtureSuggestion groups={suggestionGroups} />}
 
       {/* THE CAVEAT SITS ABOVE THE NUMBERS, not in a footnote under them.
           Everything below this line — the splits, the traits, the corner ladders, the

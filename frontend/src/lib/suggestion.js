@@ -43,6 +43,25 @@ export const MIN_EV = 5.0;
 export const MIN_PRICE = 1.60;
 export const MAX_PRICE = 7.00;
 
+//: HOW OFTEN IT HAS TO HAVE LANDED, and this is what stops a long price leading the page.
+//:
+//: Margin over break-even alone is not enough, because break-even FALLS as the price
+//: rises. `Over 13.5 @ 5.50` needs 18.2%, so a side clearing 14 corners in 4 of 20 games
+//: — 20% — has a positive margin and a positive EV and leads the fixture. Arithmetically
+//: it is value. As the first thing a reader sees it is indefensible: four times out of
+//: five it loses, and the panel put it above lines that land.
+//:
+//: So a suggestion must also WIN MORE OFTEN THAN NOT at the weaker end. This refuses
+//: rungs the margin rule admits, deliberately.
+export const MIN_LAND_PCT = 50;
+
+//: The two tiers above plain value. HOT is "landed in 8 of 10 or more", which is the
+//: user-facing phrasing; STREAK_RUN is a CURRENT unbroken run, matching the (5,5) preset
+//: the streak finder already offers, so the page and that tool cannot disagree about
+//: what a streak is.
+export const HOT_PCT = 80;
+export const STREAK_RUN = 5;
+
 /**
  * How often these games cleared the line, as a percentage, or null with no games.
  *
@@ -72,7 +91,41 @@ export const recordPct = (values, line) => {
  * be measured — never silently substituted with the model's own probability, because the
  * model is what produced the price being checked and the two agreeing proves nothing.
  */
-export const score = (market, values, against) => {
+/**
+ * The CURRENT unbroken run at this line — how many of the most recent games cleared it
+ * before one did not.
+ *
+ * `values` must be ordered most-recent-first, which is how the fixture payload builds
+ * `recent` (it reverses the stored list) and how the page slices it. Ordered the other
+ * way this returns the run that ended longest ago, which is not a streak.
+ */
+export const runOf = (values, line) => {
+  const vals = (values || []).map(num).filter((v) => v !== null);
+  let n = 0;
+  for (const v of vals) {
+    if (v >= line) n += 1;
+    else break;
+  }
+  return n;
+};
+
+/**
+ * The run that BOTH ends are currently on, or null where nothing can be measured.
+ *
+ * Same reasoning as the margin: one side's five-game run says nothing about whether the
+ * side they are about to play is shipping those corners. A fire emoji on a rung where
+ * the opponent's run is zero would be the Benfica 9+ mistake again, in a brighter
+ * colour. So the run is the SMALLER of the two, and a group passing one sequence is
+ * measured on that one.
+ */
+export const runAcross = (sequences, line) => {
+  const runs = (sequences || [])
+    .filter((s) => (s || []).length)
+    .map((s) => runOf(s, line));
+  return runs.length ? Math.min(...runs) : null;
+};
+
+export const score = (market, values, against, sequences) => {
   const price = num(market?.book_odds);
   const ev = num(market?.ev);
   const be = breakEven(price);
@@ -83,12 +136,26 @@ export const score = (market, values, against) => {
   const ends = [pct, oppPct].filter((v) => v !== null);
   const weak = ends.length ? Math.min(...ends) : null;
   const r1 = (v) => (v === null ? null : Math.round(v * 10) / 10);
+  // Where a group hands no explicit sequences, the two ends ARE the sequences. A match
+  // total passes its own, because its `values` are two teams' games concatenated and a
+  // run across that join is the first team's run wearing the fixture's name.
+  const seqs = sequences || [values, against];
+  const run = at === null ? null : runAcross(seqs, at);
+  const w = r1(weak);
+  const tier = w === null ? null
+    : (run !== null && run >= STREAK_RUN) ? "streak"
+      : (w >= HOT_PCT) ? "hot"
+        : "value";
   return {
     price, ev, be,
-    pct: r1(pct), oppPct: r1(oppPct), weak: r1(weak),
+    pct: r1(pct), oppPct: r1(oppPct), weak: w,
     margin: weak === null || be === null ? null : Math.round((weak - be) * 10) / 10,
     games: (values || []).length,
     oppGames: (against || []).length,
+    run,
+    // "streak" | "hot" | "value", or null with no record. The panel colours on this, so
+    // the decision lives here where a test can pin it rather than in the component.
+    tier,
   };
 };
 
@@ -108,18 +175,32 @@ export const eligible = (market) => {
  * because an unmeasured 40% claim and a measured one are not comparable, and preferring
  * the unmeasured one is how a 2/7 ends up at the top of a page.
  */
-export const bestOf = (markets, values, against) => {
-  const picks = (markets || []).filter(eligible).map((m) => ({ market: m, ...score(m, values, against) }))
+//: streak beats hot beats value, and an unmeasured rung sits below all three. The panel
+//: leads with the highest tier rather than the biggest margin, because the complaint
+//: this ordering answers was about a number nobody should act on being first.
+const TIER_RANK = { streak: 0, hot: 1, value: 2 };
+const rank = (p) => (p.tier ? TIER_RANK[p.tier] : 3);
+
+export const bestOf = (markets, values, against, sequences) => {
+  const picks = (markets || [])
+    .filter(eligible)
+    .map((m) => ({ market: m, ...score(m, values, against, sequences) }))
     // A MEASURED MARGIN BELOW ZERO IS NOT A SUGGESTION. The rung clears the EV floor, so
     // the model likes it — but the record says it lands less often than the price needs,
     // and the record is the half that has been right this month. Badging that "value"
     // would put a green tick on `Benfica 9+ @4.60` against a side conceding 9+ in 0 of
     // 10 away. A rung with NO record is kept: unmeasured is not the same as refuted.
-    .filter((p) => p.margin === null || p.margin >= 0);
+    .filter((p) => p.margin === null || p.margin >= 0)
+    // AND IT HAS TO LAND MORE OFTEN THAN NOT. See MIN_LAND_PCT: break-even falls as the
+    // price rises, so margin alone lets a 20% record lead a fixture at 5.50.
+    .filter((p) => p.weak === null || p.weak >= MIN_LAND_PCT);
   if (!picks.length) return null;
   picks.sort((a, b) => {
-    const ra = a.margin === null ? 1 : 0, rb = b.margin === null ? 1 : 0;
+    const ra = rank(a), rb = rank(b);
     if (ra !== rb) return ra - rb;
+    // Inside a tier, the longer current run leads — it is the thing the tier is named
+    // for, and two streaks are not equivalent.
+    if (a.tier === "streak" && b.tier === "streak" && a.run !== b.run) return b.run - a.run;
     if (a.margin !== null && b.margin !== null && a.margin !== b.margin) return b.margin - a.margin;
     return (b.ev || 0) - (a.ev || 0);
   });
@@ -138,11 +219,13 @@ export const bestOf = (markets, values, against) => {
  */
 export const suggest = (groups = []) => {
   const rows = (groups || []).map((g) => {
-    const best = bestOf(g.markets, g.values, g.against);
+    const best = bestOf(g.markets, g.values, g.against, g.sequences);
     return {
       key: g.key,
       label: g.label,
       best,
+      // Lifted onto the row so the component colours without reaching into `best`.
+      tier: best ? best.tier : null,
       // `value` is the single thing the eye lands on, so it is a boolean and not a scale.
       value: !!best,
       // Measured means a record stood behind it. An unmeasured suggestion is still shown
@@ -152,9 +235,14 @@ export const suggest = (groups = []) => {
     };
   });
   const withValue = rows.filter((r) => r.best);
+  // The headline uses the SAME order as bestOf, so the group that leads the panel and
+  // the rung that leads its group are chosen on one rule.
   withValue.sort((a, b) => {
-    const ra = a.best.margin === null ? 1 : 0, rb = b.best.margin === null ? 1 : 0;
+    const ra = rank(a.best), rb = rank(b.best);
     if (ra !== rb) return ra - rb;
+    if (a.best.tier === "streak" && b.best.tier === "streak" && a.best.run !== b.best.run) {
+      return b.best.run - a.best.run;
+    }
     if (a.best.margin !== null && b.best.margin !== null && a.best.margin !== b.best.margin) {
       return b.best.margin - a.best.margin;
     }
@@ -186,5 +274,9 @@ export const reason = (row) => {
   const parts = [];
   if (pct !== null) parts.push(`${pct.toFixed(0)}% in ${games}`);
   if (oppPct !== null) parts.push(`opponent ships it ${oppPct.toFixed(0)}% in ${oppGames}`);
-  return `${parts.join(", ")} — needs ${be.toFixed(0)}%.`;
+  // The run is what the fire emoji is claiming, so it is spelled out rather than left
+  // for the reader to infer from an icon.
+  const run = row.best.run;
+  const tail = run && run >= STREAK_RUN ? ` Both ends on a run of ${run}.` : "";
+  return `${parts.join(", ")} — needs ${be.toFixed(0)}%.${tail}`;
 };

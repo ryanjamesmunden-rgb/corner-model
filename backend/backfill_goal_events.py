@@ -1,5 +1,5 @@
 """Backfill goal AND card detail — scorers, minutes, time spent trailing, and who went
-down to ten — onto cached fixtures, then project it onto team.real_matches.
+down to ten — onto cached fixtures, then project it onto a team's history arrays.
 
 SPENDS API CREDITS: one `/fixtures/events` call per fixture that hasn't been done yet,
 the same cost profile as backfill_shots.py. Capped per league, resumable (fixtures
@@ -114,7 +114,7 @@ async def fetch_league(hc, lid, limit) -> dict:
 
 
 async def project_onto_teams() -> dict:
-    """Copy goal and card detail onto team.real_matches. DB only, no API calls."""
+    """Copy goal and card detail onto BOTH of a team's history arrays. No API calls."""
     lut = {}
     async for c in db.fixture_stats.find({"events_at": {"$exists": True}}, {"_id": 0}):
         day = (c.get("date") or "")[:10]
@@ -145,23 +145,42 @@ async def project_onto_teams() -> dict:
                 sample.update(team_card_sample(csum, side))
             lut[(c[key], day)] = sample
 
+    # BOTH ARRAYS, and this is not belt and braces.
+    #
+    # This script was written when `real_matches` was the only history a team had. The
+    # forty-game `history_matches` came later, and the fixture page reads it FIRST:
+    #
+    #     rms = team.get("history_matches") or team.get("real_matches") or []
+    #
+    # so a team carrying both — which is every synced team — showed none of this detail
+    # however many times the backfill ran. The first live run filled 60 fixtures, wrote
+    # 120 matches, and the page still reported first_goal_min on 0 of 40 games. Writing
+    # only `real_matches` is writing to the array the page does not read.
     teams = matches = 0
-    async for t in db.teams.find({}, {"real_matches": 1, "api_team_id": 1}):
+    async for t in db.teams.find({}, {"real_matches": 1, "history_matches": 1,
+                                      "api_team_id": 1}):
         aid = t.get("api_team_id")
-        rms = t.get("real_matches") or []
-        if aid is None or not rms:
+        if aid is None:
             continue
-        changed = False
-        for m in rms:
-            hit = lut.get((aid, (m.get("date") or "")[:10]))
-            if hit:
-                m.update(hit)
-                matches += 1
-                changed = True
-        if changed:
-            await db.teams.update_one({"_id": t["_id"]}, {"$set": {"real_matches": rms}})
+        update = {}
+        for field in ("history_matches", "real_matches"):
+            rms = t.get(field) or []
+            if not rms:
+                continue
+            changed = False
+            for m in rms:
+                hit = lut.get((aid, (m.get("date") or "")[:10]))
+                if hit:
+                    m.update(hit)
+                    matches += 1
+                    changed = True
+            if changed:
+                update[field] = rms
+        if update:
+            await db.teams.update_one({"_id": t["_id"]}, {"$set": update})
             teams += 1
-    print(f"projected goal detail onto {matches} matches across {teams} teams")
+    print(f"projected goal detail onto {matches} matches across {teams} teams "
+          f"(history_matches and real_matches both)")
     return {"teams": teams, "matches": matches}
 
 

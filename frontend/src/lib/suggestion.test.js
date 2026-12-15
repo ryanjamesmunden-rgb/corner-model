@@ -1,5 +1,5 @@
-import { bestOf, breakEven, eligible, reason, recordPct, runAcross, runOf, score,
-         suggest } from "./suggestion";
+import { bestOf, breakEven, eligible, ladderOf, reason, recordPct, runAcross, runOf,
+         score, suggest } from "./suggestion";
 
 const mk = (over) => ({ key: "home_over_4.5", group: "home", line: 4.5, label: "Over 4.5",
                         prob: 60, fair_odds: 1.67, book_odds: 2.00, ev: 20, ...over });
@@ -384,5 +384,57 @@ describe("the reason names the run", () => {
   it("says nothing about a run when there is not one", () => {
     const ok = [2, ...Array(6).fill(12), 2, 2, 2];   // 60%, most recent missed
     expect(reason({ best: score(mkt(), ok, undefined, [ok]) })).not.toContain("run of");
+  });
+});
+
+describe("ladderOf — what the line picker may reach", () => {
+  const weak = [12, 2, 2, 2, 2, 2, 2, 2, 2, 2];       // 10%, nowhere near any floor
+  const good = [...Array(8).fill(12), 2, 2];          // 80%
+
+  it("keeps a rung the floors refuse, flagged, rather than hiding it", () => {
+    // THE WHOLE REASON THIS IS NOT bestOf's LIST. A reader dragging the slider onto a bad
+    // line wants to be TOLD it lands in 10% of games. Dropping the rung leaves a gap in
+    // the ladder with no explanation, which reads as a broken control.
+    const l = ladderOf([mk()], weak, weak, [weak, weak]);
+    expect(l).toHaveLength(1);
+    expect(l[0].suggestable).toBe(false);
+    expect(l[0].weak).toBe(10);
+  });
+
+  it("marks a rung that clears both floors as suggestable", () => {
+    const l = ladderOf([mk()], good, good, [good, good]);
+    expect(l[0].suggestable).toBe(true);
+  });
+
+  it("still drops a rung with no price — there are no odds to show", () => {
+    expect(ladderOf([mk({ book_odds: null })], good, good)).toHaveLength(0);
+  });
+
+  it("still drops a rung outside 1.60-7.00, which this site never suggests", () => {
+    expect(ladderOf([mk({ book_odds: 1.2 })], good, good)).toHaveLength(0);
+    expect(ladderOf([mk({ book_odds: 9.5, ev: 200 })], good, good)).toHaveLength(0);
+  });
+
+  it("is in LINE order, not rank order — a slider has to be a ladder", () => {
+    const ms = [mk({ key: "c", line: 6.5, label: "Over 6.5", book_odds: 4.0, ev: 60 }),
+                mk({ key: "a", line: 4.5, label: "Over 4.5", book_odds: 1.7, ev: 6 }),
+                mk({ key: "b", line: 5.5, label: "Over 5.5", book_odds: 2.5, ev: 30 })];
+    expect(ladderOf(ms, good, good).map((p) => p.market.key)).toEqual(["a", "b", "c"]);
+  });
+
+  it("gives suggest() a ladder and the key of its best rung", () => {
+    const ms = [mk({ key: "a", line: 4.5, book_odds: 1.7, ev: 10 }),
+                mk({ key: "b", line: 5.5, book_odds: 2.5, ev: 30 })];
+    const { rows } = suggest([{ key: "home", label: "Home", markets: ms,
+                               values: good, against: good, sequences: [good, good] }]);
+    expect(rows[0].ladder.map((p) => p.market.key)).toEqual(["a", "b"]);
+    expect(rows[0].bestKey).toBe(bestOf(ms, good, good, [good, good]).market.key);
+  });
+
+  it("gives a group with nothing priced an empty ladder and no bestKey", () => {
+    const { rows } = suggest([{ key: "away", label: "Away",
+                               markets: [mk({ book_odds: null })], values: good }]);
+    expect(rows[0].ladder).toEqual([]);
+    expect(rows[0].bestKey).toBeNull();
   });
 });

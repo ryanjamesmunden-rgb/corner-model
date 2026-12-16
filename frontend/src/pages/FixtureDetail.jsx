@@ -231,6 +231,16 @@ export default function FixtureDetail() {
   const matchTotals = (team, atHome) =>
     (team?.recent || []).filter((g) => g.home === atHome && g.total != null)
       .slice(0, PANEL_WINDOW).map((g) => g.total);
+  // THE SAME GAMES AS `values`, KEPT WHOLE. `values` is a list of bare numbers, which is
+  // all a hit rate needs; a shared picture needs to say WHICH games, because "7 of 10" is
+  // a claim and "7 of 10, and here they are" is evidence. Built by the same filter and
+  // slice so the two stay in step — a strip that disagreed with the percentage printed
+  // above it would be worse than no strip.
+  const gamesAt = (team, atHome, field) =>
+    (team?.recent || []).filter((g) => g.home === atHome && g[field] != null)
+      .slice(0, PANEL_WINDOW)
+      .map((g) => ({ v: g[field], opponent: g.opponent, gf: g.gf, ga: g.ga,
+                     state: g.ft_state, date: g.date, home: g.home }));
   const suggestionGroups = [
     { key: "total", label: "Match total",
       markets: model.markets.filter((m) => m.group === "total"),
@@ -241,15 +251,18 @@ export default function FixtureDetail() {
       // games joined end to end, which is right for a hit rate and wrong for a streak:
       // a run counted across the join is the home side's run wearing the fixture's
       // name. Passed apart, the streak is the one BOTH sides are currently on.
-      sequences: [matchTotals(home_team, true), matchTotals(away_team, false)] },
+      sequences: [matchTotals(home_team, true), matchTotals(away_team, false)],
+      games: [...gamesAt(home_team, true, "total"), ...gamesAt(away_team, false, "total")] },
     { key: "home", label: fixture.home_name,
       markets: model.markets.filter((m) => m.group === "home"),
       values: atVenue(home_team, true, "won"),
-      against: atVenue(away_team, false, "conceded") },
+      against: atVenue(away_team, false, "conceded"),
+      games: gamesAt(home_team, true, "won") },
     { key: "away", label: fixture.away_name,
       markets: model.markets.filter((m) => m.group === "away"),
       values: atVenue(away_team, false, "won"),
-      against: atVenue(home_team, true, "conceded") },
+      against: atVenue(home_team, true, "conceded"),
+      games: gamesAt(away_team, false, "won") },
   ];
 
   return (

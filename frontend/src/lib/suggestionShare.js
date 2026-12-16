@@ -32,10 +32,59 @@ export const kickLabel = (iso) => {
  * and keeps the EV is the exact thing the record floor exists to prevent. A clip is
  * read by people who cannot see the page it came from.
  */
-export const shareRow = (label, pick) => {
+/**
+ * The games behind the hit rate, graded against THIS line.
+ *
+ * WHY THE GAMES AND NOT JUST THE PERCENTAGE. "Lands in 70%" is a claim; the ten games it
+ * came from are the evidence, and a reader deciding in a Telegram scroll has no way to
+ * check the first. It is also the honest direction to fail in: a 7-of-10 made of three
+ * blowouts and seven near-misses looks very different written out than it does rounded.
+ *
+ * GRADED AT `ceil(line)`, the same rule `score()` uses, because a strip that disagreed
+ * with the percentage printed above it would be worse than no strip at all.
+ *
+ * `result` is the match result from the listed side's point of view, so a reader can see
+ * whether the line only lands when they are chasing. Null where goals are not on record
+ * rather than guessed from the corner count.
+ */
+export const shareGames = (games, line, limit = 10) => {
+  const at = num(line) === null ? null : Math.ceil(num(line));
+  if (at === null) return [];
+  return (games || []).slice(0, limit).map((g) => {
+    const v = num(g?.v);
+    const gf = num(g?.gf);
+    const ga = num(g?.ga);
+    return {
+      v,
+      hit: v === null ? null : v >= at,
+      opponent: g?.opponent || "",
+      home: !!g?.home,
+      result: gf === null || ga === null ? null
+        : (gf > ga ? "W" : gf < ga ? "L" : "D"),
+      gf,
+      ga,
+    };
+  });
+};
+
+/** `{W: {hit, n}, D: …, L: …}` — did the line only land when they were chasing? */
+export const byResult = (games = []) => {
+  const out = { W: { hit: 0, n: 0 }, D: { hit: 0, n: 0 }, L: { hit: 0, n: 0 } };
+  for (const g of games) {
+    if (!g?.result || !out[g.result] || g.hit === null) continue;
+    out[g.result].n += 1;
+    if (g.hit) out[g.result].hit += 1;
+  }
+  return out;
+};
+
+export const shareRow = (label, pick, games = []) => {
   if (!pick?.market) return null;
   const m = pick.market;
+  const played = shareGames(games, m.line);
   return {
+    games: played,
+    byResult: byResult(played),
     group: label,
     label: m.label || "",
     line: num(m.line),
@@ -66,7 +115,7 @@ export const shareRow = (label, pick) => {
  */
 export const suggestionThread = (fixture, chosen = []) => {
   const rows = (chosen || [])
-    .map((c) => shareRow(c?.row?.label, c?.pick))
+    .map((c) => shareRow(c?.row?.label, c?.pick, c?.row?.games))
     .filter(Boolean);
   if (!rows.length) return null;
   const when = kickLabel(fixture?.date || fixture?.kickoff);

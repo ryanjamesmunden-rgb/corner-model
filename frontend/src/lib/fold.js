@@ -13,8 +13,18 @@
 
 const KEY = "cm.fixture.folds";
 
-/** Sections that start open for a reader who has never touched one. */
-export const OPEN_BY_DEFAULT = Object.freeze(["ladders"]);
+/**
+ * Sections that start open for a reader who has never touched one.
+ *
+ * "chance" is the forecast and the record, side by side. It leads the page and it opens
+ * on arrival: it is the one section a visitor who has never used the site can read, so
+ * making them tap to see it is making them tap to find out what the site is.
+ *
+ * This list held "ladders" until that was checked against the page. No section has that
+ * id — the corner ladders were never folded, they render in full — so the default was
+ * naming nothing and every fold on the page started closed.
+ */
+export const OPEN_BY_DEFAULT = Object.freeze(["chance"]);
 
 /**
  * The remembered choices, or {} where storage is unavailable or unreadable.

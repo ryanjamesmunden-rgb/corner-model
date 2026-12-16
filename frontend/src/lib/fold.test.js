@@ -58,8 +58,8 @@ describe("writeFold", () => {
 
 describe("isOpen", () => {
   it("opens the sections that lead the page", () => {
-    expect(isOpen("ladders", {})).toBe(true);
-    expect(OPEN_BY_DEFAULT).toContain("ladders");
+    expect(isOpen("chance", {})).toBe(true);
+    expect(OPEN_BY_DEFAULT).toContain("chance");
   });
 
   it("keeps everything else shut for a reader who has touched nothing", () => {
@@ -75,16 +75,16 @@ describe("isOpen", () => {
   it("remembers a CLOSED default too, rather than arguing with the reader", () => {
     // Reopening something they deliberately shut on every subsequent fixture is the
     // page overruling them.
-    expect(isOpen("ladders", { ladders: false })).toBe(false);
+    expect(isOpen("chance", { chance: false })).toBe(false);
   });
 
   it("is unaffected by a stored value that is not a boolean", () => {
-    expect(isOpen("ladders", { ladders: "no" })).toBe(true);
+    expect(isOpen("chance", { chance: "no" })).toBe(true);
     expect(isOpen("mismatch", { mismatch: 1 })).toBe(false);
   });
 
   it("copes with no stored map at all", () => {
-    expect(isOpen("ladders", null)).toBe(true);
+    expect(isOpen("chance", null)).toBe(true);
     expect(isOpen("mismatch", undefined)).toBe(false);
   });
 });

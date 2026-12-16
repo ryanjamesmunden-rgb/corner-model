@@ -89,7 +89,11 @@ export default function ProbabilityChart({ distribution, lambdas, markets, homeN
       data-testid="prob-chart">
       <div className="px-4 py-3 border-b border-border flex items-center gap-2 flex-wrap">
         <Dices className="h-4 w-4 text-primary" />
-        <h3 className="font-head font-semibold text-sm">How likely is it?</h3>
+        {/* NAMES THE SOURCE, NOT THE QUESTION. The question is asked once, by the section
+            heading directly above this card, and the card under the other tab answers the
+            same one from the record -- so repeating "How likely is it?" here printed it
+            twice on the first screen and implied the fold held only this half. */}
+        <h3 className="font-head font-semibold text-sm">The model&apos;s distribution</h3>
         {/* SHARE THE CHANCE, NOT THE PRICE. The percentage is the claim worth posting;
             the model's price is the reason to open the site, so it goes out blurred. */}
         {storyMarkets.length > 0 && (

@@ -1,5 +1,5 @@
-import { bestOf, breakEven, eligible, ladderOf, reason, recordPct, runAcross, runOf,
-         score, suggest } from "./suggestion";
+import { asianOf, bestOf, breakEven, eligible, ladderOf, reason, recordPct, rungPlus, runAcross,
+         runOf, score, suggest } from "./suggestion";
 
 const mk = (over) => ({ key: "home_over_4.5", group: "home", line: 4.5, label: "Over 4.5",
                         prob: 60, fair_odds: 1.67, book_odds: 2.00, ev: 20, ...over });
@@ -436,5 +436,90 @@ describe("ladderOf — what the line picker may reach", () => {
                                markets: [mk({ book_odds: null })], values: good }]);
     expect(rows[0].ladder).toEqual([]);
     expect(rows[0].bestKey).toBeNull();
+  });
+});
+
+// THE NAME ON A LINE'S BUTTON. The picker sits directly above the ladder tables, which
+// print Math.ceil(line) and a plus, so the two have to agree: a button reading 9.5 beside
+// a table row reading 10+ is two names for one bet.
+describe("rungPlus", () => {
+  it("names a half line the way the page says it", () => {
+    expect(rungPlus({ line: 9.5, key: "total_over_9.5" })).toBe(10);
+    expect(rungPlus({ line: 3.5, key: "home_over_3.5" })).toBe(4);
+  });
+
+  it("reads the line out of the key when the field is missing", () => {
+    // An older cached payload carries the key and no `line`. The total ladder already
+    // falls back this way; the picker has to match it or the two disagree on one rung.
+    expect(rungPlus({ key: "total_over_10.5" })).toBe(11);
+  });
+
+  it("prefers the field over the key, because the key is a label and the field is data", () => {
+    expect(rungPlus({ line: 4.5, key: "home_over_9.5" })).toBe(5);
+  });
+
+  it("is null where there is no line at all, so the button is skipped not mislabelled", () => {
+    expect(rungPlus({})).toBeNull();
+    expect(rungPlus(null)).toBeNull();
+    expect(rungPlus({ key: "home_over_x" })).toBeNull();
+    expect(rungPlus({ line: "", key: "" })).toBeNull();
+  });
+
+  it("leaves a whole line alone rather than pushing it up one", () => {
+    // No whole line exists in the feed today — every rung is a half line — but an Asian
+    // line arriving later must not be renamed 11+ when it is 10.
+    expect(rungPlus({ line: 10, key: "total_over_10" })).toBe(10);
+  });
+});
+
+// PRICING THE WHOLE LINE NOBODY QUOTES. Every rung in this feed is a half line, so the
+// Asian version of a bet has to be derived from two of them. The numbers below are a
+// clean ladder: p(>=9) = 68%, p(>=10) = 56.4%, p(>=11) = 42%.
+describe("asianOf", () => {
+  const ladder = [
+    { line: 7.5, prob: 85 },
+    { line: 8.5, prob: 68 },
+    { line: 9.5, prob: 56.4 },
+    { line: 10.5, prob: 42 },
+  ];
+
+  it("names the whole line below the half line, which is the one that pushes", () => {
+    // "10+" is Over 9.5 and wins on ten or more. Its refund-protected sibling is the
+    // whole line 9: same winning condition, stake back on exactly nine.
+    expect(asianOf(ladder, 9.5).line).toBe(9);
+  });
+
+  it("prices the push out of the two rungs", () => {
+    const a = asianOf(ladder, 9.5);
+    expect(a.win).toBeCloseTo(56.4, 5);
+    expect(a.push).toBeCloseTo(11.6, 5);          // p(>=9) - p(>=10)
+    expect(a.fair).toBeCloseTo(1 + 32 / 56.4, 5); // lose = 1 - p(>=9)
+  });
+
+  it("comes out SHORTER than the half line it protects, which is the whole point", () => {
+    // A bet that cannot lose on exactly nine is worth less than one that can, so its fair
+    // price has to be below 1/0.564. A version that priced it longer would be telling the
+    // reader the refund pays them.
+    const a = asianOf(ladder, 9.5);
+    expect(a.fair).toBeLessThan(100 / 56.4);
+  });
+
+  it("is null where the step below is not in the markets", () => {
+    // The lowest rung has nothing under it to measure a push against.
+    expect(asianOf(ladder, 7.5)).toBeNull();
+    expect(asianOf([], 9.5)).toBeNull();
+    expect(asianOf(ladder, null)).toBeNull();
+  });
+
+  it("stays quiet when the two probabilities disagree about direction", () => {
+    // p(>=9) can never be below p(>=10). A payload that says so would render a negative
+    // push, which is worse than showing nothing.
+    const broken = [{ line: 8.5, prob: 40 }, { line: 9.5, prob: 56.4 }];
+    expect(asianOf(broken, 9.5)).toBeNull();
+  });
+
+  it("is null on a zero-chance rung rather than dividing by it", () => {
+    const dead = [{ line: 8.5, prob: 10 }, { line: 9.5, prob: 0 }];
+    expect(asianOf(dead, 9.5)).toBeNull();
   });
 });

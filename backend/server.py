@@ -48,6 +48,7 @@ import projection_record
 import state_corners
 import formations
 import odds_feed
+import placements as placements_lib
 import possession_splits
 import provider_budget
 import similar_games
@@ -7981,6 +7982,98 @@ def _similar_target(subject: dict, opponent: dict, *, is_home: bool, before: str
     }
 
 
+# WHERE THIS FIXTURE ALREADY RANKS, so the top of the page can say so.
+#
+# Reported: a fixture page is long, and a reader has to scroll past eight sections before
+# finding out this game is second on the projected-corners board. Everything needed to
+# say that at the top is already prebuilt -- these are the same boards the site serves
+# elsewhere, read rather than recomputed, so a badge can never disagree with the board it
+# sends the reader to.
+#
+# ITS OWN ENDPOINT, NOT A FIELD ON THE FIXTURE PAYLOAD. That payload is the slowest thing
+# on the site and the complaint here is about the experience, not the data: hanging four
+# more reads off it would make the page the reader is already waiting for slower in order
+# to tell them it was worth waiting for. Fetched alongside instead, so the badges appear
+# when they are ready and nothing else is held up.
+PLACEMENT_TTL_SECONDS = 600
+
+#: The boards worth a badge, and what each is called where the reader lands.
+#: `screen` is the prebuilt payload; `href` is the page that payload belongs to.
+#:
+#: EVERY HREF IS A ROUTE THAT EXISTS, checked against App.js rather than assumed from the
+#: board's name. Three of these boards live in tabs on /scanner, which has no addressable
+#: tab, so the link lands on the right page rather than the right tab -- a real page one
+#: tap short beats a 404 that makes the badge look broken.
+PLACEMENT_BOARDS = (
+    {"screen": "fixture_board", "board": "projected",
+     "label": "projected corners", "href": "/scanner"},
+    {"screen": "perfect_7d_4of5", "board": "perfect",
+     "label": "perfect games", "href": "/scanner"},
+    {"screen": "streaks_overall", "board": "streak",
+     "label": "streaks", "href": "/streaks"},
+    {"screen": "mismatches", "board": "mismatch",
+     "label": "mismatches", "href": "/quick-scan"},
+)
+
+_placement_cache: Tuple[float, Dict[str, list]] = (0.0, {})
+_placement_lock: Optional[asyncio.Lock] = None
+
+
+async def _placement_index() -> Dict[str, list]:
+    """Fixture id -> its placements, built once per TTL from the cached boards.
+
+    MEMOISED ACROSS FIXTURES RATHER THAN READ PER REQUEST. The four boards are a few
+    hundred rows each; reading them on every fixture page would put that work on the
+    request path for an answer that is identical for every reader until the next
+    rebuild. One pass fills in every fixture at once.
+
+    A screen that has never been built is skipped, not waited for. `_screen` only blocks
+    on a screen with no stored payload at all, and blocking a side panel behind a full
+    board build is the exact shape of the outage that `_screen`'s own note describes.
+    """
+    global _placement_cache, _placement_lock
+    if _placement_lock is None:
+        _placement_lock = asyncio.Lock()
+    async with _placement_lock:
+        built_at, index = _placement_cache
+        if index and (time.time() - built_at) < PLACEMENT_TTL_SECONDS:
+            return index
+        boards = []
+        for spec in PLACEMENT_BOARDS:
+            try:
+                rows = await _screen(spec["screen"])
+            except Exception as e:
+                logger.warning("placement board %s unavailable: %s", spec["screen"], e)
+                continue
+            boards.append({**spec, "rows": rows})
+        out: Dict[str, list] = {}
+        for b in boards:
+            flat = placements_lib.flatten_days(b["rows"])
+            for fid, hit in placements_lib.rank_board(
+                    flat, b["board"], b["label"], b["href"]).items():
+                out.setdefault(fid, []).append(hit)
+        for fid in out:
+            out[fid].sort(key=lambda p: (p["rank"], p["board"]))
+        _placement_cache = (time.time(), out)
+        return out
+
+
+@api_router.get("/fixtures/{fixture_id}/placements")
+async def fixture_placements(fixture_id: str, user: dict = Depends(get_current_user)):
+    """Which boards this fixture is near the top of, best placement first.
+
+    An empty list is the normal answer for most fixtures and is not an error: a badge on
+    every game would be a badge on none.
+    """
+    try:
+        index = await _placement_index()
+    except Exception as e:
+        # A side panel must never take the fixture page down with it.
+        logger.warning("placements unavailable: %s", e)
+        return {"placements": []}
+    return {"placements": index.get(str(fixture_id), [])}
+
+
 @api_router.get("/similar/{fixture_id}")
 async def similar_fixture(fixture_id: str,
                           k: int = similar_games.DEFAULT_K,
@@ -9209,6 +9302,31 @@ async def _next_fixtures(q):
     return nf
 
 
+def teams_playing(home_ids, away_ids) -> set:
+    """Every team id that appears in an upcoming fixture, from two id lists.
+
+    Split out from the query so the rule itself can be tested without a database.
+    """
+    return {t for t in list(home_ids or []) + list(away_ids or []) if t}
+
+
+async def _teams_playing() -> set:
+    """Teams with an upcoming fixture in ANY competition.
+
+    DELIBERATELY NOT SCOPED TO THE BOARD'S LEAGUE, which is the whole reason this is not
+    just `set(next_fx)`. `_next_fixtures` takes the caller's query, so on a single-league
+    board it can only see that league's games — and a Norwegian side whose domestic
+    season has ended can still have a European tie, which is exactly the game a run is
+    evidence for. Asking the unfiltered collection means that tie keeps the team on the
+    board, and a side with genuinely nothing to play is the only one dropped.
+
+    `distinct` rather than a capped find: this answers a yes/no question about every
+    team, so a truncation would read as "no fixture" and quietly delete rows.
+    """
+    return teams_playing(await db.fixtures.distinct("home_team_id"),
+                         await db.fixtures.distinct("away_team_id"))
+
+
 # ----------------------------- Streak model -----------------------------
 # One model, two directions. A streak is always described by a whole-number line
 # plus a DIRECTION:
@@ -10147,6 +10265,7 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
                   within_days: Optional[int] = None, direction: str = "over",
                   subject: str = "team", max_line: Optional[int] = None,
                   min_streak: int = MIN_STREAK_LEN,
+                  playing_only: bool = True,
                   response: Response = None,
                   user: dict = Depends(get_current_user)):
     """Teams that keep landing the same side of a corner line over recent REAL games —
@@ -10178,6 +10297,15 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
                     else None)
     if _cache_ok() and _screen_name:
         rows = await _screen(_screen_name)
+        # THE SAME RULE THE WALK APPLIES, on the path that serves most readers.
+        #
+        # These boards are prebuilt, so a rebuild picks the rule up by itself — but not
+        # until the next one, and this branch answers the page's default. Dropping a row
+        # whose stored `next_fixture` is null closes that window immediately, and it
+        # cannot disagree with the walk: the screens are built across every league, so a
+        # side with only a European tie carries that tie in the field and stays.
+        if playing_only:
+            rows = [r for r in rows or [] if r.get("next_fixture")]
         if within_days is not None:
             rows = _rows_within_days(rows, within_days)
         return _preview(rows, user, response)
@@ -10212,7 +10340,18 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
     # the Champions League as having produced no qualifying streak at all.
     #
     # Nothing else used `fixtures`, so there is no second query and nothing to keep.
-    next_fx = await _next_fixtures(q)
+    # EVERY COMPETITION, NOT THIS BOARD'S LEAGUE, and that is a fix rather than a
+    # widening. Scoped to `q`, a single-league board could only see domestic games, so a
+    # side whose league has finished but who have a European tie read as having nothing
+    # to play — and with the gate below that would have deleted them. The all-league
+    # board, which is the page's default and every cached screen, has always passed an
+    # empty query here, so this makes the narrow board agree with the wide one.
+    next_fx = await _next_fixtures({})
+    # WHO STILL HAS A GAME. Two index-covered id lists; the walk below drops anybody
+    # missing from them. Asked separately rather than taken from `next_fx` because this
+    # is a yes/no question about every team, and _next_fixtures is capped — a truncation
+    # there would read as "no fixture" and quietly delete rows.
+    playing = await _teams_playing() if playing_only else None
     # odds entered for the relevant upcoming fixtures (for live edge %)
     fx_ids = list({v["fixture_id"] for v in next_fx.values()})
     # BOTH PRICE STORES, merged per market with a hand-typed price winning. Reading only
@@ -10299,6 +10438,20 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
         last_games = [{"value": streak_value(m, subject), "opponent": m["opponent"],
                        "home": m["home"]} for m in reversed(last)]
         nf = next_fx.get(t["team_id"])
+        # A SIDE WITH NOTHING LEFT TO PLAY IS NOT A BET, however long its run.
+        #
+        # This gate used to sit inside `within_days`, so the board's own default — the
+        # timeframe chip on "All", which sends no window at all — kept every team whose
+        # season had finished. On 16 December that was 20 of 233 rows: fifteen MLS sides
+        # and five from the Eliteserien, all showing a live-looking run with no fixture
+        # to take it into. A run nobody can back is not a result on a board whose job is
+        # finding bets.
+        #
+        # `playing` is asked of EVERY competition, not this board's league, so a side
+        # whose domestic season has ended but who have a European tie still appear — and
+        # that tie is the game the run is evidence for. See `_teams_playing`.
+        if playing is not None and t["team_id"] not in playing:
+            continue
         if within_days is not None:
             if not nf:
                 continue

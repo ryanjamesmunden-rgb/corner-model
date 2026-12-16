@@ -259,6 +259,11 @@ export const api = {
   deleteBet: (id) => axios.delete(`${API}/bets/${id}`).then((r) => r.data),
   betsWeek: (days) => axios.get(`${API}/bets/week`, { params: { days } }).then((r) => r.data),
   chaseBoard: (params) => axios.get(`${API}/chase-board`, { params }).then(withPreview),
+  // The boards this fixture is near the top of. Its own call rather than a field on the
+  // fixture payload: that payload is the slowest request on the site, and this is a
+  // decoration for it. 20s because a badge is never worth holding a page open for.
+  placements: (id) =>
+    axios.get(`${API}/fixtures/${id}/placements`, { timeout: 20000 }).then((r) => r.data),
   fixtureBoard: (params) => axios.get(`${API}/fixture-board`, { params }).then((r) => r.data),
   // Every upcoming game ranked by projected corners — including the ones the fixture
   // board drops, which is the whole point. See the note on /api/projections.

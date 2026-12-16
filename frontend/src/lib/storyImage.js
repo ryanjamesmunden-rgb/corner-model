@@ -5123,6 +5123,74 @@ export const renderSuggestionStory = (canvas, { thread = null, progress = 1,
     });
   });
 
+  // ---- THE GAMES BEHIND THE NUMBER, on a one-line clip
+  //
+  // "Lands in 70%" is a claim. The ten games it came from are the evidence, and a reader
+  // scrolling Telegram has no way to check the first. One priced group is the common
+  // case — most fixtures carry a ladder on one side only — and that clip had a thousand
+  // pixels of empty canvas under it, so the space pays for itself.
+  //
+  // ONLY ON A ONE-ROW CLIP. Three cards plus three ten-game strips does not fit, and a
+  // strip truncated to four games is a worse claim than the percentage alone.
+  const solo = thread.rows.length === 1 ? thread.rows[0] : null;
+  if (solo && solo.games && solo.games.length) {
+    const gs = solo.games;
+    const gy = top + cardH + 86;
+    {
+      faded(ctx, seg(P, 0.5, 0.68), () => {
+        ctx.fillStyle = C.muted;
+        ctx.font = `600 26px ${FONT_BODY}`;
+        ctx.letterSpacing = "3px";
+        ctx.fillText(`LAST ${gs.length} ${solo.group === "Match total" ? "" : "AT THIS VENUE"}`
+          .trim(), pad, gy);
+        ctx.letterSpacing = "0px";
+
+        // W/D/L FIRST, because it is the question a reader actually has: does this only
+        // land when they are chasing? Rows with no goals on record are left out of the
+        // split rather than counted as a draw.
+        const br = solo.byResult || {};
+        const bits = ["W", "D", "L"]
+          .filter((k) => (br[k]?.n || 0) > 0)
+          .map((k) => `${k} ${br[k].hit}/${br[k].n}`);
+        const hits = gs.filter((g) => g.hit).length;
+        const head = `Landed ${hits}/${gs.length}` + (bits.length ? `   ·   ${bits.join("  ·  ")}` : "");
+        ctx.fillStyle = C.text;
+        ctx.font = `600 34px ${FONT_DATA}`;
+        ctx.fillText(ellipsize(ctx, head, inner), pad, gy + 54);
+      });
+
+      // One line per game: tick, opponent, the corner count, the result. The count is
+      // there so a near miss reads as a near miss — a 7-of-10 made of three blowouts
+      // and seven one-short games is a different bet from one that is never close.
+      const rowH = 54;
+      gs.forEach((g, i) => {
+        const yy = gy + 104 + i * rowH;
+        if (yy > H - 210) return;
+        faded(ctx, seg(P, 0.56 + i * 0.03, 0.70 + i * 0.03), () => {
+          const tone = g.hit ? C.solid : C.dim;
+          ctx.fillStyle = tone;
+          ctx.font = `600 30px ${FONT_DATA}`;
+          ctx.fillText(g.hit ? "✓" : "·", pad + 6, yy);
+
+          ctx.fillStyle = g.hit ? C.text : C.muted;
+          ctx.font = `400 30px ${FONT_BODY}`;
+          const where = g.home ? "v" : "at";
+          ctx.fillText(ellipsize(ctx, `${where} ${g.opponent || "?"}`, inner - 300),
+            pad + 52, yy);
+
+          ctx.textAlign = "right";
+          ctx.fillStyle = tone;
+          ctx.font = `600 30px ${FONT_DATA}`;
+          ctx.fillText(g.v === null ? "—" : String(g.v), W - pad - 108, yy);
+          ctx.fillStyle = C.muted;
+          ctx.font = `400 28px ${FONT_DATA}`;
+          ctx.fillText(g.result || "", W - pad - 20, yy);
+          ctx.textAlign = "left";
+        });
+      });
+    }
+  }
+
   // ---- the footer, and it is the honest one
   faded(ctx, seg(P, 0.82, 0.95), () => {
     ctx.fillStyle = C.muted;

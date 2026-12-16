@@ -279,6 +279,11 @@ export const suggest = (groups = []) => {
     return {
       key: g.key,
       label: g.label,
+      // THE GAMES BEHIND `values`, CARRIED THROUGH. Scoring needs only the numbers, but a
+      // shared picture needs to name the games, and the row is what the share builder is
+      // handed. Passed straight along rather than recomputed, so the strip can never
+      // disagree with the percentage scored from the same list.
+      games: g.games || [],
       best,
       // THE WHOLE LADDER, for the line picker. `best` stays the default selection, so a
       // reader who touches nothing sees exactly what the panel showed before the picker

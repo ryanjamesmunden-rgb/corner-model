@@ -5051,7 +5051,13 @@ export const renderSuggestionStory = (canvas, { thread = null, progress = 1,
   const n = thread.rows.length;
   const cardH = Math.min(260, Math.floor((bandH - gap * (n - 1)) / n));
   const slack = Math.max(0, bandH - (cardH * n + gap * (n - 1)));
-  const top = bandTop + Math.floor(slack / 3);
+  // A THIRD OF THE SLACK, BUT NEVER A DROP. Taking a third reads well with three cards,
+  // where the leftover is small. With ONE card — a fixture where only one group is
+  // priced, which is most of them — the leftover is over a thousand pixels, so a third
+  // of it pushed the single card into the middle of the canvas with a blank screen above
+  // and below it. Capped, the stack sits under the headline whatever the row count, and
+  // the slack collects at the bottom where the phone puts its own UI.
+  const top = bandTop + Math.min(Math.floor(slack / 3), 72);
   thread.rows.forEach((row, i) => {
     const y = top + i * (cardH + gap);
     // Each row owns a window of the timeline, so they arrive in order rather than all at

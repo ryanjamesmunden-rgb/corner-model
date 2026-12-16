@@ -9,6 +9,7 @@ import FixtureSuggestion from "@/components/FixtureSuggestion";
 import { BackButton, BackPanel } from "@/components/BackBet";
 import StarButton from "@/components/StarButton";
 import TeamLink from "@/components/TeamLink";
+import FixturePlacements from "@/components/FixturePlacements";
 import ShareButtons from "@/components/ShareButtons";
 import PostPick from "@/components/PostPick";
 import { fixtureStreakShare, mismatchShare } from "@/lib/shareText";
@@ -377,6 +378,13 @@ export default function FixtureDetail() {
           league_id, the names and the date but not the league's own name. Passing
           `fixture` alone gave every shared clip a subtitle reading "ENG" and nothing
           else. */}
+      {/* WHAT THE BOARDS ALREADY KNOW, before anything this page works out for itself.
+          Above the suggestion panel on purpose: the panel answers "is there a bet here",
+          and this answers "is this game worth your time at all" — which is the question
+          a reader asks first and the page used to answer eight sections down. Renders
+          nothing on a fixture that is on no board, which is most of them. */}
+      <FixturePlacements fixtureId={fixture.fixture_id} />
+
       {!blurred && (
         <FixtureSuggestion groups={suggestionGroups}
           fixture={{ ...fixture, league_name: data.league_name }} />

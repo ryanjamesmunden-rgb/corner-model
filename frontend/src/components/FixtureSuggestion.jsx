@@ -329,7 +329,7 @@ export default function FixtureSuggestion({ groups, fixture, fixtureId }) {
       <p className="text-[11px] text-muted-foreground/70 mt-2.5 leading-snug">
         Priced 1.60–7.00, +5% EV or better, landed in more than half its games, and the
         venue record at or above what the price needs. 🔥 is a current run of 5 at both
-        ends; cyan is 8 in 10 or better. Drag a slider to price another line. The ladders
+        ends; cyan is 8 in 10 or better. Tap a line to price another one. The ladders
         below are the evidence this reads.
       </p>
     </div>

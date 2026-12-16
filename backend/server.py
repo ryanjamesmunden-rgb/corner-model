@@ -48,6 +48,7 @@ import projection_record
 import state_corners
 import formations
 import odds_feed
+import placements as placements_lib
 import possession_splits
 import provider_budget
 import similar_games
@@ -7979,6 +7980,98 @@ def _similar_target(subject: dict, opponent: dict, *, is_home: bool, before: str
                    and len(subj_prior) >= similar_games.MIN_SUBJECT_PRIOR
                    and len(opp_prior) >= similar_games.MIN_OPPONENT_PRIOR),
     }
+
+
+# WHERE THIS FIXTURE ALREADY RANKS, so the top of the page can say so.
+#
+# Reported: a fixture page is long, and a reader has to scroll past eight sections before
+# finding out this game is second on the projected-corners board. Everything needed to
+# say that at the top is already prebuilt -- these are the same boards the site serves
+# elsewhere, read rather than recomputed, so a badge can never disagree with the board it
+# sends the reader to.
+#
+# ITS OWN ENDPOINT, NOT A FIELD ON THE FIXTURE PAYLOAD. That payload is the slowest thing
+# on the site and the complaint here is about the experience, not the data: hanging four
+# more reads off it would make the page the reader is already waiting for slower in order
+# to tell them it was worth waiting for. Fetched alongside instead, so the badges appear
+# when they are ready and nothing else is held up.
+PLACEMENT_TTL_SECONDS = 600
+
+#: The boards worth a badge, and what each is called where the reader lands.
+#: `screen` is the prebuilt payload; `href` is the page that payload belongs to.
+#:
+#: EVERY HREF IS A ROUTE THAT EXISTS, checked against App.js rather than assumed from the
+#: board's name. Three of these boards live in tabs on /scanner, which has no addressable
+#: tab, so the link lands on the right page rather than the right tab -- a real page one
+#: tap short beats a 404 that makes the badge look broken.
+PLACEMENT_BOARDS = (
+    {"screen": "fixture_board", "board": "projected",
+     "label": "projected corners", "href": "/scanner"},
+    {"screen": "perfect_7d_4of5", "board": "perfect",
+     "label": "perfect games", "href": "/scanner"},
+    {"screen": "streaks_overall", "board": "streak",
+     "label": "streaks", "href": "/streaks"},
+    {"screen": "mismatches", "board": "mismatch",
+     "label": "mismatches", "href": "/quick-scan"},
+)
+
+_placement_cache: Tuple[float, Dict[str, list]] = (0.0, {})
+_placement_lock: Optional[asyncio.Lock] = None
+
+
+async def _placement_index() -> Dict[str, list]:
+    """Fixture id -> its placements, built once per TTL from the cached boards.
+
+    MEMOISED ACROSS FIXTURES RATHER THAN READ PER REQUEST. The four boards are a few
+    hundred rows each; reading them on every fixture page would put that work on the
+    request path for an answer that is identical for every reader until the next
+    rebuild. One pass fills in every fixture at once.
+
+    A screen that has never been built is skipped, not waited for. `_screen` only blocks
+    on a screen with no stored payload at all, and blocking a side panel behind a full
+    board build is the exact shape of the outage that `_screen`'s own note describes.
+    """
+    global _placement_cache, _placement_lock
+    if _placement_lock is None:
+        _placement_lock = asyncio.Lock()
+    async with _placement_lock:
+        built_at, index = _placement_cache
+        if index and (time.time() - built_at) < PLACEMENT_TTL_SECONDS:
+            return index
+        boards = []
+        for spec in PLACEMENT_BOARDS:
+            try:
+                rows = await _screen(spec["screen"])
+            except Exception as e:
+                logger.warning("placement board %s unavailable: %s", spec["screen"], e)
+                continue
+            boards.append({**spec, "rows": rows})
+        out: Dict[str, list] = {}
+        for b in boards:
+            flat = placements_lib.flatten_days(b["rows"])
+            for fid, hit in placements_lib.rank_board(
+                    flat, b["board"], b["label"], b["href"]).items():
+                out.setdefault(fid, []).append(hit)
+        for fid in out:
+            out[fid].sort(key=lambda p: (p["rank"], p["board"]))
+        _placement_cache = (time.time(), out)
+        return out
+
+
+@api_router.get("/fixtures/{fixture_id}/placements")
+async def fixture_placements(fixture_id: str, user: dict = Depends(get_current_user)):
+    """Which boards this fixture is near the top of, best placement first.
+
+    An empty list is the normal answer for most fixtures and is not an error: a badge on
+    every game would be a badge on none.
+    """
+    try:
+        index = await _placement_index()
+    except Exception as e:
+        # A side panel must never take the fixture page down with it.
+        logger.warning("placements unavailable: %s", e)
+        return {"placements": []}
+    return {"placements": index.get(str(fixture_id), [])}
 
 
 @api_router.get("/similar/{fixture_id}")

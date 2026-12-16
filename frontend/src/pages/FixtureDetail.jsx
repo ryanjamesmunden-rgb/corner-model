@@ -381,16 +381,10 @@ export default function FixtureDetail() {
           `fixture` alone gave every shared clip a subtitle reading "ENG" and nothing
           else. */}
       {/* WHAT THE BOARDS ALREADY KNOW, before anything this page works out for itself.
-          Above the suggestion panel on purpose: the panel answers "is there a bet here",
-          and this answers "is this game worth your time at all" — which is the question
-          a reader asks first and the page used to answer eight sections down. Renders
+          First on the page because it answers "is this game worth your time at all" in
+          one line, without the reader having to read a chart to find out. Renders
           nothing on a fixture that is on no board, which is most of them. */}
       <FixturePlacements fixtureId={fixture.fixture_id} />
-
-      {!blurred && (
-        <FixtureSuggestion groups={suggestionGroups}
-          fixture={{ ...fixture, league_name: data.league_name }} />
-      )}
 
       {/* THE CAVEAT SITS ABOVE THE NUMBERS, not in a footnote under them.
           Everything below this line — the splits, the traits, the corner ladders, the
@@ -408,15 +402,6 @@ export default function FixtureDetail() {
           </p>
         </div>
       )}
-
-      {/* AND THEN WHAT THEY HAVE ACTUALLY DONE IN IT. The caveat above says the form
-          below was earned elsewhere; this says what little was earned here. Directly
-          under the caveat because the two are one thought, and absent entirely when
-          neither side has a game on file. */}
-      <FoldSection id="competition-form" title="In this competition"
-        summary="What each side has actually done in the cup, as opposed to their league.">
-        <CompetitionForm data={data} />
-      </FoldSection>
 
       {/* The headline answer, drawn. This leads the page on purpose: it is the one thing a
           visitor who has never used the site can read, and everything below is the detail
@@ -454,6 +439,23 @@ export default function FixtureDetail() {
                            awayTeam={away_team} leagueName={data.league_name} />}
       />
       </FoldSection>
+
+      {/* AND THEN WHAT THEY HAVE ACTUALLY DONE IN IT. The caveat above says the form
+          on this page was earned elsewhere; this says what little was earned here.
+
+          THE FOLD IS GUARDED, NOT JUST ITS CONTENTS. CompetitionForm returns null on a
+          league game and on a cup tie with nothing on file, but a FoldSection cannot see
+          that its child rendered nothing -- so every domestic fixture was carrying an
+          "In this competition" header that opened onto an empty box. The predicate is the
+          component's own, called here as well, rather than a second copy of the rule. */}
+      {data.competition?.is_cup
+        && [data.home_team?.competition_form, data.away_team?.competition_form]
+             .some(hasCompForm) && (
+        <FoldSection id="competition-form" title="In this competition"
+          summary="What each side has actually done in the cup, as opposed to their league.">
+          <CompetitionForm data={data} />
+        </FoldSection>
+      )}
 
       {/* AND WHO THEY ARE PLAYING. "They have done it in 8 of their last 10" and "this
           opponent is the kind that lets it happen" are consecutive questions, so the
@@ -747,11 +749,18 @@ export default function FixtureDetail() {
           of the evidence rather than above the price. It is the last input a reader picks
           up before deciding, and it reads as history once they have seen this season's
           form rather than as a competing version of it. Closed by default: a fixture page
-          that opens on nine rows of old results buries the numbers somebody came for. */}
-      <FoldSection id="h2h" title="Head to head"
-        summary="What these two have done to each other before.">
-        <HeadToHead h2h={data.h2h} homeName={fixture.home_name} awayName={fixture.away_name} />
-      </FoldSection>
+          that opens on nine rows of old results buries the numbers somebody came for.
+
+          GUARDED LIKE THE COMPETITION FORM, and for the same reason: these two had never
+          met, HeadToHead returned null, and the page still offered a "Head to head" header
+          that opened onto nothing. Nothing on file is not the same as never played, which
+          is why the panel refuses to render either claim -- so the fold must refuse too. */}
+      {hasH2H(data.h2h) && (
+        <FoldSection id="h2h" title="Head to head"
+          summary="What these two have done to each other before.">
+          <HeadToHead h2h={data.h2h} homeName={fixture.home_name} awayName={fixture.away_name} />
+        </FoldSection>
+      )}
 
       {/* AFTER THE LADDERS, because it posts what they say. The pick is chosen off a
           priced line, so the composer belongs below the prices rather than above them —
@@ -777,6 +786,18 @@ export default function FixtureDetail() {
           the only place on the page that says WHY a line landed or missed — "won it
           comfortably", "chased and still missed", and the behind/level/ahead split. No
           other section carries game state. */}
+      {/* THE VERDICT, AND THEN WHY IT HOLDS. The suggestion panel used to open the page,
+          above everything it was a verdict ON -- a reader met "Over 9.5, lands 70%" before
+          a single one of the ten games behind it. It now sits immediately above the
+          section that takes those games apart by state, so the claim and its working are
+          one scroll: pick a line here, read what happened at that line underneath.
+
+          Absent on a blurred board, which has no prices to form a verdict from. */}
+      {!blurred && (
+        <FixtureSuggestion groups={suggestionGroups}
+          fixture={{ ...fixture, league_name: data.league_name }} />
+      )}
+
       <FoldSection id="does-it-land" title="Why it landed, or did not"
         summary="Each past game by state — chasing, level or ahead — and what that did to the count.">
         <DoesItLand factors={keyFactors} fixture={fixture} model={model}

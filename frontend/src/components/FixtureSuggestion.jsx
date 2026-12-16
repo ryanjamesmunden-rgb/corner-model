@@ -7,9 +7,12 @@ import { renderSuggestionStory, renderSuggestionWide } from "@/lib/storyImage";
 import { canRecord, extFor, recordStoryVideo } from "@/lib/storyVideo";
 import { suggestionThread } from "@/lib/suggestionShare";
 
-// WHETHER THIS GAME IS WORTH ANYTHING, BEFORE THE READER SCROLLS.
+// THE ANSWER, SAT WITH ITS WORKING.
 //
-// The ladders below this panel are the evidence; this is the answer. One row per group —
+// This panel used to open the page, above every ladder it was a verdict on. It now sits
+// at the foot of the evidence instead: the ladders are above it and "Why it landed, or
+// did not" is directly below, so a reader picks a line here and reads what happened at
+// that line in the section underneath, without scrolling back. One row per group —
 // match total, home side, away side — each saying whether it carries value and which line
 // does, with the single best named at the top. A group with nothing still gets a row,
 // because "nothing here" is a result and a row that disappears looks like one that broke.
@@ -330,7 +333,7 @@ export default function FixtureSuggestion({ groups, fixture, fixtureId }) {
         Priced 1.60–7.00, +5% EV or better, landed in more than half its games, and the
         venue record at or above what the price needs. 🔥 is a current run of 5 at both
         ends; cyan is 8 in 10 or better. Tap a line to price another one. The ladders
-        below are the evidence this reads.
+        above are the evidence this reads.
       </p>
     </div>
   );

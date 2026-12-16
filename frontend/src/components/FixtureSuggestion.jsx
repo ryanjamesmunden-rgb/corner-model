@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Target, Check, Minus, Video } from "lucide-react";
-import { pickIndex, reason, suggest, whyNotSuggested } from "@/lib/suggestion";
+import { pickIndex, reason, rungPlus, suggest, whyNotSuggested } from "@/lib/suggestion";
 import { BackButton, BackPanel } from "@/components/BackBet";
 import StoryButton from "@/components/StoryButton";
 import { renderSuggestionStory, renderSuggestionWide } from "@/lib/storyImage";
@@ -31,11 +31,11 @@ import { suggestionThread } from "@/lib/suggestionShare";
 // The tier itself is decided in lib/suggestion.js; this file only paints it.
 //
 // THE LINE PICKER, AND WHY THE SUGGESTION IS STILL THE DEFAULT. Each row carries the whole
-// priced ladder and a slider across it, so a reader can move off the suggested rung and
-// see what the next one up costs. The slider STARTS on the suggested line, so a reader who
-// touches nothing sees what this panel showed before the picker existed; moving it is an
-// explicit act, and a chosen line the floors would refuse says so in words rather than
-// quietly keeping the tick.
+// priced ladder as one button per line — 4+, 5+, 6+ — so a reader can see which lines exist
+// without touching anything and jump straight to the one they had in mind. The suggested
+// line STARTS selected, so a reader who touches nothing sees what this panel showed before
+// the picker existed; choosing another is an explicit act, and a line the floors would
+// refuse says so in words rather than quietly keeping the tick.
 
 const TONE = {
   streak: { text: "text-primary", chip: "bg-primary/15 border-primary/45 text-primary" },
@@ -44,6 +44,30 @@ const TONE = {
            chip: "bg-tone-strong/20 border-tone-strong/45 text-tone-strong-fg" },
 };
 const tone = (tier) => TONE[tier] || TONE.value;
+
+// ONE LINE'S BUTTON, COLOURED BY THAT LINE'S OWN VERDICT.
+//
+// Four states, because two facts are independent and the reader needs both: does this
+// rung pass the floors, and is it the one being shown. Filled means shown; coloured
+// means it passes. A rung the floors refuse is deliberately plain however large its EV —
+// the same rule the tick above follows, so the picker cannot flatter a line the panel
+// would warn about.
+const rungClass = (p, here) => {
+  if (!p.suggestable) {
+    return here
+      ? "bg-muted border-foreground/40 text-foreground font-semibold"
+      : "border-border text-muted-foreground hover:bg-muted/50 hover:text-foreground";
+  }
+  const cyan = p.tier === "streak" || p.tier === "hot";
+  if (here) {
+    return cyan
+      ? "bg-primary/25 border-primary text-primary font-semibold"
+      : "bg-tone-strong/25 border-tone-strong text-tone-strong-fg font-semibold";
+  }
+  return cyan
+    ? "border-primary/40 text-primary/80 hover:bg-primary/10"
+    : "border-tone-strong/40 text-tone-strong-fg/80 hover:bg-tone-strong/10";
+};
 
 const Row = ({ row, dim, fixtureId, picked, onPick, backing, onBacking }) => {
   const ladder = row.ladder || [];
@@ -125,25 +149,45 @@ const Row = ({ row, dim, fixtureId, picked, onPick, backing, onBacking }) => {
         )}
       </div>
 
-      {/* THE SLIDER. One step per priced rung, and only where there is more than one — a
-          single-rung ladder with a slider across it is a control that does nothing. */}
+      {/* ONE BUTTON PER LINE, and only where there is more than one — a single-rung
+          ladder needs no picker at all.
+
+          WHY BUTTONS AND NOT A SLIDER. A slider says "somewhere on a range" and hides
+          both ends: the reader could not see WHICH lines existed without dragging through
+          them, and could not jump to the one they had in mind. The lines themselves are a
+          short list of named bets, so they get named controls.
+
+          AND THE COLOUR DOES REAL WORK HERE. Each button carries its own rung's verdict,
+          so the whole group reads at a glance: which lines carry value, which the record
+          refuses, and which one is currently shown. That is the "see it from the first
+          glance" the panel exists for, applied to the ladder instead of one rung. */}
       {ladder.length > 1 && (
-        <div className="flex items-center gap-2.5 mt-2 ml-5">
-          <input type="range" min={0} max={ladder.length - 1} step={1} value={at}
-            onChange={(e) => onPick(ladder[Number(e.target.value)]?.market?.key)}
-            aria-label={`Line for ${row.label}`}
-            data-testid={`suggestion-line-${row.key}`}
-            className="flex-1 min-w-0 h-1.5 accent-primary cursor-pointer" />
-          <span className="font-mono-data text-[11px] text-muted-foreground whitespace-nowrap">
-            {at + 1}/{ladder.length}
-            {row.bestKey && m?.key !== row.bestKey && (
-              <button onClick={() => onPick(row.bestKey)}
-                data-testid={`suggestion-reset-${row.key}`}
-                className="ml-1.5 underline underline-offset-2 decoration-dotted hover:text-foreground">
-                best
+        <div className="flex flex-wrap items-center gap-1.5 mt-2 ml-5"
+          role="group" aria-label={`Line for ${row.label}`}
+          data-testid={`suggestion-line-${row.key}`}>
+          {ladder.map((p, i) => {
+            const plus = rungPlus(p.market);
+            if (plus === null) return null;
+            const here = i === at;
+            return (
+              <button key={p.market.key} onClick={() => onPick(p.market.key)}
+                aria-pressed={here}
+                title={`${p.market.label} @ ${p.price.toFixed(2)}`
+                  + ` · ${p.ev > 0 ? "+" : ""}${p.ev.toFixed(0)}% EV`
+                  + (p.weak !== null ? ` · lands ${p.weak.toFixed(0)}%` : "")}
+                data-testid={`suggestion-rung-${row.key}-${plus}`}
+                className={`font-mono-data text-xs px-2 py-1 rounded border transition-colors ${rungClass(p, here)}`}>
+                {plus}+
               </button>
-            )}
-          </span>
+            );
+          })}
+          {row.bestKey && m?.key !== row.bestKey && (
+            <button onClick={() => onPick(row.bestKey)}
+              data-testid={`suggestion-reset-${row.key}`}
+              className="font-mono-data text-[11px] text-muted-foreground underline underline-offset-2 decoration-dotted hover:text-foreground px-1">
+              best
+            </button>
+          )}
           {m && (
             <BackButton market={m} open={!!isBacking}
               onToggle={() => onBacking(isBacking ? null : m.key)} />

@@ -1,5 +1,5 @@
-import { bestOf, breakEven, eligible, ladderOf, reason, recordPct, runAcross, runOf,
-         score, suggest } from "./suggestion";
+import { bestOf, breakEven, eligible, ladderOf, reason, recordPct, rungPlus, runAcross,
+         runOf, score, suggest } from "./suggestion";
 
 const mk = (over) => ({ key: "home_over_4.5", group: "home", line: 4.5, label: "Over 4.5",
                         prob: 60, fair_odds: 1.67, book_odds: 2.00, ev: 20, ...over });
@@ -436,5 +436,38 @@ describe("ladderOf — what the line picker may reach", () => {
                                markets: [mk({ book_odds: null })], values: good }]);
     expect(rows[0].ladder).toEqual([]);
     expect(rows[0].bestKey).toBeNull();
+  });
+});
+
+// THE NAME ON A LINE'S BUTTON. The picker sits directly above the ladder tables, which
+// print Math.ceil(line) and a plus, so the two have to agree: a button reading 9.5 beside
+// a table row reading 10+ is two names for one bet.
+describe("rungPlus", () => {
+  it("names a half line the way the page says it", () => {
+    expect(rungPlus({ line: 9.5, key: "total_over_9.5" })).toBe(10);
+    expect(rungPlus({ line: 3.5, key: "home_over_3.5" })).toBe(4);
+  });
+
+  it("reads the line out of the key when the field is missing", () => {
+    // An older cached payload carries the key and no `line`. The total ladder already
+    // falls back this way; the picker has to match it or the two disagree on one rung.
+    expect(rungPlus({ key: "total_over_10.5" })).toBe(11);
+  });
+
+  it("prefers the field over the key, because the key is a label and the field is data", () => {
+    expect(rungPlus({ line: 4.5, key: "home_over_9.5" })).toBe(5);
+  });
+
+  it("is null where there is no line at all, so the button is skipped not mislabelled", () => {
+    expect(rungPlus({})).toBeNull();
+    expect(rungPlus(null)).toBeNull();
+    expect(rungPlus({ key: "home_over_x" })).toBeNull();
+    expect(rungPlus({ line: "", key: "" })).toBeNull();
+  });
+
+  it("leaves a whole line alone rather than pushing it up one", () => {
+    // No whole line exists in the feed today — every rung is a half line — but an Asian
+    // line arriving later must not be renamed 11+ when it is 10.
+    expect(rungPlus({ line: 10, key: "total_over_10" })).toBe(10);
   });
 });

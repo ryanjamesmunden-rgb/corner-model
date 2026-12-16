@@ -373,6 +373,23 @@ export const pickIndex = (ladder = [], picked, startKey) => {
   return at >= 0 ? at : 0;
 };
 
+// HOW A RUNG IS NAMED ON A BUTTON: "10+", not "Over 9.5".
+//
+// The feed labels every rung `Over {line}` on a half line, but the ladder tables further
+// down this page print `Math.ceil(line)` followed by a plus — "Over 9.5 is displayed as
+// 10+, which is how it is said" — and it is how the reader says it too ("6+ Barnsley
+// corners"). The picker sits directly above those tables, so it has to agree with them;
+// a button reading 9.5 beside a row reading 10+ is two names for one bet.
+//
+// The line comes off the market where it exists and out of the key where it does not,
+// which is the same fallback the total ladder uses, because an older cached payload can
+// carry `total_over_9.5` with no `line` field.
+export const rungPlus = (market) => {
+  const line = num(market?.line)
+    ?? num(String(market?.key || "").split("_").pop());
+  return line === null ? null : Math.ceil(line);
+};
+
 // A rung the reader picked that the panel would not have suggested. Said plainly, with
 // WHICH test it fails, because "this is not the suggestion" on its own reads as a glitch.
 export const whyNotSuggested = (pick) => {

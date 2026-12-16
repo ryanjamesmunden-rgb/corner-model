@@ -38,6 +38,9 @@ import { recordLine, reasonFor } from "./chaseSlate.js";
 // clip may say AND when each part of it is on screen, so the still at progress 1 and
 // the frames before it cannot disagree about either.
 import { reelAt } from "./resultsReel.js";
+// The same 80% the panel calls "hot", so a clip and the page it came from cannot
+// disagree about what cyan means.
+import { HOT_PCT } from "./suggestion.js";
 // Same arrangement for the forward-looking clip: tipsReel decides what the card may claim
 // AND when each beat is on screen, so the still at progress 1 and the frames before it
 // cannot disagree about either. See renderTipsReel at the foot of this file.
@@ -4924,22 +4927,46 @@ export const renderAngleLadder = (canvas, {
 // A LINE THE PANEL WOULD NOT SUGGEST IS DRAWN WITHOUT THE TICK AND IN GREY. The picker
 // lets a reader choose any priced rung; sharing one is allowed, implying the site endorsed
 // it is not.
-const suggestTone = (row) => (!row.ok ? C.dim
-  : row.tier === "streak" || row.tier === "hot" ? C.primary : C.solid);
+//: A RECORD GOOD ENOUGH TO COLOUR ON ITS OWN. Below the site's 80% "hot" band, which
+//: keeps cyan meaning what it already means on the boards, and above the 50% floor that
+//: only says a line lands more often than not. A rung the floors refuse on margin but
+//: which has come in 7 of 10 is still worth looking at, and grey said otherwise.
+const SHARE_GREEN_PCT = 70;
+
+/**
+ * The row's colour: cyan for a run or an 8-in-10 record, green for value or a 7-in-10,
+ * grey for the rest.
+ *
+ * GREY IS NOT "REFUSED", IT IS "NEITHER". The old rule painted everything grey the moment
+ * the floors declined a rung, so a line landing 9 of 10 that missed the margin test by a
+ * point looked identical to one landing 2 of 10 — and a reader cannot tell a near miss
+ * from a bad bet when both are the same colour.
+ *
+ * WHAT HAS NOT CHANGED, DELIBERATELY: a priced rung with a weak record stays grey however
+ * big its EV. The record floor exists because `Benfica 9+ @4.60` read +EV against a side
+ * conceding 9+ in 0 of 10 away, and a green badge on that is the exact mistake it was
+ * built to stop. Colour follows the record, not the edge.
+ */
+const suggestTone = (row) => {
+  const w = typeof row.weak === "number" ? row.weak : null;
+  if (row.tier === "streak" || (row.ok && row.tier === "hot")) return C.primary;
+  if (w !== null && w >= HOT_PCT) return C.primary;
+  if (row.ok || (w !== null && w >= SHARE_GREEN_PCT)) return C.solid;
+  return C.dim;
+};
 
 /** The row's own mark: a run wears the fire, an ordinary suggestion a tick, the rest a dash. */
 const suggestMark = (row) => (!row.ok ? "–" : row.tier === "streak" ? "🔥" : "✓");
 
 /** `9+ Barnsley [1.53] Sky Bet` — the claim, in the channel's own shorthand. */
-const suggestClaim = (row) => {
-  const bits = [row.label];
-  if (row.price !== null) bits.push(`[${row.price.toFixed(2)}]`);
-  if (row.book) bits.push(row.book);
-  else if (row.typed) bits.push("· typed");
-  return bits.join(" ");
-};
+const suggestClaim = (row) => row.label || "";
 
-/** `Model 1.30 (77%) · needs 65% · 78% in 9 · +13pp` — the figures under the claim. */
+/**
+ * `Model 1.30 (77%) · needs 65% · lands 78% · +13pp` — the figures for the wide clip.
+ *
+ * NO PRICE HERE. The wide card draws the odds and the book itself, directly under the
+ * claim, so putting them in this line too printed `1.92` twice on the same card.
+ */
 const suggestFigures = (row) => {
   const bits = [];
   if (row.fair !== null) {
@@ -5049,7 +5076,7 @@ export const renderSuggestionStory = (canvas, { thread = null, progress = 1,
   const gap = 28;
   const bandH = H - bandTop - 230;
   const n = thread.rows.length;
-  const cardH = Math.min(260, Math.floor((bandH - gap * (n - 1)) / n));
+  const cardH = Math.min(296, Math.floor((bandH - gap * (n - 1)) / n));
   const slack = Math.max(0, bandH - (cardH * n + gap * (n - 1)));
   // A THIRD OF THE SLACK, BUT NEVER A DROP. Taking a third reads well with three cards,
   // where the leftover is small. With ONE card — a fixture where only one group is
@@ -5081,8 +5108,17 @@ export const renderSuggestionStory = (canvas, { thread = null, progress = 1,
       ctx.fillStyle = C.muted;
       ctx.font = `600 26px ${FONT_BODY}`;
       ctx.letterSpacing = "2px";
-      ctx.fillText((row.group || "").toUpperCase(), x, y + 44);
+      const head = (row.group || "").toUpperCase();
+      ctx.fillText(head, x, y + 44);
       ctx.letterSpacing = "0px";
+      // The refusal belongs beside the group, not under the figures: it qualifies the
+      // whole row, and down there it collided with the LANDS sub-line.
+      if (!row.ok) {
+        const hw = ctx.measureText(head).width;
+        ctx.fillStyle = C.dim;
+        ctx.font = `500 22px ${FONT_BODY}`;
+        ctx.fillText("· not a suggestion", x + hw + 16, y + 44);
+      }
 
       ctx.fillStyle = accent;
       ctx.font = `600 40px ${FONT_DATA}`;
@@ -5104,9 +5140,40 @@ export const renderSuggestionStory = (canvas, { thread = null, progress = 1,
                                        family: FONT_DATA });
       ctx.fillText(ellipsize(ctx, claim, claimMax), claimX, y + 108);
 
-      ctx.fillStyle = C.muted;
-      ctx.font = `400 25px ${FONT_DATA}`;
-      ctx.fillText(ellipsize(ctx, suggestFigures(row), inner - 120), x, y + 166);
+      // THE THREE NUMBERS, GIVEN ROOM. Odds, the model's fair price, and how often it has
+      // actually landed were a single 25px dot-separated line — every figure a reader
+      // needs to judge the bet, set in the smallest type on the card. Three labelled
+      // columns instead, so the comparison a reader is making (what you get against what
+      // it is worth) is the thing the eye lands on.
+      //
+      // LANDS CARRIES THE COLOUR, not odds and not fair: it is the only one of the three
+      // that can be wrong about this bet, and it is what the green rule keys off.
+      const w = typeof row.weak === "number" ? row.weak : null;
+      const cols = [
+        ["ODDS", row.price === null ? "—" : row.price.toFixed(2),
+          row.book || (row.typed ? "typed" : ""), C.text],
+        ["FAIR", row.fair === null ? "—" : row.fair.toFixed(2),
+          row.prob === null ? "" : `${row.prob.toFixed(0)}% model`, C.text],
+        ["LANDS", w === null ? "—" : `${w.toFixed(0)}%`,
+          row.be === null ? "" : `needs ${row.be.toFixed(0)}%`, accent],
+      ];
+      const colW = Math.floor((inner - 88) / 3);
+      cols.forEach(([label, value, sub, tone], ci) => {
+        const cx = x + ci * colW;
+        ctx.fillStyle = C.muted;
+        ctx.font = `600 21px ${FONT_BODY}`;
+        ctx.letterSpacing = "2px";
+        ctx.fillText(label, cx, y + 158);
+        ctx.letterSpacing = "0px";
+        ctx.fillStyle = tone;
+        ctx.font = `600 42px ${FONT_DATA}`;
+        ctx.fillText(ellipsize(ctx, value, colW - 16), cx, y + 202);
+        if (sub) {
+          ctx.fillStyle = C.muted;
+          ctx.font = `400 23px ${FONT_DATA}`;
+          ctx.fillText(ellipsize(ctx, sub, colW - 16), cx, y + 234);
+        }
+      });
 
       if (ev) {
         ctx.textAlign = "right";
@@ -5115,11 +5182,7 @@ export const renderSuggestionStory = (canvas, { thread = null, progress = 1,
         ctx.fillText(ev, W - pad - 32, y + 108);
         ctx.textAlign = "left";
       }
-      if (!row.ok) {
-        ctx.fillStyle = C.dim;
-        ctx.font = `500 23px ${FONT_BODY}`;
-        ctx.fillText("not a suggestion", x, y + 212);
-      }
+
     });
   });
 

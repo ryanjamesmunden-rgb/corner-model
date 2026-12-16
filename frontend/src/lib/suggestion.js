@@ -284,6 +284,11 @@ export const suggest = (groups = []) => {
       // handed. Passed straight along rather than recomputed, so the strip can never
       // disagree with the percentage scored from the same list.
       games: g.games || [],
+      // THE GROUP'S RAW MARKETS, for the whole-line arithmetic. `ladder` is already
+      // filtered to what this site will suggest, so the rung one step below a chosen line
+      // is often not on it — and that rung's probability is exactly what pricing a push
+      // needs. Taken from the group rather than the ladder for that reason.
+      markets: g.markets || [],
       best,
       // THE WHOLE LADDER, for the line picker. `best` stays the default selection, so a
       // reader who touches nothing sees exactly what the panel showed before the picker
@@ -388,6 +393,48 @@ export const rungPlus = (market) => {
   const line = num(market?.line)
     ?? num(String(market?.key || "").split("_").pop());
   return line === null ? null : Math.ceil(line);
+};
+
+// THE SAME BET WITH THE STAKE BACK ON THE EXACT NUMBER.
+//
+// Asked for directly: Bet365 and others quote corners on WHOLE lines, where a result that
+// lands exactly on the line refunds the stake instead of losing it. Nothing in this feed
+// is a whole line — all 53 markets on a live fixture are half lines, and the backend
+// builds every one as an integer threshold minus 0.5 — so there is no Asian price here to
+// switch to, and inventing one would be quoting a bet nobody offered.
+//
+// What IS derivable is what such a line is worth, from two rungs this ladder already
+// holds. "10+" is Over 9.5 and wins on ten or more. Its refund-protected sibling is the
+// whole line 9: same winning condition, stake back on exactly nine, lost only below that.
+// So, writing p(n) for the chance of n or more:
+//
+//     win   = p(10)          -- this rung's own probability
+//     push  = p(9) - p(10)   -- the rung one step down, minus this one
+//     lose  = 1 - p(9)
+//     fair  = 1 + lose/win   -- a push returns the stake, so it drops out of the EV
+//
+// The fair price comes out SHORTER than this rung's, which is the whole point: the reader
+// can see what the refund is costing them and judge a real Asian quote against it.
+//
+// Null rather than a guess wherever the step below is missing or the two probabilities
+// disagree about direction — p(9) can never be below p(10), and a payload that says so is
+// one to stay quiet about rather than render a negative push from.
+export const asianOf = (markets, line) => {
+  const L = num(line);
+  if (L === null) return null;
+  const at = (want) => {
+    const m = (markets || []).find((x) => num(x.line) === want);
+    return m ? num(m.prob) : null;
+  };
+  const win = at(L);
+  const below = at(L - 1);
+  if (win === null || below === null || win <= 0 || below < win) return null;
+  return {
+    line: Math.floor(L),          // the whole line: Over 9.5 -> 9
+    win,
+    push: below - win,
+    fair: 1 + (100 - below) / win,
+  };
 };
 
 // A rung the reader picked that the panel would not have suggested. Said plainly, with

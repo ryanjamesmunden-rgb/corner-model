@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Target, Check, Minus, Video } from "lucide-react";
-import { pickIndex, reason, rungPlus, suggest, whyNotSuggested } from "@/lib/suggestion";
+import { asianOf, pickIndex, reason, rungPlus, suggest, whyNotSuggested } from "@/lib/suggestion";
 import { BackButton, BackPanel } from "@/components/BackBet";
 import StoryButton from "@/components/StoryButton";
 import { renderSuggestionStory, renderSuggestionWide } from "@/lib/storyImage";
@@ -80,6 +80,7 @@ const Row = ({ row, dim, fixtureId, picked, onPick, backing, onBacking }) => {
   const r = reason({ best: pick });
   const warn = whyNotSuggested(pick);
   const m = pick?.market;
+  const asian = m ? asianOf(row.markets, m.line) : null;
   const isBacking = m && backing === m.key;
 
   return (
@@ -121,6 +122,20 @@ const Row = ({ row, dim, fixtureId, picked, onPick, backing, onBacking }) => {
                 {m.prob != null && ` (${Number(m.prob).toFixed(0)}%)`}
                 {pick.be !== null && ` · needs ${pick.be.toFixed(0)}%`}
               </p>
+              {/* THE WHOLE-LINE VERSION OF THIS BET, where both rungs needed to price it
+                  are here. Nothing in the feed is a whole line, so this is the model's
+                  own answer to "what is the refund worth", not a quote: it says shorter
+                  price, and by how much, so a real Asian price can be judged against it.
+                  Hidden below a 1% push, where the refund is not a real difference. */}
+              {asian && asian.push >= 1 && (
+                <p data-testid={`suggestion-asian-${row.key}`}
+                  className="font-mono-data text-[11px] text-muted-foreground mt-0.5 ml-5">
+                  Whole line {asian.line}: fair {asian.fair.toFixed(2)}
+                  <span className="text-muted-foreground/70">
+                    {" "}· stake back on exactly {asian.line}, {asian.push.toFixed(0)}% of the time
+                  </span>
+                </p>
+              )}
               {r && <p className="text-[11px] text-muted-foreground mt-0.5 ml-5 leading-snug">{r}</p>}
               {warn && (
                 <p data-testid={`suggestion-warn-${row.key}`}

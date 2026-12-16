@@ -92,14 +92,14 @@ class TestTheDateSwitch:
         assert "Mon 19:00" in streak_card.render_row(r, with_date=True)
 
     def test_the_header_names_a_date_column_only_when_the_rows_carry_one(self):
-        assert "Date" in streak_card.render([row()], with_date=True)
-        assert "Date" not in streak_card.render([row()], with_date=False)
+        assert "Date" in streak_card.render([row()], with_date=True, now=NOW)
+        assert "Date" not in streak_card.render([row()], with_date=False, now=NOW)
 
     def test_the_second_header_line_appears_only_when_some_row_breaks(self):
         # It describes the second line of a row; with nothing priced it would promise an
         # odds column the post does not have.
-        assert "Best odds" not in streak_card.render([row(book=None)])
-        assert "Best odds" in streak_card.render([row(book=2.5, ev=10.0)])
+        assert "Best odds" not in streak_card.render([row(book=None)], now=NOW)
+        assert "Best odds" in streak_card.render([row(book=2.5, ev=10.0)], now=NOW)
 
 
 class TestOrdering:
@@ -109,13 +109,13 @@ class TestOrdering:
         long_shot = row(name="Verona", line="9+", hits=2, window=8, run=2,
                         fair=5.50, book=5.50, ev=58.0)
         real_run = row(name="Heracles", run=17, fair=1.29)   # kept by LONG_RUN
-        out = streak_card.render([long_shot, real_run])
+        out = streak_card.render([long_shot, real_run], now=NOW)
         assert out.index("Heracles") < out.index("Verona")
 
     def test_hit_rate_breaks_a_tie_between_equal_runs(self):
         a = row(name="Alpha", hits=5, window=5, run=6)
         b = row(name="Beta", hits=4, window=6, run=6)
-        out = streak_card.render([b, a])
+        out = streak_card.render([b, a], now=NOW)
         assert out.index("Alpha") < out.index("Beta")
 
     def test_a_long_trivial_run_does_not_outrank_a_short_hard_one(self):
@@ -125,7 +125,7 @@ class TestOrdering:
         bayern["projection"]["prob"] = 97.5
         braga = row(name="Braga", line="6+", run=5, fair=4.59)
         braga["projection"]["prob"] = 21.8
-        out = streak_card.render([bayern, braga])
+        out = streak_card.render([bayern, braga], now=NOW)
         assert out.index("Braga") < out.index("Bayern")
         assert streak_card.rarity(braga) > streak_card.rarity(bayern)
 
@@ -136,7 +136,7 @@ class TestOrdering:
 
     def test_the_post_is_capped_and_says_how_many_it_left_out(self):
         rows = [row(name=f"T{i}", run=20 - i) for i in range(20)]
-        out = streak_card.render(rows)
+        out = streak_card.render(rows, now=NOW)
         assert out.count("🚩 ") == streak_card.MAX_ROWS + 1   # rows + the column header
         assert f"+{20 - streak_card.MAX_ROWS} more" in out
 
@@ -190,5 +190,22 @@ class TestTheDifficultyFloor:
     def test_among_equal_runs_the_harder_line_leads(self):
         easy = row(name="Easy", line="4+", run=6, fair=1.60)
         hard = row(name="Hard", line="7+", run=6, fair=3.60)
-        out = streak_card.render([easy, hard])
+        out = streak_card.render([easy, hard], now=NOW)
         assert out.index("Hard") < out.index("Easy")
+
+
+class TestTheClockIsNotTheWallClock:
+    """These tests aged out once, on 16 Dec 2026, and the CI failure looked like a
+    regression in streak_card rather than what it was: every row built by `row()` hangs
+    off the fixed NOW above, and `render` without `now` reads the real clock, so the file
+    passed while the wall clock was behind those kickoffs and failed the moment it was
+    not. This pins the behaviour so it cannot rot again silently."""
+
+    def test_render_uses_the_now_it_is_given_not_the_wall_clock(self):
+        out = streak_card.render([row()], now=NOW)
+        assert "Heracles" in out
+
+    def test_the_same_rows_are_empty_once_the_clock_has_moved_past_them(self):
+        # Not a bug — a card of games that have kicked off is worse than an empty one.
+        later = NOW + timedelta(days=30)
+        assert "Heracles" not in streak_card.render([row()], now=later)

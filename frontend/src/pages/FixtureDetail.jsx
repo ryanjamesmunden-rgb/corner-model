@@ -556,9 +556,6 @@ export default function FixtureDetail() {
             <div className="px-4 py-3 border-b border-border flex items-center gap-2 flex-wrap">
               <TrendingUp className="h-4 w-4 text-muted-foreground" />
               <h3 className="font-head font-semibold text-sm">{g.label}</h3>
-
-                );
-              })()}
             </div>
             {/* Wide on a phone: the card clips, so the table needs its own scroller. */}
             <div className="overflow-x-auto">

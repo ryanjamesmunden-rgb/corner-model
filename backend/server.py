@@ -9209,6 +9209,31 @@ async def _next_fixtures(q):
     return nf
 
 
+def teams_playing(home_ids, away_ids) -> set:
+    """Every team id that appears in an upcoming fixture, from two id lists.
+
+    Split out from the query so the rule itself can be tested without a database.
+    """
+    return {t for t in list(home_ids or []) + list(away_ids or []) if t}
+
+
+async def _teams_playing() -> set:
+    """Teams with an upcoming fixture in ANY competition.
+
+    DELIBERATELY NOT SCOPED TO THE BOARD'S LEAGUE, which is the whole reason this is not
+    just `set(next_fx)`. `_next_fixtures` takes the caller's query, so on a single-league
+    board it can only see that league's games — and a Norwegian side whose domestic
+    season has ended can still have a European tie, which is exactly the game a run is
+    evidence for. Asking the unfiltered collection means that tie keeps the team on the
+    board, and a side with genuinely nothing to play is the only one dropped.
+
+    `distinct` rather than a capped find: this answers a yes/no question about every
+    team, so a truncation would read as "no fixture" and quietly delete rows.
+    """
+    return teams_playing(await db.fixtures.distinct("home_team_id"),
+                         await db.fixtures.distinct("away_team_id"))
+
+
 # ----------------------------- Streak model -----------------------------
 # One model, two directions. A streak is always described by a whole-number line
 # plus a DIRECTION:
@@ -10147,6 +10172,7 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
                   within_days: Optional[int] = None, direction: str = "over",
                   subject: str = "team", max_line: Optional[int] = None,
                   min_streak: int = MIN_STREAK_LEN,
+                  playing_only: bool = True,
                   response: Response = None,
                   user: dict = Depends(get_current_user)):
     """Teams that keep landing the same side of a corner line over recent REAL games —
@@ -10178,6 +10204,15 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
                     else None)
     if _cache_ok() and _screen_name:
         rows = await _screen(_screen_name)
+        # THE SAME RULE THE WALK APPLIES, on the path that serves most readers.
+        #
+        # These boards are prebuilt, so a rebuild picks the rule up by itself — but not
+        # until the next one, and this branch answers the page's default. Dropping a row
+        # whose stored `next_fixture` is null closes that window immediately, and it
+        # cannot disagree with the walk: the screens are built across every league, so a
+        # side with only a European tie carries that tie in the field and stays.
+        if playing_only:
+            rows = [r for r in rows or [] if r.get("next_fixture")]
         if within_days is not None:
             rows = _rows_within_days(rows, within_days)
         return _preview(rows, user, response)
@@ -10212,7 +10247,18 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
     # the Champions League as having produced no qualifying streak at all.
     #
     # Nothing else used `fixtures`, so there is no second query and nothing to keep.
-    next_fx = await _next_fixtures(q)
+    # EVERY COMPETITION, NOT THIS BOARD'S LEAGUE, and that is a fix rather than a
+    # widening. Scoped to `q`, a single-league board could only see domestic games, so a
+    # side whose league has finished but who have a European tie read as having nothing
+    # to play — and with the gate below that would have deleted them. The all-league
+    # board, which is the page's default and every cached screen, has always passed an
+    # empty query here, so this makes the narrow board agree with the wide one.
+    next_fx = await _next_fixtures({})
+    # WHO STILL HAS A GAME. Two index-covered id lists; the walk below drops anybody
+    # missing from them. Asked separately rather than taken from `next_fx` because this
+    # is a yes/no question about every team, and _next_fixtures is capped — a truncation
+    # there would read as "no fixture" and quietly delete rows.
+    playing = await _teams_playing() if playing_only else None
     # odds entered for the relevant upcoming fixtures (for live edge %)
     fx_ids = list({v["fixture_id"] for v in next_fx.values()})
     # BOTH PRICE STORES, merged per market with a hand-typed price winning. Reading only
@@ -10299,6 +10345,20 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
         last_games = [{"value": streak_value(m, subject), "opponent": m["opponent"],
                        "home": m["home"]} for m in reversed(last)]
         nf = next_fx.get(t["team_id"])
+        # A SIDE WITH NOTHING LEFT TO PLAY IS NOT A BET, however long its run.
+        #
+        # This gate used to sit inside `within_days`, so the board's own default — the
+        # timeframe chip on "All", which sends no window at all — kept every team whose
+        # season had finished. On 16 December that was 20 of 233 rows: fifteen MLS sides
+        # and five from the Eliteserien, all showing a live-looking run with no fixture
+        # to take it into. A run nobody can back is not a result on a board whose job is
+        # finding bets.
+        #
+        # `playing` is asked of EVERY competition, not this board's league, so a side
+        # whose domestic season has ended but who have a European tie still appear — and
+        # that tie is the game the run is evidence for. See `_teams_playing`.
+        if playing is not None and t["team_id"] not in playing:
+            continue
         if within_days is not None:
             if not nf:
                 continue

@@ -12,6 +12,8 @@ import TeamLink from "@/components/TeamLink";
 import FixturePlacements from "@/components/FixturePlacements";
 import FoldSection from "@/components/FoldSection";
 import ChartPair from "@/components/ChartPair";
+import AtThisLine from "@/components/AtThisLine";
+import { gamesAtLine, quoteAt } from "@/lib/atLine";
 import ShareButtons from "@/components/ShareButtons";
 import PostPick from "@/components/PostPick";
 import { fixtureStreakShare, mismatchShare } from "@/lib/shareText";
@@ -433,7 +435,8 @@ export default function FixtureDetail() {
       ) : (
         <ProbabilityChart distribution={model.distribution} lambdas={model.lambdas}
           markets={model.markets} leagueId={fixture.league_id} kickoff={fixture.date}
-          homeName={fixture.home_name} awayName={fixture.away_name} />
+          homeName={fixture.home_name} awayName={fixture.away_name}
+          homeTeam={home_team} awayTeam={away_team} />
       )}
         record={<RecordUnderForecast fixture={fixture} model={model} homeTeam={home_team}
                            awayTeam={away_team} leagueName={data.league_name} />}
@@ -1812,13 +1815,14 @@ function RecordUnderForecast({ fixture, model, homeTeam, awayTeam, leagueName })
       <Consistency games={games} highlight={key} teamName={name}
                    split={overall ? "overall" : key} windowLabel={windowLabel}
                    fixture={fixture} leagueName={leagueName}
+                   markets={model?.markets}
                    currentSeason={team?.current_season} />
     </section>
   );
 }
 
 function Consistency({ games, highlight, teamName, split, windowLabel, fixture, leagueName,
-                       currentSeason }) {
+                       markets, currentSeason }) {
   const [subjectKey, setSubjectKey] = useState("won");
   const [line, setLine] = useState(null);
   const [hover, setHover] = useState(null);
@@ -1884,6 +1888,12 @@ function Consistency({ games, highlight, teamName, split, windowLabel, fixture, 
   };
   const shown = hover != null ? bars.find((b) => b.key === hover) : null;
   const everyGame = at.hits === at.n;
+  // ONLY TWO SUBJECTS HAVE A MARKET OF THEIR OWN. "Corners won" is this side's, "Match
+  // total" is the match's. "Conceded" would have to borrow the OTHER side's corners,
+  // which is a different bet wearing this chart's record, and shots are not priced here.
+  const atQuote = subject.key === "won" ? quoteAt(markets, highlight, active)
+                : subject.key === "total" ? quoteAt(markets, "total", active)
+                : null;
 
   return (
     <div className="px-4 pt-3 pb-4 border-t border-border" data-testid={`bd-consistency-${highlight}`}>
@@ -2059,6 +2069,33 @@ function Consistency({ games, highlight, teamName, split, windowLabel, fixture, 
           </button>
         ))}
       </div>
+
+      {/* BELOW THE BARS, AND STAGGERED BEHIND A TAP. `line` is null until the reader picks
+          one -- `active` falls back to a default -- so the prices appear against a line
+          somebody chose.
+
+          ONLY TWO SUBJECTS CARRY A QUOTE. "Corners won" is this side's own market and
+          "Match total" is the match's; "conceded" would have to be quoted as the OTHER
+          side's corners, which is a different bet wearing this chart's record, and shots
+          have no market at all. Those two show the record alone rather than a price that
+          is not theirs. */}
+      <AtThisLine
+        shown={line != null}
+        line={active}
+        noun={subject.noun}
+        subjectLabel={windowLabel}
+        quote={atQuote}
+        /* THE MODEL'S PRICE COMES OFF THE SAME MARKET ROW, never recomputed here: the
+           backend prices every rung with the pmf that built the chart, and a second
+           implementation in JavaScript would drift from it. A line the ladder has no row
+           for therefore has no model price to show, and shows none. */
+        modelFair={atQuote?.fair ?? null}
+        modelProb={atQuote?.prob ?? null}
+        games={gamesAtLine(games, subject.pick, active)}
+        raw={games}
+        why={subject.key === "won"}
+        testId={`bd-cs-at-line-${highlight}`}
+      />
 
       {/* Both floors in one line, so the section says something before it is explored — and
           the caveat, on the panel that most invites the opposite reading. */}

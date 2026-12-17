@@ -358,7 +358,12 @@ export const reason = (row) => {
   // for the reader to infer from an icon.
   const run = row.best.run;
   const tail = run && run >= STREAK_RUN ? ` Both ends on a run of ${run}.` : "";
-  return `${parts.join(", ")} — needs ${be.toFixed(0)}%.${tail}`;
+  // "— needs X%" USED TO CLOSE THIS LINE and was cut as a duplicate: the model line
+  // directly above it already ends in `· needs X%`, from the same `be`. Printing it
+  // twice cost a wrapped line on every row of a panel that was half a phone screen.
+  // `be` is still required above, because a row with no break-even takes the other
+  // branch entirely rather than printing a record with nothing to judge it against.
+  return `${parts.join(", ")}.${tail}`;
 };
 
 // WHICH RUNG THE SLIDER SITS ON, and the fallback is `row.startKey`, never index 0.

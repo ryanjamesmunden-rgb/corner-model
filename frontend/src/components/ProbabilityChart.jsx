@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import { Dices, Video } from "lucide-react";
+import AtThisLine from "@/components/AtThisLine";
 import StoryButton from "@/components/StoryButton";
+import { gamesAtLine, quoteAt } from "@/lib/atLine";
 import { fixtureStoryMarkets, renderFixtureStory } from "@/lib/storyImage";
 import { canRecord, extFor, recordStoryVideo } from "@/lib/storyVideo";
 import { kickoffLabel } from "@/lib/kickoff";
@@ -24,7 +26,7 @@ import { kickoffLabel } from "@/lib/kickoff";
 const fmtPct = (p) => `${(p * 100).toFixed(1)}%`;
 
 export default function ProbabilityChart({ distribution, lambdas, markets, homeName, awayName,
-                                          leagueId, kickoff }) {
+                                          leagueId, kickoff, homeTeam, awayTeam }) {
   const groups = useMemo(() => [
     { key: "total", label: "Match total" },
     { key: "home", label: homeName },
@@ -71,6 +73,22 @@ export default function ProbabilityChart({ distribution, lambdas, markets, homeN
       ? { ...m, line: active, prob: p * 100, price: p > 0 ? (1 / p).toFixed(2) : null }
       : m));
   }, [markets, lambdas, homeName, awayName, group, active, dist]);
+
+  // THE GAMES THE PICKED LINE IS MADE OF. A match total is read off the home side's rows,
+  // because `total` on a row is the whole game's count and is the same number from either
+  // end; a team line is read off that team's own corners at its own venue.
+  const BEHIND_GAMES = 10;
+  const behind = useMemo(() => {
+    const src = group === "away" ? awayTeam : homeTeam;
+    const all = src?.recent || [];
+    const venue = group === "total" ? all : all.filter((m) => !!m.home === (group === "home"));
+    // CAPPED, because `recent` runs to 37 games and a grid of 37 tiles under a chart is
+    // not evidence, it is a second page. Ten is the window the record chart opens on, so
+    // the two panels are quoting the same games rather than two different denominators.
+    const window = venue.slice(0, BEHIND_GAMES);
+    const pick = group === "total" ? (g) => g.total : (g) => g.won;
+    return { raw: window, rows: gamesAtLine(window, pick, active) };
+  }, [group, homeTeam, awayTeam, active]);
 
   if (!dist.length || active == null) return null;
 
@@ -222,6 +240,27 @@ export default function ProbabilityChart({ distribution, lambdas, markets, homeN
             </button>
           ))}
         </div>
+
+        {/* BELOW THE CURVE, AND ONLY ONCE A LINE HAS BEEN CHOSEN. `line` is null until the
+            reader taps a bar or a button -- `active` falls back to the middle of the
+            window -- so a price appears against a line somebody picked, never against a
+            default the page picked for them. */}
+        <AtThisLine
+          shown={line != null}
+          line={active}
+          noun={group === "total" ? "match corners" : "corners"}
+          subjectLabel={group === "total"
+            ? `${homeName}'s last ${behind.rows.length} matches, both venues`
+            : `${group === "home" ? homeName : awayName}, last ${behind.rows.length} `
+              + `${group === "home" ? "at home" : "away"}`}
+          quote={quoteAt(markets, group, active)}
+          modelFair={fair}
+          modelProb={pWin * 100}
+          games={behind.rows}
+          raw={behind.raw}
+          why={group !== "total"}
+          testId={`pc-at-line`}
+        />
       </div>
     </section>
   );

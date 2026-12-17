@@ -161,10 +161,25 @@ describe("the panel", () => {
 });
 
 describe("the sentence under a suggestion", () => {
-  it("quotes the record and what the price needs", () => {
+  it("quotes the record, with its denominator", () => {
     const { rows } = suggest([{ key: "home", label: "X",
       markets: [mk({ line: 4.5, book_odds: 2.00, ev: 20 })], values: [6, 6, 6, 3] }]);
-    expect(reason(rows[0])).toBe("75% in 4 — needs 50%.");
+    expect(reason(rows[0])).toBe("75% in 4.");
+  });
+
+  it("leaves what the price needs to the model line directly above it", () => {
+    // It was printed in both places, from the same `be`, and cost a wrapped line on
+    // every row of a panel that filled more than half a phone screen.
+    const { rows } = suggest([{ key: "home", label: "X",
+      markets: [mk({ line: 4.5, book_odds: 2.00, ev: 20 })], values: [6, 6, 6, 3] }]);
+    expect(reason(rows[0])).not.toContain("needs");
+  });
+
+  it("still refuses to print a record with no break-even to judge it against", () => {
+    // The cut was to the wording, not to the requirement: a row with no `be` takes the
+    // other branch entirely rather than quoting a hit rate against nothing.
+    expect(reason({ best: { pct: 75, oppPct: null, be: null, games: 4, oppGames: 0, ev: 20 } }))
+      .toContain("No venue record at this line.");
   });
 
   it("says so plainly when there is no record", () => {
@@ -213,7 +228,7 @@ describe("measuring both ends", () => {
   it("names both ends in the sentence", () => {
     const { rows } = suggest([{ key: "home", label: "X", markets: [mk({ line: 4.5, book_odds: 2.00, ev: 20 })],
                                values: [6, 6, 6, 3], against: [5, 5, 2, 6] }]);
-    expect(reason(rows[0])).toBe("75% in 4, opponent ships it 75% in 4 — needs 50%.");
+    expect(reason(rows[0])).toBe("75% in 4, opponent ships it 75% in 4.");
   });
 
   it("works with only the backed side, as a match total does", () => {

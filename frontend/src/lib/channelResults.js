@@ -38,6 +38,12 @@ export const CHANNEL_RESULTS = [
   // renders two, so it reads +48.70. The stored number stays exact rather than being
   // pre-rounded, so the total is summed from the record and not from its display.
   { period: "October", units: 48.698 },
+  // CLOSED AT A LOSS, and it stays on the list for the same reason September does. It is
+  // also the month that follows the best one on the table, which is the sequence a buyer
+  // most needs to see: +48.70 then -18.92 is what this actually looks like, and a table
+  // running June to October with November quietly missing would be a selection wearing a
+  // record's clothes.
+  { period: "November", units: -18.92 },
 ];
 
 /** Where these came from, in one line, for anything that publishes them. */

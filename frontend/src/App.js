@@ -26,6 +26,7 @@ const Combined = lazyRoute(() => import("@/pages/Combined"));
 const Verified = lazyRoute(() => import("@/pages/Verified"));
 const FixtureDetail = lazyRoute(() => import("@/pages/FixtureDetail"));
 const TeamDetail = lazyRoute(() => import("@/pages/TeamDetail"));
+const LeagueDetail = lazyRoute(() => import("@/pages/LeagueDetail"));
 const Join = lazyRoute(() => import("@/pages/Join"));
 const Account = lazyRoute(() => import("@/pages/Account"));
 const FaqPage = lazyRoute(() => import("@/pages/FaqPage"));
@@ -92,6 +93,7 @@ function AppRouter() {
       <Route path="/evidence" element={page(Evidence)} />
       <Route path="/fixture/:id" element={page(FixtureDetail)} />
       <Route path="/team/:id" element={page(TeamDetail)} />
+      <Route path="/league/:id" element={page(LeagueDetail)} />
       <Route path="/projections" element={page(Projections)} />
       <Route path="/account" element={page(Account)} />
       {/* Deliberately OUTSIDE page(): the subscription page is for people who are not

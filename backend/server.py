@@ -2700,6 +2700,130 @@ async def team_page(team_id: str, within_days: int = TEAM_PAGE_DAYS,
     }
 
 
+#: How far ahead a league page looks. A fortnight is the next round or two in most
+#: competitions, which is what "what is on in this league" means to a reader. A season's
+#: worth of fixtures is a different page and nobody has asked for one.
+LEAGUE_PAGE_DAYS = 14
+
+
+def _upcoming_in_league(rows, now, horizon):
+    """Every fixture in the window, soonest first, with BOTH sides named.
+
+    This is the league's view of the same rows `_upcoming_for_team` reads, and it cannot
+    share that helper: a team page says "v Brighton" because it already knows whose page
+    it is, and a league page has no such side, so each row has to carry both names and
+    both ids.
+
+    A fixture whose date will not parse is DROPPED for the reason given over there: a row
+    with no usable kick-off sorts to the top of a list headed "next up" and so reads as
+    the most imminent game in the competition.
+    """
+    out = []
+    for fx in rows or []:
+        try:
+            dt = datetime.fromisoformat((fx.get("date") or "").replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        if dt < now or dt > horizon:
+            continue
+        out.append({
+            "fixture_id": fx.get("fixture_id"),
+            "date": fx.get("date"),
+            "round": fx.get("round"),
+            "home_name": fx.get("home_name") or "",
+            "away_name": fx.get("away_name") or "",
+            # Both team ids, so a reader can walk league -> fixture -> team -> league
+            # without going back through a board to find the side they just read about.
+            "home_team_id": fx.get("home_team_id"),
+            "away_team_id": fx.get("away_team_id"),
+        })
+    out.sort(key=lambda f: str(f["date"] or ""))
+    return out
+
+
+@api_router.get("/league/{league_id}")
+async def league_page(league_id: str, within_days: int = LEAGUE_PAGE_DAYS,
+                      user: dict = Depends(get_current_user)):
+    """One competition on its own: its corner level, its sides ranked, and what is next.
+
+    WHY THIS EXISTS, and it is the same gap the team page filled. Every board and every
+    fixture header on this site names a league and a country, and that text went nowhere
+    — so "what else is on in the Eerste Divisie" meant going back to a list and filtering
+    it. The league name sits beside the team names, which ARE links, which makes it read
+    as the one broken link on the page.
+
+    NOT /leagues/{id}/fixtures, WHICH ALREADY EXISTS. That endpoint prices every fixture
+    through `get_fixture_model`, and one fixture takes seconds on this container — a
+    twenty-game round would time the page out before it drew anything. A league page is a
+    place to START from, so it answers from stored documents only: no model, no odds, no
+    EV. The prices are one tap away on each fixture's own page, which is where a price
+    belongs anyway, because it belongs to a bookmaker and a market rather than a league.
+
+    THE TABLE IS SEASON-TO-DATE, not a window. A league page is the wider view by
+    definition — the fixture page and the team page both carry the last 3/5/10 — so
+    narrowing it here would give the reader a third slightly different version of a
+    number they have already seen twice. Home and away come along because the rank is on
+    the overall figure and a side can be a different team at each venue.
+
+    NAME AND COUNTRY COME FROM THE METADATA, not the stored document, for the reason
+    spelled out in `/leagues`: a league doc is only rewritten when that league next
+    syncs, so a freshly added competition would render with an empty country for hours.
+    The collection is a cache of the metadata here, not the source of truth.
+
+    A COMPETITION IN THE METADATA BUT NOT YET SYNCED IS NOT A 404. It has a name and a
+    country and no games, which is a real thing to show; collapsing it into "no such
+    league" is how a reader gets told a competition does not exist while they are reading
+    its name on the page they came from.
+    """
+    league = await db.leagues.find_one({"league_id": league_id}, {"_id": 0})
+    meta = LEAGUE_META.get(league_id) or {}
+    if not league and not meta:
+        raise HTTPException(status_code=404, detail="No such league")
+    league = league or {}
+
+    now = datetime.now(timezone.utc)
+    horizon = now + timedelta(days=max(1, min(within_days, 120)))
+    teams, rows = await asyncio.gather(
+        db.teams.find({"league_id": league_id}, {"_id": 0}).to_list(200),
+        db.fixtures.find({"league_id": league_id}, {"_id": 0}).to_list(500),
+    )
+
+    table = []
+    for t in teams:
+        src = _src(t)
+        overall = team_split(src, "overall", 0)
+        table.append({
+            "team_id": t.get("team_id"),
+            "name": t.get("name", ""),
+            "played": overall["played"],
+            "for_avg": overall["for_avg"],
+            "against_avg": overall["against_avg"],
+            "total_avg": overall["total_avg"],
+            "home": team_split(src, "home", 0),
+            "away": team_split(src, "away", 0),
+            "real_samples": t.get("real_samples", 0),
+        })
+    # Corners won, most first, and the NAME breaks the tie rather than the collection's
+    # order: two sides on the same average would otherwise swap places between requests.
+    table.sort(key=lambda r: (-(r["for_avg"] or 0), r["name"]))
+
+    return {
+        "league_id": league_id,
+        "name": meta.get("name") or league.get("name") or league_id,
+        "country": meta.get("country") or league.get("country", ""),
+        "tier": meta.get("tier"),
+        "is_cup": cups.is_cup(league_id),
+        "season": league.get("season"),
+        "avg_corners": league.get("avg_corners"),
+        "avg_shots": league.get("avg_shots"),
+        "teams": table,
+        "fixtures": _upcoming_in_league(rows, now, horizon),
+        "within_days": within_days,
+    }
+
+
 @api_router.post("/favourites/teams/{team_id}")
 async def add_favourite_team(team_id: str, user: dict = Depends(require_user)):
     """Idempotent — following twice is a double tap, not an error."""

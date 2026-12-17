@@ -157,6 +157,12 @@ export const api = {
   team: (teamId, withinDays) =>
     axios.get(`${API}/team/${teamId}`, { params: { within_days: withinDays } })
       .then((r) => r.data),
+  // One competition on its own page: its corner level, its sides ranked, and what is next.
+  // NOT /leagues/{id}/fixtures, which prices every game through the model and takes
+  // seconds a fixture — this answers from stored documents, so it opens.
+  league: (leagueId, withinDays) =>
+    axios.get(`${API}/league/${leagueId}`, { params: { within_days: withinDays } })
+      .then((r) => r.data),
   // Followed TEAMS, separate from starred fixtures: a fixture star is spent once the
   // game kicks off, a team follow is meant to outlive seasons.
   favouriteTeams: (withinDays = 30) =>

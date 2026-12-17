@@ -4,6 +4,7 @@ import { ArrowLeft, CalendarDays, Home, Plane } from "lucide-react";
 import { api } from "@/lib/api";
 import { withFlag } from "@/lib/countryFlag";
 import { boardErrorText } from "@/lib/boardError";
+import LeagueLink from "@/components/LeagueLink";
 import { teamHeadline, venueRows } from "@/lib/teamPage";
 
 // ONE SIDE ON ITS OWN PAGE.
@@ -89,7 +90,12 @@ export default function TeamDetail() {
 
       <h1 className="font-head text-2xl font-semibold tracking-tight">{data.name}</h1>
       <p className="text-xs text-muted-foreground mt-0.5">
-        {withFlag(data.league_id, data.league_name || data.league_id || "")}
+        {/* THE LEAGUE IS A LINK FROM HERE TOO, which is what closes the walk: a reader
+            lands on a league, opens a side, and goes back out to the competition — or to
+            a different one — without passing through a board to do it. */}
+        <LeagueLink leagueId={data.league_id}
+          name={withFlag(data.league_id, data.league_name || data.league_id || "")}
+          testId="team-league-link" />
         {data.real_samples ? ` · ${data.real_samples} games on file` : ""}
       </p>
 

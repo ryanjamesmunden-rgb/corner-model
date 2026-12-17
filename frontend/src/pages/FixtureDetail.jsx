@@ -9,6 +9,7 @@ import FixtureSuggestion from "@/components/FixtureSuggestion";
 import { BackButton, BackPanel } from "@/components/BackBet";
 import StarButton from "@/components/StarButton";
 import TeamLink from "@/components/TeamLink";
+import LeagueLink from "@/components/LeagueLink";
 import FixturePlacements from "@/components/FixturePlacements";
 import FoldSection from "@/components/FoldSection";
 import ChartPair from "@/components/ChartPair";
@@ -300,7 +301,13 @@ export default function FixtureDetail() {
             {/* League and country beside the kick-off, because a reader landing from a post
                 needs to know WHICH Liga Profesional this is before anything else on the
                 page means much. */}
-            {data.league_name && <span className="text-foreground">{data.league_name} · </span>}
+            {data.league_name && (
+              <span className="text-foreground">
+                <LeagueLink leagueId={data.league_id || fixture.league_id}
+                  name={data.league_name} testId="fixture-league-link" />
+                {" · "}
+              </span>
+            )}
             {new Date(fixture.date).toLocaleString()}
             {fixture.round && fixture.round !== "Upcoming" && (
               <span data-testid="fixture-round" className="ml-2 text-primary/80">· {fixture.round}</span>

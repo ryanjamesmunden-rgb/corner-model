@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, keepPreviousData } from "@tanstack/react-query";
 import { Loader2, ArrowUp, ArrowDown, Info } from "lucide-react";
 import { api } from "@/lib/api";
 import PreviewWall from "@/components/PreviewWall";
@@ -9,6 +9,7 @@ import { kickoffLabel } from "@/lib/kickoff";
 import SignedInOnly from "@/components/SignedInOnly";
 import ProjectionRecord from "@/components/ProjectionRecord";
 import { lockClass, lockCounts } from "@/lib/locked";
+import { projectionError } from "@/lib/projectionError";
 
 // EVERY GAME, RANKED BY PROJECTED CORNERS — BOTH ENDS OF THE LIST.
 //
@@ -79,12 +80,23 @@ function ProjectionsBoard() {
   // it makes the slowest possible request on their behalf.
   useEffect(() => { setLimit(PAGE); }, [sort, days]);
 
-  const { data, isLoading, error } = useQuery({
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ["projections", sort, days, limit],
     queryFn: () => api.projections({ sort, days, limit }),
     // The previous page stays on screen while a longer one loads, so "show more" extends
     // the table instead of blanking it.
-    keepPreviousData: true,
+    //
+    // `keepPreviousData: true` IS NOT A REACT-QUERY v5 OPTION. It was removed in v5 and
+    // replaced by this; the boolean is silently ignored, so every "show more" emptied the
+    // table and put the spinner back — the comment above described something that had
+    // stopped happening. Nothing warns, because an unknown key in a plain object is just
+    // an unknown key. This package is pinned at 5.56.2.
+    placeholderData: keepPreviousData,
+    // react-query retries three times by default. Against a 45s timeout that is four
+    // copies of the heaviest query on the site and three minutes before the reader is
+    // told anything went wrong. One retry covers a sleeping worker; past that the error
+    // is the honest answer.
+    retry: 1,
   });
 
   const rows = useMemo(() => {
@@ -168,7 +180,17 @@ function ProjectionsBoard() {
       )}
 
       {error && (
-        <div className="text-sm text-red-400">Couldn't load the projections — try again.</div>
+        <div data-testid="projections-error"
+             className="bg-card border border-border rounded-lg p-4">
+          <p className="text-sm text-red-400">{projectionError(error).title}</p>
+          <p className="mt-1 text-xs text-muted-foreground">{projectionError(error).detail}</p>
+          <button type="button" onClick={() => refetch()}
+                  data-testid="projections-retry"
+                  className="mt-3 px-3 py-1.5 text-sm font-sans rounded-md bg-secondary
+                             hover:bg-white/10 transition-colors">
+            Try again
+          </button>
+        </div>
       )}
 
       <div className="bg-card border border-border rounded-lg overflow-hidden">

@@ -4244,6 +4244,61 @@ def _screen_perfect_games_for(within_days: int, min_hits: int):
     return build
 
 
+#: THE PROJECTED CORNERS PAGE, prebuilt — because live it does not answer at all.
+#:
+#: MEASURED 18 DECEMBER. /api/fixture-board?days=7 runs the SAME `_fixture_projections(7)`
+#: scan this page runs, and it did not answer in 280 SECONDS: the connection never
+#: completed. The Projected page's own default is days=7, and `api.projections` had no
+#: timeout, so the page sat on its loading row for ever. Third time this exact shape has
+#: been found — see PERFECT_PRESETS for 235 seconds and STREAK_PRESETS for 213.8.
+#:
+#: WHY THE SORT IS NOT PART OF THE KEY. `projections` calls `_fixture_projections(days)`,
+#: then sorts the result, then applies `limit` — so the scan depends on the WINDOW alone
+#: and the four sorts are a list sort over rows already in hand. Prebuilding per sort
+#: would multiply the only expensive part by four to save nothing, so a screen holds the
+#: endpoint's payload for its window at the default sort and the other three sorts of the
+#: same window are served by re-sorting it. That is why `_projection_screen_name` takes no
+#: sort: a name that accepted one would imply four boards exist when there is one.
+#:
+#: THREE WINDOWS, NOT FIVE. The page offers 3, 7, 14, 21 and 28; its own comment says the
+#: last two exist "for looking past an international break", which is a question asked
+#: occasionally rather than on arrival. Those two still compute live — now behind a 45s
+#: timeout, so they fail with a message instead of hanging.
+#:
+#: Must match the head of DAYS in frontend/src/pages/Projections.jsx.
+PROJECTION_PRESETS = (3, 7, 14)
+
+
+def _projection_screen_name(days: int) -> Optional[str]:
+    """The screen holding one window of the Projected board, or None when it is live.
+
+    Takes no `sort` on purpose — see PROJECTION_PRESETS. The window is the whole of the
+    cost and the whole of the key.
+    """
+    if int(days) not in PROJECTION_PRESETS:
+        return None
+    return f"projections_{int(days)}d"
+
+
+def _screen_projections_for(days: int):
+    """A builder for one window, closed over it like _screen_perfect_games_for.
+
+    Built at PROJECTION_MAX_ROWS rather than the page's first page of 200, because `limit`
+    is applied at the very end of `projections` and is not part of the computation — so
+    one board answers every limit the page asks for, including "show more".
+
+    `user={}` builds the MEMBER view. The endpoint trims it per tier on the way out, so a
+    board built for the signed-out view would have to be rebuilt for everybody else; built
+    this way round, the trimming still happens per request.
+    """
+
+    async def build():
+        return await projections(days=days, sort="total",
+                                 limit=PROJECTION_MAX_ROWS, user={})
+
+    return build
+
+
 # The streak board's three venue tabs, each prebuilt.
 #
 # ONE SIDE WAS CACHED AND THE OTHER TWO WERE NOT, which is a worse arrangement than
@@ -4466,6 +4521,11 @@ SCREENS = {
     # this replaces.
     **{_perfect_screen_name(d, h): _screen_perfect_games_for(d, h)
        for (d, h) in PERFECT_PRESETS},
+    # THE THREE WINDOWS THE PROJECTED PAGE OPENS ON. One scan each, shared with every
+    # other board in the pass through _teams_scope. See PROJECTION_PRESETS for the 280
+    # seconds this replaces, and for why the four sorts are not four boards.
+    **{_projection_screen_name(d): _screen_projections_for(d)
+       for d in PROJECTION_PRESETS},
     # EVERY VENUE x PRESET x CACHED SUBJECT, which is 48 boards where it used to be 3.
     # See STREAK_PRESETS for the measurement that made three indefensible and for why
     # 48 costs one team scan rather than 48.
@@ -13299,11 +13359,44 @@ async def projections(days: int = 7, league_id: Optional[str] = None,
     # has enforced this ceiling since it was written; this endpoint reaches the same
     # function and never did. Found when the Projected page gained 21- and 28-day options.
     days = max(1, min(int(days), BOARD_MAX_DAYS))
+    key = {"total": "lambda_total", "edge": "corner_edge",
+           "home": "lambda_home", "away": "lambda_away"}[sort]
+
+    # THE PREBUILT WINDOW ANSWERS THE PAGE, AND ANSWERS ALL FOUR OF ITS SORTS.
+    #
+    # `_fixture_projections(7)` did not complete in 280 seconds on 18 December — see
+    # PROJECTION_PRESETS. The scan depends on the WINDOW alone, and every sort key is
+    # already a field on every row below, so a board built at sort="total" is re-sorted
+    # here rather than rebuilt. `min_games` filters the same rows for the same reason: it
+    # reads `home_games` and `away_games`, which the board carries.
+    #
+    # ONLY FOR THE WHOLE BOARD. The screens are built with league_id=None, so a request
+    # narrowing to one league must fall through to the live path — serving it from the
+    # cache would silently answer a different question. Same guard as perfect_games makes
+    # on the three arguments its own page cannot change.
+    _screen_name = (_projection_screen_name(days)
+                    if (not league_id or league_id == "all") else None)
+    cached = await _screen(_screen_name) if (_cache_ok() and _screen_name) else None
+    if cached and cached.get("rows"):
+        keep = [r for r in cached["rows"]
+                if min(r.get("home_games") or 0,
+                       r.get("away_games") or 0) >= max(0, int(min_games))]
+        keep.sort(key=lambda r: (r.get(key) or 0, r.get("lambda_total") or 0), reverse=True)
+        # RE-RANKED, NEVER REUSED. `rank` means "position in THIS ranking", so carrying the
+        # cached board's numbers across a different sort would label the busiest game by
+        # edge with its position by raw total — a wrong number that looks entirely normal.
+        out = [{**r, "rank": i + 1}
+               for i, r in enumerate(keep[:max(1, min(int(limit), PROJECTION_MAX_ROWS))])]
+        if response is not None:
+            response.headers["X-Total-Rows"] = str(len(keep))
+        return {"sort": sort, "within_days": days,
+                "scanned": cached.get("scanned", len(cached["rows"])),
+                "returned": len(out), "total": len(keep),
+                "rows": _preview(out, user, response)}
+
     rows = await _fixture_projections(days, league_id)
     keep = [r for r in rows.values()
             if min(r["home_games"], r["away_games"]) >= max(0, int(min_games))]
-    key = {"total": "lambda_total", "edge": "corner_edge",
-           "home": "lambda_home", "away": "lambda_away"}[sort]
     keep.sort(key=lambda r: (r.get(key) or 0, r.get("lambda_total") or 0), reverse=True)
 
     out = []

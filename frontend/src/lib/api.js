@@ -309,7 +309,15 @@ export const api = {
   fixtureBoard: (params) => axios.get(`${API}/fixture-board`, { params }).then((r) => r.data),
   // Every upcoming game ranked by projected corners — including the ones the fixture
   // board drops, which is the whole point. See the note on /api/projections.
-  projections: (params) => axios.get(`${API}/projections`, { params }).then(withPreview),
+  // 45s and one wake, for the same reason perfectGames has them: /api/fixture-board,
+  // which runs the identical _fixture_projections scan, did not answer in 280 seconds
+  // on a cold worker. With no timeout axios waits forever, so the page sat on
+  // "Projecting every fixture…" with no error to show — which is exactly what
+  // "projected corners isn't loading" looked like from the outside. The window presets
+  // are prebuilt now (PROJECTION_PRESETS), so this only runs long while one rebuilds.
+  projections: (params) =>
+    axios.get(`${API}/projections`, { params, timeout: 45000, __wakeBudget: 1 })
+      .then(withPreview),
   // How the board above has actually done. Same gate as the board itself — the record is
   // the board's claim to be worth reading, and the board is not public.
   projectionRecord: (params) => axios.get(`${API}/projections/record`, { params }).then((r) => r.data),

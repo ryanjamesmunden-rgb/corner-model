@@ -57,6 +57,12 @@ export const TOOLS = [
  * branch in it.
  */
 export const YOURS = [
+  // MEMBERS ONLY, AND IN "YOURS" RATHER THAN THE TOOLS. Each answer costs real money and
+  // is capped per member per month, so it is a thing the reader spends rather than a
+  // board they browse — and a tool-row entry a signed-out visitor taps into a paywall
+  // teaches them the site is gated, where this teaches them what membership buys.
+  { to: "/ask", label: "Ask the model", icon: "MessageSquare", member: true,
+    note: "Ask a question, answered from this site's numbers" },
   { to: "/account", label: "Account", icon: "User", member: true,
     note: "Membership, billing and preferences" },
   { to: "/saved", label: "Saved", icon: "Star", member: false,

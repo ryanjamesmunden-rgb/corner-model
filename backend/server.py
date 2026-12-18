@@ -54,6 +54,8 @@ import provider_budget
 import similar_games
 import verified
 import game_state
+import daily_card
+import assistant
 from pick_context import pick_context
 from settlement import settle_pending
 
@@ -4857,6 +4859,313 @@ async def explain_pick(req: ExplainReq, user: dict = Depends(get_current_user)):
         {"$set": {"_id": ckey, "text": text, "created_at": datetime.now(timezone.utc).isoformat()}},
         upsert=True)
     return {"explanation": text, "cached": False}
+
+
+# ---- the corner assistant — a question answered from this site's own data ----------------
+#
+# WHY A TOOL LOOP AND NOT A SEARCH. There is nothing to search: every answer a reader
+# wants is already a computed figure on a board here. So the model gets five narrow tools
+# (assistant.TOOLS), each returning a few hundred tokens, and its job is to choose one and
+# read the result out. It has no knowledge of its own to fall back on, which is the point.
+#
+# AND IT DOES NOT PICK. `value_board` hands back rows this app has already ranked and
+# already filtered by the posting rules; naming a bet here is reading that order out, not
+# forming a view. See assistant.py.
+
+ASSISTANT_MODEL = "claude-sonnet-5-5"
+
+#: Hard stop on one conversation's tool calls. A loop that cannot terminate is a loop that
+#: bills, and five is already more tools than any of these questions needs.
+ASSISTANT_MAX_TURNS = 5
+
+#: Per-question ceiling, separate from the monthly one. Catches a single pathological
+#: question before it eats a month, which a monthly cap alone only reports afterwards.
+ASSISTANT_MAX_USD_PER_ASK = 0.25
+
+
+class AskReq(BaseModel):
+    question: str
+    #: Prior turns, so a follow-up ("and away?") works. Trimmed server-side — a client
+    #: that sent its whole history would be choosing how much we get billed.
+    history: List[dict] = []
+
+
+def _month_key(now: Optional[datetime] = None) -> str:
+    n = now or datetime.now(timezone.utc)
+    return f"{n.year:04d}-{n.month:02d}"
+
+
+async def _assistant_spent(user_id: str) -> dict:
+    """What this member has spent this calendar month.
+
+    IN MONGO, NOT IN MEMORY. The explainer's throttle above is an in-process deque: it
+    resets on every Render restart and each worker keeps its own, so as a spend cap it
+    would be decorative. A cap has to survive a redeploy to be a cap.
+    """
+    doc = await db.assistant_usage.find_one(
+        {"_id": f"{user_id}:{_month_key()}"}, {"_id": 0}) or {}
+    return {"usd": float(doc.get("usd") or 0.0), "questions": int(doc.get("questions") or 0)}
+
+
+async def _assistant_charge(user_id: str, usd: float, tokens: dict) -> None:
+    await db.assistant_usage.update_one(
+        {"_id": f"{user_id}:{_month_key()}"},
+        {"$inc": {"usd": round(usd, 6), "questions": 1,
+                  "input_tokens": int(tokens.get("input_tokens") or 0),
+                  "output_tokens": int(tokens.get("output_tokens") or 0)},
+         "$set": {"user_id": user_id, "month": _month_key(),
+                  "last_at": datetime.now(timezone.utc).isoformat()}},
+        upsert=True)
+
+
+#: A short memory of the checked board, so one conversation does not rebuild it per
+#: question. In-process and per-worker, which is fine for a CACHE and would not be for the
+#: spend cap — a cache that forgets costs a rebuild, a cap that forgets costs money.
+_assistant_board: Dict[tuple, tuple] = {}
+_ASSISTANT_BOARD_TTL = 600.0
+
+
+async def _assistant_checked_board(within_days: int, min_ev: float) -> List[dict]:
+    """The verified board, cached for ten minutes.
+
+    WHY THIS IS NOT JUST `await verified_card(...)`. That call checks every priced rung
+    across the window, and the widest form of it — seven days with no EV floor, which is
+    what showing a fixture's REFUSED lines needs — is among the slowest things this app
+    does. Called straight from a tool, it is a bot that appears to hang. The sync rebuilds
+    the underlying prices on its own clock, so ten minutes of staleness costs a reader
+    nothing they would notice and saves a rebuild per question.
+    """
+    key = (int(within_days), round(float(min_ev), 1))
+    now = datetime.now(timezone.utc).timestamp()
+    hit = _assistant_board.get(key)
+    if hit and now - hit[0] < _ASSISTANT_BOARD_TTL:
+        return hit[1]
+    card = await verified_card(within_days=within_days, min_ev=min_ev,
+                               include_fails=True, user={"user_id": "assistant"})
+    rows = card.get("rows") or []
+    _assistant_board[key] = (now, rows)
+    # Two keys is all any question needs; more than that is a leak, not a cache.
+    for stale in [k for k, v in _assistant_board.items() if now - v[0] > _ASSISTANT_BOARD_TTL]:
+        _assistant_board.pop(stale, None)
+    return rows
+
+
+async def _assistant_tool(name: str, args: dict) -> dict:
+    """Run one tool and return the SMALL payload the model sees.
+
+    Every branch here reuses a function the site already runs — `verified_card` for the
+    board, `verified.venue_games` for a record, `_upcoming_for_team` for fixtures — so a
+    figure the assistant states is the same figure the page states. A second computation
+    here is how the bot and the board end up disagreeing in front of a member.
+    """
+    if name == "find_team":
+        q = str(args.get("name") or "").strip()
+        if len(q) < 2:
+            return {"matches": [], "note": "name too short to search"}
+        rows = await db.teams.find(
+            {"name": {"$regex": re.escape(q), "$options": "i"}},
+            {"_id": 0, "team_id": 1, "name": 1, "league_id": 1}).to_list(12)
+        leagues = {l["league_id"]: l.get("name", "")
+                   for l in await db.leagues.find({}, {"_id": 0}).to_list(200)}
+        return {"matches": [{"team_id": r["team_id"], "name": r.get("name", ""),
+                             "league": leagues.get(r.get("league_id"), "")} for r in rows],
+                "note": "" if rows else f"no team on file matching {q}"}
+
+    if name == "team_corner_record":
+        tid = str(args.get("team_id") or "")
+        team = await db.teams.find_one({"team_id": tid}, {"_id": 0})
+        if not team:
+            return {"note": "no such team id — call find_team first"}
+        venue = str(args.get("venue") or "overall")
+        src = _src(team)
+        games = (src if venue == "overall"
+                 else verified.venue_games(src, is_home=(venue == "home")))
+        league = await db.leagues.find_one({"league_id": team.get("league_id")},
+                                          {"_id": 0}) or {}
+        return assistant.shape_team_record(
+            team.get("name", ""), int(args.get("line") or 0), venue, games,
+            league_avg=league.get("avg_corners"), team_id=tid,
+            pick=str(args.get("counting") or "won"))
+
+    if name == "value_board":
+        within = max(1, min(int(args.get("within_days") or 1), 7))
+        rows = await _assistant_checked_board(within, daily_card.MIN_EV)
+        raw = args.get("min_odds")
+        floor = float(raw) if isinstance(raw, (int, float)) else None
+        if floor:
+            rows = [r for r in rows if (daily_card.rung_price(r) or 0) >= floor]
+        label = "today" if within == 1 else f"the next {within} days"
+        return assistant.shape_value_board(rows, day_label=label)
+
+    if name == "fixture_corner_lines":
+        fid = str(args.get("fixture_id") or "")
+        fx = await db.fixtures.find_one({"fixture_id": fid}, {"_id": 0})
+        if not fx:
+            return {"note": "no such fixture id — call value_board or team_fixtures first"}
+        # Taken off the checked board rather than re-priced: get_fixture_model takes
+        # seconds per fixture on this container, and a bot that stalls is not a feature.
+        #
+        # THE WINDOW IS THE FIXTURE'S OWN, not a flat seven days. A game tomorrow needs a
+        # two-day board; asking for seven to answer about tomorrow is paying for five days
+        # of other people's fixtures on the slowest call this app makes.
+        ko = _iso_to_dt(fx.get("date"))
+        days = 1
+        if ko:
+            days = max(1, min((ko - datetime.now(timezone.utc)).days + 1, 7))
+        # No EV floor, because a REFUSED line is part of the answer — see shape_fixture_lines.
+        rungs = [r for r in await _assistant_checked_board(days, -100.0)
+                 if r.get("fixture_id") == fid]
+        if not rungs:
+            return {"note": f"no priced corner lines stored for {fid} right now",
+                    "link": f"{assistant.SITE}/fixture/{fid}"}
+        league = await db.leagues.find_one({"league_id": fx.get("league_id")},
+                                          {"_id": 0}) or {}
+        return assistant.shape_fixture_lines(
+            fx.get("home_name", ""), fx.get("away_name", ""),
+            league.get("name", ""), fx.get("date"), rungs, fixture_id=fid)
+
+    if name == "team_fixtures":
+        tid = str(args.get("team_id") or "")
+        team = await db.teams.find_one({"team_id": tid}, {"_id": 0})
+        if not team:
+            return {"note": "no such team id — call find_team first"}
+        now = datetime.now(timezone.utc)
+        rows = await db.fixtures.find(
+            {"$or": [{"home_team_id": tid}, {"away_team_id": tid}]},
+            {"_id": 0}).to_list(500)
+        upcoming = _upcoming_for_team(rows, tid, now, now + timedelta(days=TEAM_PAGE_DAYS))
+        return assistant.shape_fixtures(team.get("name", ""), upcoming)
+
+    # An unknown name is the model inventing a tool. Said back as an error rather than
+    # raised, so the loop can correct itself instead of the request dying.
+    return {"error": f"no tool named {name}"}
+
+
+@api_router.post("/assistant")
+async def ask_assistant(req: AskReq, user: dict = Depends(require_member)):
+    """Ask a question about corners and get it answered from this site's own numbers.
+
+    MEMBERS ONLY, AND CAPPED PER MEMBER PER MONTH. Every answer costs real money and the
+    cost is driven by the reader, not by us, so the cap is the promise that the feature
+    cannot outrun a subscription. It is checked BEFORE the call and charged after, from
+    the response's own usage block — an estimate would drift, because a tool loop re-sends
+    its history each turn and bills several times the tokens the question contains.
+    """
+    question = (req.question or "").strip()
+    if not 2 <= len(question) <= 500:
+        raise HTTPException(status_code=400, detail="Ask a question between 2 and 500 characters.")
+    client = _llm()
+    if client is None:
+        raise HTTPException(status_code=503, detail="Assistant not configured (set ANTHROPIC_API_KEY)")
+
+    uid = user["user_id"]
+    spent = await _assistant_spent(uid)
+    if spent["usd"] >= assistant.MONTHLY_CAP_USD:
+        raise HTTPException(
+            status_code=402,
+            detail=f"You have used this month's assistant allowance "
+                   f"({spent['questions']} questions). It resets on the 1st.")
+
+    # The client's history is trimmed and rebuilt from text only: a client that could
+    # post arbitrary assistant turns could put words in the model's mouth, and one that
+    # could post arbitrary tool results could put false numbers in an answer.
+    messages: List[dict] = []
+    for m in (req.history or [])[-6:]:
+        role = m.get("role")
+        text = str(m.get("content") or "")[:2000]
+        if role in ("user", "assistant") and text:
+            messages.append({"role": role, "content": text})
+    if messages and messages[-1]["role"] == "user":
+        messages.pop()
+    messages.append({"role": "user", "content": question})
+
+    tools = [{**t, "strict": True} for t in assistant.TOOLS]
+    cost, tokens, used = 0.0, {"input_tokens": 0, "output_tokens": 0}, []
+
+    for _turn in range(ASSISTANT_MAX_TURNS):
+        try:
+            resp = await client.beta.messages.create(
+                model=ASSISTANT_MODEL,
+                max_tokens=1500,
+                # Low effort on purpose: the reasoning this needs is "which tool", and
+                # paying for more would not make a counted record any more true.
+                output_config={"effort": "low"},
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
+                system=assistant.SYSTEM,
+                tools=tools,
+                messages=messages,
+            )
+        except anthropic.RateLimitError:
+            raise HTTPException(status_code=429, detail="Assistant busy — try again shortly.")
+        except (anthropic.APIStatusError, anthropic.APIConnectionError) as e:
+            logger.error("assistant LLM error: %s", e)
+            raise HTTPException(status_code=502, detail="Could not answer that right now")
+
+        cost += assistant.usd_cost(resp.usage, ASSISTANT_MODEL)
+        tokens["input_tokens"] += getattr(resp.usage, "input_tokens", 0) or 0
+        tokens["output_tokens"] += getattr(resp.usage, "output_tokens", 0) or 0
+
+        if resp.stop_reason == "refusal":
+            await _assistant_charge(uid, cost, tokens)
+            raise HTTPException(status_code=502, detail="Could not answer that one.")
+
+        if resp.stop_reason != "tool_use":
+            text = "".join(b.text for b in resp.content if b.type == "text").strip()
+            await _assistant_charge(uid, cost, tokens)
+            if not text:
+                raise HTTPException(status_code=502, detail="Could not answer that right now")
+            left = assistant.MONTHLY_CAP_USD - (spent["usd"] + cost)
+            return {"answer": text, "tools_used": used,
+                    "cost_usd": round(cost, 5),
+                    "allowance_left_pct": max(0, round(left / assistant.MONTHLY_CAP_USD * 100)),
+                    "truncated": resp.stop_reason == "max_tokens"}
+
+        # A single question that has already cost this much is pathological; stop it here
+        # rather than let the monthly cap report it after the fact.
+        if cost >= ASSISTANT_MAX_USD_PER_ASK:
+            await _assistant_charge(uid, cost, tokens)
+            raise HTTPException(status_code=400,
+                                detail="That question needed more digging than one answer allows "
+                                       "— try asking about one team or one game.")
+
+        messages.append({"role": "assistant", "content": resp.content})
+        results = []
+        for block in resp.content:
+            if block.type != "tool_use":
+                continue
+            if block.name not in assistant.TOOL_NAMES:
+                results.append({"type": "tool_result", "tool_use_id": block.id,
+                                "content": _json.dumps({"error": "no such tool"}),
+                                "is_error": True})
+                continue
+            used.append(block.name)
+            try:
+                payload = await _assistant_tool(block.name, dict(block.input or {}))
+                is_err = False
+            except Exception as e:  # a broken tool must not kill the turn
+                logger.exception("assistant tool %s failed", block.name)
+                payload, is_err = {"error": f"{block.name} failed"}, True
+            results.append({"type": "tool_result", "tool_use_id": block.id,
+                            "content": _json.dumps(payload, default=str), "is_error": is_err})
+        # All results in ONE user message: splitting them teaches the model to stop
+        # making parallel calls.
+        messages.append({"role": "user", "content": results})
+
+    await _assistant_charge(uid, cost, tokens)
+    raise HTTPException(status_code=400,
+                        detail="Could not settle that one — try asking about one team or one game.")
+
+
+@api_router.get("/assistant/allowance")
+async def assistant_allowance(user: dict = Depends(require_member)):
+    """What is left this month, so the UI can say so before a member hits the wall."""
+    spent = await _assistant_spent(user["user_id"])
+    left = max(0.0, assistant.MONTHLY_CAP_USD - spent["usd"])
+    return {"questions_asked": spent["questions"],
+            "allowance_left_pct": round(left / assistant.MONTHLY_CAP_USD * 100),
+            "exhausted": left <= 0,
+            "configured": _llm() is not None}
 
 
 def model_lambda(model: str, team_for: float, opp_against: float,

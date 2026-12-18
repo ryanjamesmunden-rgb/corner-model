@@ -108,6 +108,22 @@ def _num(v) -> Optional[float]:
     return float(v)
 
 
+def rung_price(rung: dict) -> Optional[float]:
+    """The bookmaker's price on a rung, whichever field it arrived in.
+
+    TWO MODULES DISAGREED ON THE FIELD NAME AND NOBODY NOTICED. A row from
+    `/api/verified` carries `price`; this file read `book_odds`, which on that row is
+    None. So every check here answered "no price, does not qualify" on exactly the rows
+    the card is built from, and the failure looks like a quiet day rather than a bug —
+    an empty card is a thing that legitimately happens.
+
+    `verified.py` already read both for this reason; this is the same line, in the one
+    place the rest of the file can call. Nothing was broken in production because nothing
+    in the backend calls this module yet, which is also why it went unseen.
+    """
+    return _num(rung.get("price")) or _num(rung.get("book_odds"))
+
+
 def break_even(price) -> Optional[float]:
     """The win rate a price needs, in percentage points. 2.00 -> 50.0."""
     p = _num(price)
@@ -120,7 +136,7 @@ def margin(rung: dict) -> Optional[float]:
     This is the ranking key, and `prob` is read rather than recomputed from the fair odds
     so that the number ranked on is the number printed.
     """
-    prob, be = _num(rung.get("prob")), break_even(rung.get("book_odds"))
+    prob, be = _num(rung.get("prob")), break_even(rung_price(rung))
     return None if prob is None or be is None else round(prob - be, 2)
 
 
@@ -194,7 +210,7 @@ def qualifies(rung: dict, require_record: bool = True) -> bool:
     """
     if rung.get("group") not in POSTABLE_GROUPS:
         return False
-    price, ev = _num(rung.get("book_odds")), _num(rung.get("ev"))
+    price, ev = rung_price(rung), _num(rung.get("ev"))
     if price is None or ev is None:
         return False
     if not (MIN_ODDS <= price <= MAX_ODDS and ev >= MIN_EV):
@@ -367,7 +383,7 @@ def render_day(key: str, games: List[dict],
             # exists to get right. Printing "4.5+" would put a different bet's name beside
             # this bet's price.
             plus = int(line) + 1 if line is not None and line % 1 else int(line or 0)
-            price, ev = _num(r.get("book_odds")), _num(r.get("ev"))
+            price, ev = rung_price(r), _num(r.get("ev"))
             fair, prob = _num(r.get("fair_odds")), _num(r.get("prob"))
             mark = ""
             if results:

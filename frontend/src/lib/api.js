@@ -163,6 +163,12 @@ export const api = {
   league: (leagueId, withinDays) =>
     axios.get(`${API}/league/${leagueId}`, { params: { within_days: withinDays } })
       .then((r) => r.data),
+  // Ask a question and get it answered from this site's own numbers. Members only and
+  // capped per member per month, so a 402 here means the allowance, not the plan — the
+  // page has to tell those apart or a member reads "subscribe" while already subscribed.
+  ask: (question, history = []) =>
+    axios.post(`${API}/assistant`, { question, history }).then((r) => r.data),
+  askAllowance: () => axios.get(`${API}/assistant/allowance`).then((r) => r.data),
   // Followed TEAMS, separate from starred fixtures: a fixture star is spent once the
   // game kicks off, a team follow is meant to outlive seasons.
   favouriteTeams: (withinDays = 30) =>

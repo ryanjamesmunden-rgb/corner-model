@@ -181,8 +181,19 @@ async def fetch_one(hc, db, fx, api_fid, write=True):
     # an empty odds map — is on the same back-off as one nobody quoted at all.
     doc["checked_at"] = _now().isoformat()
     if write:
-        await db.odds_feed.update_one({"fixture_id": doc["fixture_id"]},
-                                      {"$set": doc, "$inc": {"checks": 1}}, upsert=True)
+        # KEEP THE PRICE THIS WRITE IS ABOUT TO DESTROY. `$set: doc` replaces `odds`
+        # wholesale, so before this the previous price was gone the moment a refresh
+        # landed and "has it drifted?" was unanswerable for any game not yet played.
+        # `$push` with `$slice` is atomic with the `$set` and self-trimming, so the
+        # document cannot grow without bound and no migration is needed: a document
+        # written before today simply has no `history`, which odds_feed.drifts reads as
+        # "not known" rather than as "flat".
+        update = {"$set": doc, "$inc": {"checks": 1}}
+        snap = odds_feed.history_entry(doc)
+        if snap:
+            update["$push"] = {"history": {"$each": [snap],
+                                           "$slice": -odds_feed.PRICE_HISTORY}}
+        await db.odds_feed.update_one({"fixture_id": doc["fixture_id"]}, update, upsert=True)
     return {"fixture_id": fx["fixture_id"], "priced": len(doc["odds"]),
             "books": len(doc["bookmakers"]), "skipped": doc["skipped_total"],
             "keys": sorted(doc["odds"])}

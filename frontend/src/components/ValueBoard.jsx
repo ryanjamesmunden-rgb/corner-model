@@ -7,6 +7,9 @@ import PreviewWall from "@/components/PreviewWall";
 import { withFlag } from "@/lib/countryFlag";
 import { kickoffLabel } from "@/lib/kickoff";
 import { priceFreshness } from "@/lib/priceAge";
+import {
+  showDrift, driftArrow, driftText, driftClass, driftState, driftMeaning,
+} from "@/lib/drift";
 import TierBadge from "@/components/TierBadge";
 import BookOdds from "@/components/BookOdds";
 import { formatOdds } from "@/lib/oddsFormat";
@@ -94,6 +97,18 @@ function Line({ m, muted = false }) {
           own" — and the second question is what decides whether an edge is believable.
           Falls back to plain text on rows stored before the feed kept every book. */}
       <BookOdds m={m} muted={muted} />
+      {/* WHICH WAY THIS PRICE HAS GONE since it was last fetched. `dense` is true here:
+          the board is a list of forty rows, so a price that was checked and held says
+          nothing and prints nothing, while a real move gets an arrow and the old number.
+          A market with NO earlier price prints nothing at all — see drift.js for why
+          that must not read as "unchanged". */}
+      {showDrift(m.drift, true) && (
+        <span data-testid="value-drift" data-direction={driftState(m.drift)}
+          title={`${driftMeaning(m.drift)} (${m.drift.pct > 0 ? "+" : ""}${m.drift.pct}%)`}
+          className={`ml-1 text-[10px] font-sans ${driftClass(m.drift)}`}>
+          {driftArrow(m.drift)} {driftText(m.drift)}
+        </span>
+      )}
       <span className="text-muted-foreground/60 text-[10px]"> (fair {formatOdds(m.fair_odds, prefs.oddsFormat)})</span>
       {/* THE EV LOSES ITS COLOUR ONCE IT STOPS MEANING WHAT IT SAYS. tierMeta paints
           anything over 5% as a strong edge, so a +240% misprice rendered in the same
@@ -285,6 +300,8 @@ export default function ValueBoard() {
   const [open, setOpen] = useState({});          // fixture_id -> alternatives shown
   // Which of the four things went wrong, or null. See valueError.js.
   const [error, setError] = useState(null);
+  // Priced fixtures this request stopped short of modelling. See VALUE_MODEL_CAP.
+  const [trimmed, setTrimmed] = useState(0);
 
   useEffect(() => {
     setLoading(true);
@@ -293,12 +310,18 @@ export default function ValueBoard() {
       .then((d) => {
         setRows(Array.isArray(d) ? d : []);
         setPreview(d?.preview ? { total: d.total } : null);
+        // Read off the response header, so it is `undefined` on a backend that does not
+        // count rather than 0 — "complete" and "did not say" are different answers.
+        setTrimmed(Number.isFinite(d?.trimmed) ? d.trimmed : 0);
       })
       // A FAILURE IS NOT AN EMPTY BOARD. This used to be `.catch(() => setRows([]))`,
       // which sent a 401, a 402, a gateway timeout and a genuinely empty board to the
       // same screen — the one that says "You haven't priced anything yet", which is a
       // statement about the reader's own data and was wrong in three of those four cases.
-      .catch((e) => { setRows([]); setPreview(null); setError(valueErrorMessage(e)); })
+      .catch((e) => {
+        setRows([]); setPreview(null); setTrimmed(0);
+        setError(valueErrorMessage(e));
+      })
       .finally(() => setLoading(false));
   }, [days, floor]);
 
@@ -416,6 +439,27 @@ export default function ValueBoard() {
       )}
 
       {preview && <PreviewWall total={preview.total} shown={rows.length} noun="games" />}
+
+      {/* THE BOARD SAYING IT IS INCOMPLETE, which is the one thing a trimmed board must
+          never leave to inference. The ceiling exists so the request answers at all (see
+          VALUE_MODEL_CAP) — but a reader who cannot see it would read a short board as
+          "nothing else has an edge" when the truth is "nothing else was looked at". */}
+      {trimmed > 0 && !error && (
+        <div className="px-3 py-2.5 border-t border-border text-[11px] text-muted-foreground
+                        leading-relaxed" data-testid="value-trimmed">
+          <p className="flex items-start gap-2">
+            <Info className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+            <span>
+              <span className="text-foreground">
+                {trimmed} more priced {trimmed === 1 ? "game is" : "games are"} stored than
+                this view priced.
+              </span>{" "}
+              They are listed below with no edge against them. Pick a single day above and
+              the whole of it is modelled.
+            </span>
+          </p>
+        </div>
+      )}
 
       {/* THE SELECTION EFFECT, now acted on rather than only admitted to. This said "be
           most suspicious of the biggest number" and then sorted the biggest numbers to the

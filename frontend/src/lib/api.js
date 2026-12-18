@@ -78,7 +78,13 @@ axios.interceptors.response.use(undefined, async (err) => {
     throw err;
   }
   cfg.__wakeTries = (cfg.__wakeTries || 0) + 1;
-  if (cfg.__wakeTries > WAKE_RETRIES) throw err;
+  // A PER-REQUEST BUDGET, because the ladder is right for a cold start and wrong for a
+  // request the backend is choking on. Four retries of /api/streaks costs four cheap
+  // reads of a cache; four retries of /value-board costs four more full rebuilds of the
+  // board that just failed to build once. A caller that knows its request is expensive
+  // sets `__wakeBudget` and keeps only the attempts that a waking instance needs.
+  const budget = Number.isFinite(cfg.__wakeBudget) ? cfg.__wakeBudget : WAKE_RETRIES;
+  if (cfg.__wakeTries > budget) throw err;
   await sleep(WAKE_BACKOFF_MS[cfg.__wakeTries - 1] ?? 10000);
   // `axios.request(cfg)`, NOT `axios(cfg)`, AND THE DIFFERENCE IS ONLY VISIBLE IN A TEST.
   // They are the same call — the axios instance IS its bound `request` — but the callable
@@ -108,6 +114,11 @@ const withPreview = (r) => {
     const total = Number(r.headers?.["x-total-rows"]);
     body.preview = r.headers?.["x-preview"] === "true";
     body.total = Number.isFinite(total) ? total : undefined;
+    // How many priced fixtures the request did not reach. Absent on every endpoint but
+    // the value board, and `undefined` rather than 0 there too on an older backend — the
+    // board shows the warning only on a number it was actually given.
+    const trimmed = Number(r.headers?.["x-value-trimmed"]);
+    body.trimmed = Number.isFinite(trimmed) ? trimmed : undefined;
   }
   return body;
 };
@@ -243,7 +254,26 @@ export const api = {
   similar: (id, params) => axios.get(`${API}/similar/${id}`, { params }).then((r) => r.data),
   setOdds: (id, odds) => axios.post(`${API}/fixtures/${id}/odds`, { odds }).then((r) => r.data),
   scanner: (params) => axios.get(`${API}/scanner`, { params }).then((r) => r.data),
-  valueBoard: (params) => axios.get(`${API}/value-board`, { params }).then(withPreview),
+  // THE BOARD HAD NO TIMEOUT AND NO RETRY BUDGET, which is the whole of "it never loads".
+  //
+  // Measured 18 December against production. /value-board builds a FULL MODEL for every
+  // priced fixture inside the window before it sorts or applies `limit` — the cap is the
+  // last line of the endpoint, so asking for 40 rows still pays for every fixture. The
+  // page's own defaults are `days: "all"` and `floor: "-100"`, which send no day and no
+  // floor, so the FIRST LOAD is the most expensive request the endpoint can be given.
+  // /api/verified over the same shape of work took 96.8s for three days; this is seven.
+  //
+  // With no `timeout` axios waits for ever, so a reader sat on the spinner rather than on
+  // valueError's "the board timed out" — a message that exists, is correct, and could
+  // never fire. And when the gateway did give up with a 502, the wake interceptor read it
+  // as a cold start and retried FOUR MORE TIMES: five copies of the heaviest query in the
+  // repo, queued onto the one worker that was already failing to answer the first.
+  //
+  // `__wakeBudget: 1` keeps the retry that a genuine cold start needs and drops the three
+  // that only deepen the hole. The number is per request, so nothing else changes.
+  valueBoard: (params) =>
+    axios.get(`${API}/value-board`, { params, timeout: 45000, __wakeBudget: 1 })
+      .then(withPreview),
   // WHICH BOOKMAKER IS WORTH AN ACCOUNT, over every price currently on file.
   // Its own call rather than part of the board payload: the board is fetched on
   // every filter change and this answer does not move between them.

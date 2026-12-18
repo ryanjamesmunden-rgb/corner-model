@@ -404,6 +404,94 @@ def clv_percent(taken, closing) -> Optional[float]:
     return round((t / c - 1.0) * 100, 2)
 
 
+#: HOW MANY SNAPSHOTS OF A FIXTURE'S PRICES ARE KEPT.
+#:
+#: The feed write is `{"$set": doc}`, which replaces `odds` wholesale, so until this
+#: existed every refresh destroyed the price it was replacing and the only answer the app
+#: could give to "has this drifted?" was silence. The closing capture (db.odds_closing)
+#: covers bets already settled; nothing covered a game not yet played.
+#:
+#: EIGHT, because the refresh rule is distance-scaled — see allowed_age_hours — so a
+#: Saturday fixture is re-asked a handful of times across the week rather than hourly.
+#: Eight reaches back past the market opening for a typical fixture without turning a
+#: price document into a time series nobody reads.
+PRICE_HISTORY = 8
+
+#: Below this, a price has not moved — it has been rounded. Books quote corner lines in
+#: steps that put 1.91 and 1.92 on the same opinion, and an arrow on every one of those
+#: would make the arrow mean nothing. Two percent of the price, so it scales: a tick on
+#: 1.50 is noise and the same tick on 11.0 is not.
+DRIFT_FLOOR_PCT = 2.0
+
+
+def history_entry(doc: dict) -> Optional[dict]:
+    """One snapshot to append to a price document's history, or None if there is nothing.
+
+    A FETCH THAT FOUND NO CORNER MARKET MUST NOT PUSH. `fetch_one` stamps `checked_at` on
+    a fixture whose book has not opened a line yet, and that write goes down the same path
+    as a real one. Pushing an empty map for it would spend a history slot saying nothing
+    and — worse — make the oldest kept snapshot an empty one, so the opening price a drift
+    is measured against would read as "no price" on a fixture that has had one for days.
+    """
+    odds = {k: v for k, v in (doc.get("odds") or {}).items() if _price(v) is not None}
+    if not odds:
+        return None
+    return {"at": doc.get("fetched_at"), "odds": odds}
+
+
+def drift(current, previous) -> Optional[dict]:
+    """How one market's price has moved: `{"direction", "from", "to", "pct"}` or None.
+
+    DIRECTION IS ABOUT THE PRICE, NOT ABOUT THE BET, and the two read opposite ways round.
+    "up" means the odds lengthened — the market now thinks the event LESS likely, and the
+    bet is better value than it was. "down" means the market has come for it. The word is
+    deliberately about the number on the screen, because that is the thing a reader can
+    check against the book; which of the two is good news depends on which side they are
+    on, and the board says that in its own words rather than here.
+
+    None when either price is missing, and None again when the move is inside
+    DRIFT_FLOOR_PCT. An unmeasured drift and a drift of zero are different facts — the
+    same distinction clv_percent draws — so a market with no history reads as "not known",
+    never as "has not moved".
+    """
+    c, p = _price(current), _price(previous)
+    if c is None or p is None or p == 0:
+        return None
+    pct = (c / p - 1.0) * 100
+    if abs(pct) < DRIFT_FLOOR_PCT:
+        return {"direction": "flat", "from": p, "to": c, "pct": round(pct, 2)}
+    return {"direction": "up" if pct > 0 else "down",
+            "from": p, "to": c, "pct": round(pct, 2)}
+
+
+def drifts(doc: dict, since: str = "previous") -> Dict[str, dict]:
+    """Every market's movement for one price document, keyed the way `odds` is.
+
+    `since` picks what "moved" is measured from, and both answers are worth having:
+      "previous" — the last time this fixture was asked. Catches a line being taken.
+      "opening"  — the oldest snapshot still kept, so the whole of the drift so far.
+
+    An empty dict when the document has no history yet, which is every document written
+    before PRICE_HISTORY existed. That reads as "not known" at every call site rather than
+    as "flat", and it is why `drift` returns None instead of a zero.
+    """
+    hist = [h for h in (doc.get("history") or []) if (h or {}).get("odds")]
+    if not hist:
+        return {}
+    # The current prices live on the document itself; `history` includes the snapshot that
+    # produced them, so the comparison point is the one BEFORE the last — not the last.
+    past = (hist[0] if since == "opening" else hist[-2] if len(hist) > 1 else None)
+    if past is None:
+        return {}
+    now_odds = doc.get("odds") or {}
+    out = {}
+    for key, price in now_odds.items():
+        moved = drift(price, (past.get("odds") or {}).get(key))
+        if moved:
+            out[key] = {**moved, "since": past.get("at")}
+    return out
+
+
 def merge_prices(manual: Dict[str, float], feed: Dict[str, float]) -> Dict[str, dict]:
     """Prices for one fixture, each labelled with where it came from.
 

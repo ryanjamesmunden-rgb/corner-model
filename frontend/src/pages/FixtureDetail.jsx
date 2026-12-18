@@ -61,6 +61,9 @@ import { canWritePrices } from "@/lib/locked";
 import ProbabilityChart from "@/components/ProbabilityChart";
 import { api, tierMeta, confMeta } from "@/lib/api";
 import { isCrossLeague, transferNote } from "@/lib/cupRow";
+import {
+  showDrift, driftArrow, driftText, driftClass, driftState, driftMeaning,
+} from "@/lib/drift";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 
 // Bands, not a gradient: a rate either reads as reliable, playable, thin or unlikely.
@@ -683,6 +686,22 @@ export default function FixtureDetail() {
                                 feed {m.feed_price.toFixed(2)}
                               </span>
                             )}
+                            {/* WHICH WAY THIS PRICE HAS MOVED SINCE THE MARKET OPENED.
+                                This page reads one fixture, so its price document comes
+                                back unsliced and the whole drift is available — the value
+                                board can only ask "since it was last fetched", and says
+                                why in its own query. `dense` is false here, so a price
+                                that was checked and HELD says so: before a bet, "we
+                                looked and it has not moved" is worth a line. A market
+                                with no earlier price still prints nothing at all. */}
+                            {showDrift(m.drift, false) && (
+                              <span data-testid={`market-drift-${m.key}`}
+                                    data-direction={driftState(m.drift)}
+                                    title={driftMeaning(m.drift)}
+                                    className={`block text-[9px] font-sans leading-none mt-0.5 ${driftClass(m.drift)}`}>
+                                {driftArrow(m.drift)} {driftText(m.drift)}
+                              </span>
+                            )}
                           </>
                         )}
                       </td>
@@ -1194,6 +1213,22 @@ function TotalCorners({ markets, home, away, homeName, awayName,
                               <span className="block text-[9px] text-tone-strong-fg font-sans leading-none mt-0.5"
                                     title="The feed is quoting more than the price on this row">
                                 feed {m.feed_price.toFixed(2)}
+                              </span>
+                            )}
+                            {/* WHICH WAY THIS PRICE HAS MOVED SINCE THE MARKET OPENED.
+                                This page reads one fixture, so its price document comes
+                                back unsliced and the whole drift is available — the value
+                                board can only ask "since it was last fetched", and says
+                                why in its own query. `dense` is false here, so a price
+                                that was checked and HELD says so: before a bet, "we
+                                looked and it has not moved" is worth a line. A market
+                                with no earlier price still prints nothing at all. */}
+                            {showDrift(m.drift, false) && (
+                              <span data-testid={`market-drift-${m.key}`}
+                                    data-direction={driftState(m.drift)}
+                                    title={driftMeaning(m.drift)}
+                                    className={`block text-[9px] font-sans leading-none mt-0.5 ${driftClass(m.drift)}`}>
+                                {driftArrow(m.drift)} {driftText(m.drift)}
                               </span>
                             )}
                           </>

@@ -844,7 +844,8 @@ def corner_distribution(lam: float, group: str, max_k: int = 30) -> List[dict]:
 def build_markets(lambdas: dict, odds: Dict[str, float],
                   home: Optional[dict] = None, away: Optional[dict] = None,
                   books: Optional[Dict[str, str]] = None,
-                  better: Optional[Dict[str, float]] = None) -> List[dict]:
+                  better: Optional[Dict[str, float]] = None,
+                  drift: Optional[Dict[str, dict]] = None) -> List[dict]:
     """Every market this model can price for one fixture.
 
     THE OVERS COME FIRST AND UNCHANGED. Everything downstream — the value board's ladder,
@@ -881,6 +882,13 @@ def build_markets(lambdas: dict, odds: Dict[str, float],
     # sits on the board all week suppressing a better one the feed found on Tuesday, and
     # no screen says a word.
     better = better or {}
+    # WHICH WAY EACH PRICE HAS MOVED since it was last fetched, keyed as `odds` is.
+    # Optional and empty by default: the boards price dozens of fixtures at a time and
+    # read drift from their own merged document, so only the single-fixture screens pass
+    # it. A key absent from it has no earlier price to compare against — which is not the
+    # same fact as a price that has held, and the row says so by carrying no `drift` at
+    # all rather than a zero.
+    drift = drift or {}
     rows = []
     specs = [("total", "Total", lambdas["total"], TOTAL_LINES),
              ("home", "Home Team", lambdas["home"], TEAM_LINES),
@@ -902,6 +910,7 @@ def build_markets(lambdas: dict, odds: Dict[str, float],
                          # sides is not news, and a nudge that fires on every row is one
                          # nobody reads.
                          "feed_price": better.get(key),
+                         "drift": drift.get(key),
                          "tier": tier_for_ev(ev) if ev is not None else None})
     rows.extend(markets.build_extra_markets(
         lambdas, odds, team_ge=nb_ge, total_ge=poisson_ge, fair_odds=fair_odds,
@@ -910,7 +919,7 @@ def build_markets(lambdas: dict, odds: Dict[str, float],
         pairs=markets.pair_counts(home, away) if (home or away) else None,
         # THE TWO MAPS THE OVER PATH ABOVE ALREADY USES. Without them every under on the
         # site reported no bookmaker and `typed: False` — see build_extra_markets.
-        books=books, better=better))
+        books=books, better=better, drift=drift))
     return rows
 
 
@@ -918,7 +927,8 @@ def fixture_model_from(home: dict, away: dict, league: dict, odds: Dict[str, flo
                        with_distribution: bool = False,
                        away_league: Optional[dict] = None,
                        books: Optional[Dict[str, str]] = None,
-                       better: Optional[Dict[str, float]] = None) -> dict:
+                       better: Optional[Dict[str, float]] = None,
+                       drift: Optional[Dict[str, dict]] = None) -> dict:
     """The model for one fixture, from documents ALREADY LOADED.
 
     Split out so a screen that prices many fixtures at once can fetch its teams and
@@ -937,7 +947,7 @@ def fixture_model_from(home: dict, away: dict, league: dict, odds: Dict[str, flo
                                away_league.get("avg_shots") or REF_SHOTS,
                                away_league.get("avg_blocked") or 0.0)
     out = {"lambdas": lambdas,
-           "markets": build_markets(lambdas, odds, home, away, books, better),
+           "markets": build_markets(lambdas, odds, home, away, books, better, drift),
            "confidence": confidence_for(home, away)}
     # OPT-IN, because it is ~60 rows per fixture and the boards price dozens at a time.
     # Only the single-fixture screens draw the curve, so only they ask for it.
@@ -953,7 +963,8 @@ async def _league_doc(league_id) -> dict:
 
 async def get_fixture_model(fixture: dict, odds: Dict[str, float],
                             books: Optional[Dict[str, str]] = None,
-                            better: Optional[Dict[str, float]] = None) -> dict:
+                            better: Optional[Dict[str, float]] = None,
+                            drift: Optional[Dict[str, dict]] = None) -> dict:
     home = await db.teams.find_one({"team_id": fixture["home_team_id"]}, {"_id": 0})
     away = await db.teams.find_one({"team_id": fixture["away_team_id"]}, {"_id": 0})
     # EACH SIDE'S OWN LEAGUE, not the fixture's. They are the same for all 27 domestic
@@ -963,7 +974,7 @@ async def get_fixture_model(fixture: dict, odds: Dict[str, float],
     h_league = await _league_doc((home or {}).get("league_id") or fixture["league_id"])
     a_league = await _league_doc((away or {}).get("league_id") or fixture["league_id"])
     return fixture_model_from(home, away, h_league, odds, with_distribution=True,
-                              books=books, better=better,
+                              books=books, better=better, drift=drift,
                               away_league=a_league)
 
 
@@ -7102,7 +7113,14 @@ async def _odds_and_books_for(fixture_id: str):
     return ({k: v["price"] for k, v in merged.items()},
             feed_book_names((feed or {}).get("books"),
                             {k: v["source"] for k, v in merged.items()}),
-            {k: v["feed_price"] for k, v in merged.items() if v.get("feed_better")})
+            {k: v["feed_price"] for k, v in merged.items() if v.get("feed_better")},
+            # HOW FAR EACH FETCHED PRICE HAS DRIFTED SINCE IT OPENED. "opening" and not
+            # "previous" here, which is the opposite of the value board's choice and
+            # deliberately so: this document is read whole and unsliced, so the full move
+            # is available, and a reader who has opened one fixture wants the week's drift
+            # rather than the last hour's. See the projection note in _merged_prices for
+            # why the board cannot ask the same question.
+            odds_feed.drifts(feed or {}, since="opening"))
 
 
 def _merge_one(manual: Optional[dict], feed: Optional[dict]) -> Dict[str, dict]:
@@ -7984,9 +8002,9 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
     if not fx:
         raise HTTPException(status_code=404, detail="Fixture not found")
     _mark("fixture")
-    odds, books, better = await _odds_and_books_for(fixture_id)
+    odds, books, better, drift = await _odds_and_books_for(fixture_id)
     _mark("odds")
-    model = await get_fixture_model(fx, odds, books, better)
+    model = await get_fixture_model(fx, odds, books, better, drift)
     _mark("model")
     home = await db.teams.find_one({"team_id": fx["home_team_id"]}, {"_id": 0})
     away = await db.teams.find_one({"team_id": fx["away_team_id"]}, {"_id": 0})
@@ -8702,7 +8720,23 @@ async def scanner(league_id: Optional[str] = None, market: Optional[str] = None,
 # Every row the board can carry, in the order they are shown. "ok" first, then every
 # way a price can fail to become a bet — each one visible, none of them silent.
 VALUE_STATUS_ORDER = ["ok", "below_floor", "no_market", "outside_window", "kicked_off",
-                      "no_teams", "no_fixture"]
+                      "no_teams", "not_modelled", "no_fixture"]
+
+#: HOW MANY FIXTURES ONE REQUEST WILL BUILD A MODEL FOR.
+#:
+#: The board's cost is the model, and `limit` does not bound it: the cap is applied to
+#: `rows` on the last line of the endpoint, after every model has been built. So a request
+#: for 40 rows over a seven-day window pays for every priced fixture in seven days, and
+#: the page's own first load — days "all", floor -100 — is exactly that request. Measured
+#: 18 December: 182 fixtures priced inside three days, ~35 rungs each, and /api/verified
+#: over the same shape of work took 96.8 seconds. Seven days is more than twice that, on
+#: a tenth of a CPU, which the gateway answers with a 502.
+#:
+#: THE ORDER THIS CAP KEEPS IS THE ONE `odds_docs` ALREADY CHOSE: newest price first. A
+#: fixture past the ceiling is not dropped — it comes back as `not_modelled`, which is the
+#: board's standing promise that a price never disappears without saying why. Raising it
+#: trades latency for depth; lowering it is the lever to pull if 502s return.
+VALUE_MODEL_CAP = 160
 
 # How many price documents the board reads, newest first, and how many dead ones it will
 # show before folding the rest into a count. purge_orphan_odds should keep the dead ones
@@ -8811,7 +8845,20 @@ async def _merged_prices(manual_docs: Dict[str, dict]) -> Dict[str, dict]:
     # page felt worse after the odds arrived rather than better.
     cutoff = (datetime.now(timezone.utc)
               - timedelta(hours=odds_feed.PRICE_MAX_AGE_HOURS)).isoformat()
-    feed_docs = await db.odds_feed.find({"fetched_at": {"$gte": cutoff}}, {"_id": 0}) \
+    # `history` IS SLICED IN THE QUERY, AND THE CALL SITE BELOW DEPENDS ON THE NUMBER.
+    #
+    # A price document keeps odds_feed.PRICE_HISTORY snapshots so drift can be measured.
+    # Reading all eight for every fixture on a board that returns forty rows is the same
+    # mistake the paragraph above is about, one field along, so only the two that answer
+    # "has this moved since it was last asked" come back: the snapshot that produced the
+    # current prices and the one before it.
+    #
+    # THAT MAKES `since="opening"` UNANSWERABLE FROM THESE DOCUMENTS — sliced to two, the
+    # oldest entry is the PREVIOUS price, not the opening one, and `drifts` cannot tell it
+    # was handed a truncated list. The board therefore asks for "previous" only; the
+    # fixture page reads one document unsliced and can ask for either.
+    feed_docs = await db.odds_feed.find({"fetched_at": {"$gte": cutoff}},
+                                        {"_id": 0, "history": {"$slice": -2}}) \
         .sort("fetched_at", -1).to_list(ODDS_SCAN)
     # ONE STALENESS RULE, in _feed_is_stale, shared with _odds_for and _odds_for_many.
     # It was written out twice and that is how the Value page and the fixture page end up
@@ -8862,6 +8909,12 @@ async def _merged_prices(manual_docs: Dict[str, dict]) -> Dict[str, dict]:
             # row can say so without the board switching off somebody's own choice.
             "feed_better": {k: v["feed_price"] for k, v in merged.items()
                             if v.get("feed_better")},
+            # WHICH WAY EACH FETCHED PRICE HAS MOVED since the last time it was asked.
+            # "previous" and not "opening" because these documents are sliced to two
+            # snapshots in the query above — see the note there. Empty for every document
+            # written before the history existed, and empty for a hand-typed price, which
+            # has no earlier version to compare against.
+            "feed_drift": odds_feed.drifts(f, since="previous") if f else {},
             "updated_at": m.get("updated_at") or f.get("fetched_at"),
             # The row-level flag keeps meaning what every caller already reads it as — a
             # human typed something on this fixture — and only says "api" when none did.
@@ -8882,6 +8935,8 @@ VALUE_STATUS_NOTE = {
     "kicked_off": "Already kicked off — kept as a record of what you priced, not a bet.",
     "no_teams": "The teams on this fixture are missing from the database, so it cannot "
                 "be modelled yet. It should return after the next sync.",
+    "not_modelled": "Priced, but this request had already modelled its fill of fixtures. "
+                    "Narrow the window or the day above and it will be priced in full.",
     # Replaced per row by _orphan_note — the two causes need opposite messages.
     "no_fixture": "No fixture matches this price any more.",
 }
@@ -9426,6 +9481,13 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
             if better:
                 # Said, never acted on: a price somebody chose stands.
                 out["feed_price"] = better
+            # WHICH WAY THIS PRICE HAS GONE, where there is an earlier one to compare to.
+            # Absent, not "flat", on a market with no history: the board already draws
+            # that distinction for the preview headers and the CLV column, and collapsing
+            # it here would put a confident "unchanged" on a price first seen an hour ago.
+            moved = (doc.get("feed_drift") or {}).get(m["key"])
+            if moved:
+                out["drift"] = moved
         # HOW BIG IS TOO BIG. Computed here rather than in the browser because the bot's
         # card, the spreadsheet and this board all read these rows, and three readers each
         # holding their own opinion about which edges to believe is how the same row ends
@@ -9441,6 +9503,7 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
         return out
 
     rows = []
+    modelled = 0                    # models built this request; see VALUE_MODEL_CAP
     for fid, doc in priced.items():
         row = {"fixture_id": fid,
                "priced_at": doc.get("updated_at"),      # None on rows entered before stamping
@@ -9511,6 +9574,16 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
         if not home or not away:
             rows.append({**row, "status": "no_teams"})
             continue
+
+        # THE CEILING SITS HERE, FOR THE SAME REASON THE WINDOW FILTER DOES: a row past it
+        # costs one dict instead of one model. Above, the window already decides WHICH
+        # fixtures deserve a model; this decides HOW MANY, which is the half that `limit`
+        # was never able to bound — see VALUE_MODEL_CAP. Nothing is hidden: the fixture
+        # keeps its name, its league and its price count and says why it has no edge yet.
+        if modelled >= VALUE_MODEL_CAP:
+            rows.append({**row, "status": "not_modelled"})
+            continue
+        modelled += 1
 
         model = fixture_model_from(home, away, lg, doc["odds"])
         row["confidence"] = model["confidence"]
@@ -9625,6 +9698,11 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
                 "now": now.isoformat(), "within_days": within_days, "min_ev": min_ev}
     if response is not None:
         response.headers["X-Value-Ok"] = str(counts.get("ok", 0))
+        # HOW MANY PRICES THIS REQUEST DID NOT REACH. On a header rather than in the body
+        # for the reason the preview flags are: the board returns a bare list and half a
+        # dozen components destructure it. Zero is still sent, so a reader can tell "the
+        # board is complete" from "an older backend that never counted".
+        response.headers["X-Value-Trimmed"] = str(counts.get("not_modelled", 0))
     return rows[:max(1, min(limit, 100))]      # members only — nothing is held back here
 
 
@@ -17688,7 +17766,11 @@ app.add_middleware(
     # header is unreadable to it unless it is named here. Without this the preview
     # boards still trim correctly but cannot say how many rows are being held back,
     # which is the half that does the persuading.
-    expose_headers=["X-Total-Rows", "X-Preview"],
+    # X-Value-Trimmed rides here for the same reason the other two do: a header the
+    # browser cannot read is a header that does not exist. Without it the board would be
+    # trimmed silently and look complete, which is the failure this whole endpoint is
+    # written against. X-Value-Ok is deliberately NOT exposed — nothing reads it.
+    expose_headers=["X-Total-Rows", "X-Preview", "X-Value-Trimmed"],
 )
 
 

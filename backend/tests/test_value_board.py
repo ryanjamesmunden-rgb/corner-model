@@ -103,6 +103,15 @@ class FakeCollection:
         self.last_projection = proj
         return FakeCursor([_project(d, proj) for d in self._match(q)])
 
+    async def find_one(self, q=None, proj=None):
+        """Mongo's own: the first match, or None. The board reads db.screens this way to
+        find the prebuilt payload and its build time, and a fake without it raised
+        AttributeError from inside _screen — which reads as a fault in the day filter."""
+        self.calls.append((dict(q or {}), dict(proj or {})))
+        for d in self._match(q):
+            return _project(d, proj)
+        return None
+
     async def delete_many(self, q):
         doomed = list(self._match(q))
         self._docs[:] = [d for d in self._docs if d not in doomed]
@@ -110,9 +119,16 @@ class FakeCollection:
 
     def _match(self, q):
         docs = list(self._docs)
-        ids = ((q or {}).get(self._key) or {}).get("$in") if q else None
-        if ids is not None:
-            docs = [d for d in docs if d[self._key] in ids]
+        want = (q or {}).get(self._key) if q else None
+        # A SCALAR ON THE KEY IS AN EQUALITY, which Mongo has always allowed and this fake
+        # did not: it assumed every key query was {"$in": [...]} and called .get on it, so
+        # find_one({"_id": "value_board"}) raised AttributeError on a string.
+        if isinstance(want, dict):
+            ids = want.get("$in")
+            if ids is not None:
+                docs = [d for d in docs if d[self._key] in ids]
+        elif want is not None:
+            docs = [d for d in docs if d.get(self._key) == want]
         # RANGE FILTERS ARE APPLIED, because the value board now asks the price store for
         # only the window in which a price can still be valid. A fake that ignored
         # `$gte` would hand back the whole collection and the scoping would be untested —
@@ -140,6 +156,13 @@ class FakeDB:
         self.fixtures = FakeCollection(fixtures, "fixture_id")
         self.teams = FakeCollection(teams, "team_id")
         self.leagues = FakeCollection(leagues, "league_id")
+        # EMPTY ON PURPOSE, so these tests keep asking what the LIVE path does. A day
+        # request now reaches the prebuilt board first (see _value_board_for_day), and a
+        # fake with no `screens` at all raised AttributeError rather than falling through
+        # — which read as "the day filter broke" when the day filter was fine. No document
+        # means no cached payload, which is exactly the state these tests want: the board
+        # computed from the prices in front of it.
+        self.screens = FakeCollection([], "_id")
 
 
 NOW = datetime.now(timezone.utc)

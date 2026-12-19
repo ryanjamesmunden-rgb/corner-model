@@ -317,3 +317,219 @@ def test_a_realistic_question_leaves_room_for_a_month_of_them():
                              "claude-sonnet-5-5")
     assert one < 0.06, f"a question now costs ${one:.4f}"
     assert assistant.MONTHLY_CAP_USD / one > 40, "a month now buys fewer than 40 questions"
+
+
+# --------------------------- Ordering the board ---------------------------
+# "When it shows me the positive EV list, can you show me it in time and date order or
+# highest EV first." The board had one order and the prompt forbade reordering, so the
+# only honest answer the bot could give was no. The order is now an argument.
+
+def _board_row(fid, date, ev, price=2.00, label="5+", about="Team", margin=15.0):
+    return {"fixture_id": fid, "date": date, "ev": ev, "price": price, "label": label,
+            # `group` is not decoration: daily_card.qualifies refuses anything outside
+            # POSTABLE_GROUPS, because an under cannot be frozen and so never settles.
+            "group": "home",
+            "about": about, "home_name": "Home", "away_name": "Away",
+            "league_name": "League One", "prob": 55.0, "break_even": 50.0,
+            "margin": margin, "fair_odds": 1.82, "book_name": "Bet365",
+            "stake_tier": "top", "passes": True,
+            "sides": [{"label": "own", "hits": 7, "games": 10, "pct": 70.0, "thin": False},
+                      {"label": "opp", "hits": 7, "games": 10, "pct": 70.0, "thin": False}]}
+
+
+ROWS = [
+    _board_row("c", "2026-12-19T20:00:00+00:00", ev=12.0),
+    _board_row("a", "2026-12-19T12:30:00+00:00", ev=40.0),
+    _board_row("b", "2026-12-19T15:00:00+00:00", ev=25.0),
+]
+
+
+class TestTheBoardCanBeOrdered:
+    def test_the_default_is_the_sites_own_ranking(self):
+        """Untouched: the caller hands rows already ranked by verified.rank, and the
+        default must not quietly become something else."""
+        out = assistant.shape_value_board(ROWS, day_label="today")
+        assert [p["fixture"] for p in out["picks"]] == ["Home v Away"] * 3
+        assert out["ranked_by"] == assistant.BOARD_ORDERS["board"]
+
+    def test_kickoff_order_is_earliest_first(self):
+        out = assistant.shape_value_board(ROWS, day_label="today", sort="kickoff")
+        assert [p["kickoff"] for p in out["picks"]] == \
+            [assistant.daily_card.clock(r["date"])
+             for r in sorted(ROWS, key=lambda r: r["date"])]
+
+    def test_kickoff_sorts_on_the_timestamp_not_the_clock(self):
+        """"3:00pm" sorts before "9:00am", so a card read in clock-string order is wrong
+        by half a day. The raw date decides."""
+        rows = [_board_row("pm", "2026-12-19T15:00:00+00:00", ev=10.0),
+                _board_row("am", "2026-12-19T09:00:00+00:00", ev=10.0)]
+        out = assistant.shape_value_board(rows, sort="kickoff")
+        assert out["picks"][0]["kickoff"].endswith("am")
+
+    def test_ev_order_is_largest_first(self):
+        out = assistant.shape_value_board(ROWS, day_label="today", sort="ev")
+        assert [p["ev_pct"] for p in out["picks"]] == [40.0, 25.0, 12.0]
+
+    def test_every_order_returns_the_same_bets(self):
+        """THE SORT IS PRESENTATION, NOT SELECTION. If the order could change which bets
+        come back, two readers asking the same question different ways would get different
+        boards and neither could tell."""
+        sets = [{(p["fixture"], p["bet"], p["price"]) for p in
+                 assistant.shape_value_board(ROWS, sort=s)["picks"]}
+                for s in ("board", "kickoff", "ev")]
+        assert sets[0] == sets[1] == sets[2]
+        assert len(sets[0]) == 1          # the fakes share a name; the count is what matters
+        assert all(assistant.shape_value_board(ROWS, sort=s)["count"] == 3
+                   for s in ("board", "kickoff", "ev"))
+
+    def test_the_trim_happens_before_the_sort(self):
+        """Trimming AFTER an EV sort would let the longest prices push credible bets off
+        the list rather than merely below them — the failure the record floor exists to
+        stop, reintroduced through the back door."""
+        # EV above MIN_EV on every row, or qualifies drops them before the trim and the
+        # test proves nothing. r0 is the site's first, r4 carries the biggest EV.
+        rows = [_board_row(f"r{i}", f"2026-12-19T1{i}:00:00+00:00", ev=10.0 + i)
+                for i in range(5)]
+        out = assistant.shape_value_board(rows, limit=2, sort="ev")
+        # The first two by the SITE's order are r0 and r1; sorted by EV that is r1, r0.
+        # r4, the biggest EV of the five, is absent — it was never in the kept two.
+        assert out["count"] == 2
+        assert [p["ev_pct"] for p in out["picks"]] == [11.0, 10.0]
+
+    def test_an_unknown_order_falls_back_to_the_board(self):
+        out = assistant.shape_value_board(ROWS, sort="whatever")
+        assert out["ranked_by"] == assistant.BOARD_ORDERS["board"]
+
+    def test_a_row_with_no_ev_never_reaches_the_sort(self):
+        """THE FILTER ALREADY GUARANTEES A NUMBER: daily_card.qualifies refuses a rung
+        whose EV is missing, so an EV sort can never meet a None. The -inf fallback in the
+        sort key is a belt on top of that, and this is what pins the belt is not load
+        bearing — if this test ever fails, a row with no EV is reaching the board and the
+        fallback is the only thing stopping it reading as the biggest edge of the day."""
+        rows = ROWS + [_board_row("none", "2026-12-19T18:00:00+00:00", ev=None)]
+        out = assistant.shape_value_board(rows, sort="ev")
+        assert out["count"] == 3
+        assert all(p["ev_pct"] is not None for p in out["picks"])
+
+    def test_a_row_with_no_kickoff_sorts_last(self):
+        rows = ROWS + [_board_row("none", None, ev=5.0)]
+        out = assistant.shape_value_board(rows, sort="kickoff")
+        assert out["picks"][-1]["ev_pct"] == 5.0
+
+
+class TestTheReaderIsToldWhichOrderTheyGot:
+    def test_each_order_describes_itself(self):
+        for s in ("board", "kickoff", "ev"):
+            assert assistant.shape_value_board(ROWS, sort=s)["ranked_by"] == \
+                assistant.BOARD_ORDERS[s]
+
+    def test_the_ev_description_says_the_floor_came_first(self):
+        """Sorting by EV is safe HERE and unsafe in general, and the difference is the
+        filter above it. The line has to carry that, or an EV-first board reads as a
+        licence to rank by EV anywhere."""
+        assert "record floor" in assistant.BOARD_ORDERS["ev"]
+
+    def test_the_sorted_figure_is_visible(self):
+        # A list ordered by a number the reader cannot see is a claim taken on trust.
+        assert assistant.shape_value_board(ROWS, sort="ev")["picks"][0]["ev_pct"] == 40.0
+
+
+class TestTheToolAdvertisesIt:
+    def test_the_schema_offers_the_three_orders(self):
+        tool = next(t for t in assistant.TOOLS if t["name"] == "value_board")
+        assert tool["input_schema"]["properties"]["sort"]["enum"] == ["board", "kickoff", "ev"]
+
+    def test_sort_is_optional(self):
+        tool = next(t for t in assistant.TOOLS if t["name"] == "value_board")
+        assert "sort" not in tool["input_schema"]["required"]
+
+    def test_the_prompt_still_forbids_reordering_by_hand(self):
+        assert "Never reorder the rows yourself" in assistant.SYSTEM
+        assert "Do not re-rank" in assistant.SYSTEM
+
+
+class TestTheKickOffIsActuallyThere:
+    """EVERY PICK THE ASSISTANT HAD EVER SHOWN SAID "?". `verified.check` rows carry
+    `kickoff`; the value board's own rows carry `date`. shape_pick read `date` alone, and
+    `_assistant_checked_board` returns the former — so the field was always missing and
+    `daily_card.clock(None)` is "?", which is a plausible thing to print for a fixture
+    with no time on file. Nothing failed."""
+
+    def test_a_verified_row_has_its_time_read(self):
+        row = _board_row("a", None, ev=20.0)
+        row["kickoff"] = "2026-12-19T15:00:00+00:00"
+        assert assistant.shape_pick(row)["kickoff"] == "3:00pm"
+
+    def test_a_value_board_row_still_works(self):
+        assert assistant.shape_pick(
+            _board_row("a", "2026-12-19T15:00:00+00:00", ev=20.0))["kickoff"] == "3:00pm"
+
+    def test_kickoff_order_works_on_verified_rows(self):
+        """The sort read `date` too, so on the board the bot actually queries it compared
+        None with None and silently did nothing."""
+        rows = []
+        for h in ("20", "12", "15"):
+            r = _board_row(h, None, ev=20.0)
+            r["kickoff"] = f"2026-12-19T{h}:00:00+00:00"
+            rows.append(r)
+        out = assistant.shape_value_board(rows, sort="kickoff")
+        assert [p["kickoff"] for p in out["picks"]] == ["12:00pm", "3:00pm", "8:00pm"]
+
+    def test_a_row_with_no_time_at_all_is_still_marked(self):
+        row = _board_row("a", None, ev=20.0)
+        assert assistant.shape_pick(row)["kickoff"] == "?"
+
+
+class TestTheStrongestBetIsNamed:
+    """"It doesn't show me the strongest bet of the day, it only does that a few times."
+    Nothing told it which one that was — it had a ranked list and had to infer that the
+    head of it was the answer."""
+
+    def test_there_is_always_one_when_there_are_picks(self):
+        out = assistant.shape_value_board(ROWS, day_label="today")
+        assert out["strongest"] is not None
+        assert out["strongest"]["bet"]
+
+    def test_an_empty_board_has_none(self):
+        assert assistant.shape_value_board([], day_label="today")["strongest"] is None
+
+    def test_it_carries_its_reason(self):
+        st = assistant.shape_value_board(ROWS)["strongest"]
+        assert "margin" in st["why"] or "break-even" in st["why"]
+
+    def test_it_is_the_sites_top_row_not_the_biggest_ev(self):
+        """ON EVERY LADDER THE LONGEST PRICE SHOWS THE BIGGEST EV, so "strongest" and
+        "highest EV" name different bets and the reader asking for one must not be handed
+        the other."""
+        solid = _board_row("solid", "2026-12-19T15:00:00+00:00", ev=10.0, price=1.80, margin=30.0)
+        longshot = _board_row("long", "2026-12-19T15:00:00+00:00", ev=90.0, price=6.00, margin=6.0)
+        st = assistant.shape_value_board([solid, longshot])["strongest"]
+        assert st["price"] == 1.8
+        assert st["also_highest_ev"] is False
+        assert "6.0" in st["highest_ev_instead"]
+
+    def test_it_says_so_when_they_are_the_same_bet(self):
+        one = _board_row("a", "2026-12-19T15:00:00+00:00", ev=20.0)
+        st = assistant.shape_value_board([one])["strongest"]
+        assert st["also_highest_ev"] is True
+        assert "highest_ev_instead" not in st
+
+    def test_it_does_not_move_when_the_board_is_reordered(self):
+        """A BOARD WHERE THE STRONGEST BET CHANGES WHEN YOU RE-SORT IT CANNOT BE QUOTED.
+        "Strongest" is a claim about the bet, not about its position."""
+        bets = {s: assistant.shape_value_board(ROWS, sort=s)["strongest"]["bet"]
+                for s in ("board", "kickoff", "ev")}
+        assert len(set(bets.values())) == 1
+
+    def test_a_failing_record_cannot_be_the_strongest(self):
+        """`passes` is the first key in the site's own ranking, and the one the record
+        floor exists to enforce. A bigger margin must not promote a refused row."""
+        fail = _board_row("fail", "2026-12-19T15:00:00+00:00", ev=50.0, margin=99.0)
+        fail["passes"] = False
+        ok = _board_row("ok", "2026-12-19T15:00:00+00:00", ev=10.0, margin=8.0)
+        st = assistant.shape_value_board([fail, ok])["strongest"]
+        assert st["margin_pp"] == 8.0
+
+    def test_the_prompt_tells_it_to_lead_with_the_field(self):
+        assert "`strongest`" in assistant.SYSTEM
+        assert "do not say the board has no standout" in assistant.SYSTEM

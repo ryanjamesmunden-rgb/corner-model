@@ -5210,7 +5210,13 @@ async def _assistant_tool(name: str, args: dict) -> dict:
         if floor:
             rows = [r for r in rows if (daily_card.rung_price(r) or 0) >= floor]
         label = "today" if within == 1 else f"the next {within} days"
-        return assistant.shape_value_board(rows, day_label=label)
+        # THE ORDER IS THE CALLER'S TO ASK FOR, not the model's to apply. An unknown value
+        # falls back to the site's ranking rather than erroring: the worst case is then a
+        # board in its default order, which is the order the reader would have got anyway.
+        order = str(args.get("sort") or "board")
+        if order not in assistant.BOARD_ORDERS:
+            order = "board"
+        return assistant.shape_value_board(rows, day_label=label, sort=order)
 
     if name == "fixture_corner_lines":
         fid = str(args.get("fixture_id") or "")

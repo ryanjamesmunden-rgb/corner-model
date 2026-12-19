@@ -143,7 +143,8 @@ def build_extra_markets(lambdas: Dict[str, float], odds: Dict[str, float],
                         pairs: Optional[Iterable[Tuple[int, int]]] = None,
                         both_lines: Iterable[float] = BOTH_LINES,
                         books: Optional[Dict[str, str]] = None,
-                        better: Optional[Dict[str, float]] = None) -> List[dict]:
+                        better: Optional[Dict[str, float]] = None,
+                        drift: Optional[Dict[str, dict]] = None) -> List[dict]:
     """The unders and the both-teams lines, shaped exactly like build_markets' rows.
 
     Shaped identically on purpose: every screen, the spreadsheet, the bot card and the
@@ -170,6 +171,7 @@ def build_extra_markets(lambdas: Dict[str, float], odds: Dict[str, float],
     pair_rows = list(pairs or [])
     books = books or {}
     better = better or {}
+    drift = drift or {}
 
     def add(key, group, group_label, line, label, p, extra=None):
         book = odds.get(key)
@@ -183,6 +185,11 @@ def build_extra_markets(lambdas: Dict[str, float], odds: Dict[str, float],
                "book_name": books.get(key) if book else None,
                "typed": bool(book) and key not in books,
                "feed_price": better.get(key),
+               # The unders move too, and a ladder where only the overs carry an arrow
+               # reads as "the unders have held" rather than "nobody looked". Same map,
+               # same keys — build_extra_markets was already the file where `books` and
+               # `better` had to be threaded through for exactly this reason.
+               "drift": drift.get(key),
                "tier": tier_for_ev(ev) if ev is not None else None}
         if extra:
             row.update(extra)

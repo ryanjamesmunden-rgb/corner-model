@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, keepPreviousData } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { Loader2, ChevronRight, Flame, TrendingUp, TrendingDown, Globe, Search, X }
   from "lucide-react";
@@ -614,7 +614,10 @@ function BrowseBoard() {
     queryKey: ["browse", days, asked, day, minRun],
     queryFn: () => api.browse({ days, show: asked, min_run: minRun,
                                 ...(day ? { day } : {}) }),
-    keepPreviousData: true,
+    // See the note in Projections.jsx: the v5 spelling. `keepPreviousData: true` is not
+    // an option in this version and was silently doing nothing, so changing the day or
+    // the filter blanked the home page's board before the new one arrived.
+    placeholderData: keepPreviousData,
   });
 
   const blurb = SHOWS.find((s) => s.v === show)?.blurb;

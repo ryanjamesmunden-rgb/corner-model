@@ -13,14 +13,15 @@ import { useEffect, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
   Activity, Bell, CalendarDays, ChevronDown, Flame, Globe, History, Layers,
-  LayoutDashboard, Radar, Receipt, ShieldCheck, Star, TrendingUp, Trophy, User, Zap,
+  LayoutDashboard, MessageSquare, Radar, Receipt, ShieldCheck, Star, TrendingUp,
+  Trophy, User, Zap,
 } from "lucide-react";
 
 // siteNav stores icons by NAME rather than importing lucide itself, so the nav data stays
 // a plain testable module with no React in it.
 const ICONS = {
   Activity, Bell, CalendarDays, Flame, Globe, History, Layers, LayoutDashboard,
-  Radar, Receipt, ShieldCheck, Star, TrendingUp, Trophy, User, Zap,
+  MessageSquare, Radar, Receipt, ShieldCheck, Star, TrendingUp, Trophy, User, Zap,
 };
 
 export function NavIcon({ name, className }) {

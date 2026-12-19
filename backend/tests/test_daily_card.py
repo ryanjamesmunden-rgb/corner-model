@@ -364,3 +364,27 @@ class TestTheRecordFloor:
         kept = {g["fixture_id"] for _, games in daily_card.select([good, bad])
                 for g in games}
         assert kept == {"f1"}
+
+
+# ---- the price field, which two modules once spelled differently -------------------------
+
+def test_a_price_is_read_from_either_field():
+    """A /api/verified row carries `price`; this file used to read only `book_odds`.
+
+    On a real verified row `book_odds` is None, so every check here answered "no price,
+    does not qualify" on exactly the rows a card is built from — and an empty card looks
+    like a quiet day, not a bug. verified.py already read both.
+    """
+    assert daily_card.rung_price({"price": 2.36}) == 2.36
+    assert daily_card.rung_price({"book_odds": 2.36}) == 2.36
+    # Manual wins where both are present, matching verified.py's order.
+    assert daily_card.rung_price({"price": 2.00, "book_odds": 1.80}) == 2.00
+    assert daily_card.rung_price({}) is None
+
+
+def test_a_verified_shaped_row_qualifies():
+    # The exact shape the board returns: price set, book_odds absent.
+    row = {"group": "home", "price": 2.10, "ev": 15.4,
+           "sides": [{"hits": 7, "games": 10}, {"hits": 8, "games": 9}]}
+    assert daily_card.rung_price(row) == 2.10
+    assert daily_card.qualifies(row) is True

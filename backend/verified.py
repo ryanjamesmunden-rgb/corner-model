@@ -78,6 +78,12 @@ def normalise(m: dict) -> dict:
     if total is None and out["won"] is not None and out["conceded"] is not None:
         total = out["won"] + out["conceded"]
     out["total"] = total
+    # THE OPPONENT'S NAME RIDES ALONG, unnumbered. Nothing in this module reads it, but
+    # this is the single door every game comes through — the reason given above — and a
+    # caller that wants to SHOW the games rather than count them had no other way to get
+    # it, leaving it to re-filter the raw documents and re-derive the corner fields,
+    # which is how two versions of one record end up on a page disagreeing.
+    out["opponent"] = m.get("opponent") or ""
     return out
 
 

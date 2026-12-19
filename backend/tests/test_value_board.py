@@ -45,16 +45,45 @@ class FakeCursor:
 def _project(doc, proj):
     """A document as Mongo would return it under `proj`.
 
-    Only the two shapes this codebase uses: `{"_id": 0}` and friends, which drop the
-    named fields, and `{"_id": 0, "a": 1, "b": 1}`, which keeps only the named ones.
+    The three shapes this codebase uses:
+
+      `{"_id": 0}` and friends            drop the named fields
+      `{"_id": 0, "a": 1, "b": 1}`        keep only the named ones
+      `{"history": {"$slice": -2}}`       the WHOLE document, with that array trimmed
+
+    THE THIRD ONE IS WHY THIS COMMENT IS LONGER THAN THE FUNCTION. `$slice` is neither an
+    inclusion nor an exclusion in Mongo — it trims an array and leaves the projection's
+    include/exclude decision entirely to the OTHER keys. A fake that treats
+    `{"$slice": -2}` as a truthy inclusion returns a document holding nothing but
+    `history`, so the board's prices vanish and six tests in this file fail against code
+    that is correct. It fails loudly, which is the good case; the bad case is the mirror
+    image — a projection that really does drop a field the model reads, passing here
+    because the fake was generous. That is the bug the paragraph in `find` is about.
     """
     if not proj:
         return dict(doc)
-    keep = {k for k, v in proj.items() if v and k != "_id"}
+    # Pull the $slice directives out first: they are instructions about an array's
+    # CONTENTS, not about which fields come back.
+    slices = {k: v["$slice"] for k, v in proj.items()
+              if isinstance(v, dict) and "$slice" in v}
+    flags = {k: v for k, v in proj.items() if k not in slices}
+
+    def sliced(d):
+        out = dict(d)
+        for key, n in slices.items():
+            arr = out.get(key)
+            if isinstance(arr, list):
+                out[key] = arr[n:] if n < 0 else arr[:n]
+        return out
+
+    keep = {k for k, v in flags.items() if v and k != "_id"}
     if keep:
-        return {k: v for k, v in doc.items() if k in keep}
-    drop = {k for k, v in proj.items() if not v}
-    return {k: v for k, v in doc.items() if k not in drop}
+        # An inclusion projection returns the named fields AND any field named by a
+        # $slice, which is itself an inclusion when nothing else includes anything.
+        keep |= set(slices)
+        return {k: v for k, v in sliced(doc).items() if k in keep}
+    drop = {k for k, v in flags.items() if not v}
+    return {k: v for k, v in sliced(doc).items() if k not in drop}
 
 
 class FakeCollection:
@@ -919,3 +948,57 @@ class TestATypedPriceAgesLikeAnyOther:
         legacy = {"fixture_id": "f", "odds": {"total_over_9.5": 1.80}}
         merged = server._merge_one(legacy, {"kickoff": iso(3)})
         assert merged["total_over_9.5"]["price"] == 1.80
+
+
+# --------------------------------------------------------------------------------------
+# THE FAKE'S OWN PROJECTION, tested — because it is the one piece of this file that can be
+# wrong in BOTH directions and only one of them is noisy.
+#
+# Too strict and six real tests fail against correct code: that happened, when `$slice`
+# arrived and was read as a truthy inclusion, so the price document came back holding
+# nothing but `history` and every price on the board disappeared.
+#
+# Too generous and nothing fails at all — a projection that really does drop a field the
+# model reads passes every test here and breaks only in production. `find` carries a
+# comment saying exactly that happened once before.
+# --------------------------------------------------------------------------------------
+
+def test_slice_trims_the_array_and_keeps_the_rest_of_the_document():
+    """$slice is NEITHER an inclusion NOR an exclusion. It is the whole document, with
+    one array trimmed — which is what the value board depends on to keep the prices it
+    came for while reading only two history snapshots."""
+    doc = {"_id": 1, "fixture_id": "x", "odds": {"a": 2.0},
+           "history": [{"at": "t0"}, {"at": "t1"}, {"at": "t2"}]}
+    got = _project(doc, {"_id": 0, "history": {"$slice": -2}})
+    assert got["odds"] == {"a": 2.0}, "the prices must survive a history slice"
+    assert got["fixture_id"] == "x"
+    assert "_id" not in got
+    assert got["history"] == [{"at": "t1"}, {"at": "t2"}]
+
+
+def test_slice_takes_the_newest_entries_not_the_oldest():
+    """A positive slice would keep the OLDEST snapshots — frozen, while the live price
+    drifts away from them — and every drift on the board would be measured against the
+    wrong end of the array. Nothing downstream could detect that."""
+    doc = {"history": [1, 2, 3, 4, 5]}
+    assert _project(doc, {"history": {"$slice": -2}})["history"] == [4, 5]
+
+
+def test_a_history_shorter_than_the_slice_comes_back_whole():
+    """A fixture fetched once. The slice must not invent entries or drop the one there."""
+    doc = {"odds": {"a": 2.0}, "history": [{"at": "t0"}]}
+    assert _project(doc, {"_id": 0, "history": {"$slice": -2}})["history"] == [{"at": "t0"}]
+
+
+def test_a_document_with_no_history_is_untouched_by_the_slice():
+    """Every price document written before the history existed."""
+    got = _project({"_id": 1, "odds": {"a": 2.0}}, {"_id": 0, "history": {"$slice": -2}})
+    assert got == {"odds": {"a": 2.0}}
+
+
+def test_the_two_older_shapes_still_behave():
+    """The regression guard on the rewrite itself."""
+    doc = {"_id": 1, "a": 1, "b": 2}
+    assert _project(doc, {"_id": 0}) == {"a": 1, "b": 2}
+    assert _project(doc, {"_id": 0, "a": 1}) == {"a": 1}
+    assert _project(doc, None) == doc

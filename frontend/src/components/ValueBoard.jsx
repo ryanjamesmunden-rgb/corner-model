@@ -6,7 +6,7 @@ import { api, tierMeta } from "@/lib/api";
 import PreviewWall from "@/components/PreviewWall";
 import { withFlag } from "@/lib/countryFlag";
 import { kickoffLabel } from "@/lib/kickoff";
-import { priceFreshness } from "@/lib/priceAge";
+import { priceFreshness, priceAge } from "@/lib/priceAge";
 import {
   showDrift, driftArrow, driftText, driftClass, driftState, driftMeaning,
 } from "@/lib/drift";
@@ -304,6 +304,8 @@ export default function ValueBoard() {
   const [trimmed, setTrimmed] = useState(0);
   // True once this load has been going long enough to be worth explaining.
   const [slow, setSlow] = useState(false);
+  // When a cached board's prices were read, or null when it was built on the request.
+  const [builtAt, setBuiltAt] = useState(null);
 
   useEffect(() => {
     setLoading(true);
@@ -319,13 +321,14 @@ export default function ValueBoard() {
         // Read off the response header, so it is `undefined` on a backend that does not
         // count rather than 0 — "complete" and "did not say" are different answers.
         setTrimmed(Number.isFinite(d?.trimmed) ? d.trimmed : 0);
+        setBuiltAt(d?.builtAt || null);
       })
       // A FAILURE IS NOT AN EMPTY BOARD. This used to be `.catch(() => setRows([]))`,
       // which sent a 401, a 402, a gateway timeout and a genuinely empty board to the
       // same screen — the one that says "You haven't priced anything yet", which is a
       // statement about the reader's own data and was wrong in three of those four cases.
       .catch((e) => {
-        setRows([]); setPreview(null); setTrimmed(0);
+        setRows([]); setPreview(null); setTrimmed(0); setBuiltAt(null);
         setError(valueErrorMessage(e));
       })
       .finally(() => { clearTimeout(slowTimer); setLoading(false); });
@@ -460,6 +463,27 @@ export default function ValueBoard() {
       )}
 
       {preview && <PreviewWall total={preview.total} shown={rows.length} noun="games" />}
+
+      {/* HOW OLD THESE PRICES ARE, shown only when the board came from the prebuilt
+          screen. Every other cached board on this site is a record of games already
+          played, where a few hours changes nothing; this one is a list of live prices,
+          and an edge is a claim about a price. A board quietly showing this morning's
+          number as current is worse than a slow board — it is wrong rather than late.
+          Absent on a live build, which is current by definition. */}
+      {builtAt && !error && !loading && priceAge(builtAt) && (
+        <div className="px-3 py-2 border-t border-border text-[11px] leading-relaxed"
+             data-testid="value-built-at">
+          <p className="flex items-start gap-2 text-muted-foreground">
+            <Info className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+            <span>
+              Prices read <span className="text-foreground">{priceAge(builtAt).label}</span>.
+              {priceAge(builtAt).ms >= 2 * 60 * 60e3
+                ? " Old enough that the books may have moved — check each one before you take it."
+                : " Each row also carries its own price's age."}
+            </span>
+          </p>
+        </div>
+      )}
 
       {/* THE BOARD SAYING IT IS INCOMPLETE, which is the one thing a trimmed board must
           never leave to inference. The ceiling exists so the request answers at all (see

@@ -119,6 +119,12 @@ const withPreview = (r) => {
     // board shows the warning only on a number it was actually given.
     const trimmed = Number(r.headers?.["x-value-trimmed"]);
     body.trimmed = Number.isFinite(trimmed) ? trimmed : undefined;
+    // WHEN A PREBUILT BOARD'S PRICES WERE READ. Present only when the value board was
+    // served from its screen; absent on a live build, which is current by definition.
+    // Age is not cosmetic here — an edge is a claim about a price, and a price from this
+    // morning is a different claim from a price from a minute ago.
+    const built = r.headers?.["x-value-built-at"];
+    body.builtAt = typeof built === "string" && built ? built : undefined;
   }
   return body;
 };

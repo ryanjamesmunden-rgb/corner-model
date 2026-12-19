@@ -169,6 +169,20 @@ def shape_team_record(team: str, line: int, venue: str, games: List[dict],
     }
 
 
+def when_of(row: dict) -> Optional[str]:
+    """A rung's kick-off timestamp, whichever field carries it.
+
+    TWO FIELD NAMES FOR ONE THING, and reading only one of them is why every pick the
+    assistant has ever shown reported its kick-off as "?". `verified.check` rows — which
+    is what `_assistant_checked_board` returns — carry `kickoff`; the value board's own
+    rows carry `date`. `shape_pick` read `date` alone, so against the board the bot
+    actually queries it found nothing, and `daily_card.clock(None)` is "?".
+
+    Silent, because "?" is a plausible thing to print for a fixture with no time on file.
+    """
+    return row.get("kickoff") or row.get("date") or None
+
+
 def shape_pick(row: dict, home: str = "", away: str = "") -> dict:
     """One priced rung as the assistant should read it out.
 
@@ -186,7 +200,7 @@ def shape_pick(row: dict, home: str = "", away: str = "") -> dict:
     return {
         "fixture": f"{home or row.get('home_name') or ''} v {away or row.get('away_name') or ''}",
         "league": row.get("league_name") or "",
-        "kickoff": daily_card.clock(row.get("date")),
+        "kickoff": daily_card.clock(when_of(row)),
         "bet": f"{row.get('label') or ''} {row.get('about') or ''}".strip(),
         "price": _f(row.get("price")),
         "book": row.get("book_name") or ("typed in, unverified" if row.get("typed") else None),
@@ -197,6 +211,10 @@ def shape_pick(row: dict, home: str = "", away: str = "") -> dict:
         # Percentage POINTS over break-even, not a percentage: the two read alike and
         # mean very different things, and this is the number the board ranks on.
         "margin_pp": None if margin is None else round(margin, 1),
+        # SHOWN BECAUSE IT CAN NOW BE SORTED ON. A list ordered by a figure the reader
+        # cannot see is a claim they have to take on trust, and this is the figure the
+        # channel card already prints beside every angle.
+        "ev_pct": None if _n(row.get("ev")) is None else round(_n(row.get("ev")), 1),
         "stake_tier": row.get("stake_tier") or "none",
         "link": f"{SITE}/fixture/{fid}" if fid else None,
     }
@@ -210,27 +228,101 @@ RULES = (f"odds {daily_card.MIN_ODDS:.2f}-{daily_card.MAX_ODDS:.2f}, "
          f"{daily_card.MIN_RECORD_WEAK:.0f}%")
 
 
+#: How a board may be ordered, and what each order is described as to the reader. "board"
+#: is the site's own ranking and stays the default.
+BOARD_ORDERS = {
+    "board": "whether the record passes, then the stake tier, then the margin over "
+             "break-even — this is the site's own order, not a judgement",
+    "kickoff": "kick-off time, earliest first — the same bets in the order the day runs",
+    "ev": "expected value, largest first — the same bets, reordered. Every one of them "
+          "already passed the record floor before being sorted this way, which is why "
+          "reading it out in this order is safe",
+}
+
+
 def shape_value_board(rows: List[dict], day_label: str = "",
-                      limit: int = MAX_PICKS) -> dict:
-    """The day's qualifying rungs, IN THE ORDER THEY ARRIVED.
+                      limit: int = MAX_PICKS, sort: str = "board") -> dict:
+    """The day's qualifying rungs, in the order the CALLER asked for.
 
     The caller passes rows this app has already ranked (`verified.rank`: record passes
     first, then stake tier, then margin over break-even). This filters with
-    `daily_card.qualifies` — the one place that rule lives — and trims. It does not sort.
+    `daily_card.qualifies` — the one place that rule lives — trims, and only then orders.
 
-    Sorting here would be a second implementation of the ranking, and the specific way
-    that goes wrong is well known on this site: rank on EV and the longest price on every
-    ladder floats to the top, which is how a 21% record once led the board.
+    THE ORDER IS CHOSEN HERE RATHER THAN BY THE MODEL. Asked to read a board out
+    time-first or EV-first, a model reorders it in its head, and a reordering done that
+    way is a list of numbers retyped — the one operation most likely to come back subtly
+    wrong. The prompt therefore still forbids re-ranking; this is how the reader gets a
+    different order instead.
+
+    SORTING BY EV IS SAFE HERE AND IS NOT SAFE IN GENERAL, and the difference is the
+    filter above it. Rank an unfiltered ladder by EV and the longest price floats to the
+    top, which is how a 21% record once led this board. Every row reaching the sort has
+    already cleared `daily_card.qualifies`, record floor included, so the order changes
+    which bet is read first and never which bets are there.
+
+    WHICH PICKS COME BACK NEVER DEPENDS ON THE ORDER ASKED FOR: the trim happens on the
+    site's ranking, before the sort. Trimming after an EV sort would let the longest
+    prices push credible bets off the list entirely rather than merely below them, and the
+    reader would have no way to tell the two lists apart.
     """
-    picks = [shape_pick(r) for r in rows if daily_card.qualifies(r)][:max(0, limit)]
+    kept = [r for r in rows if daily_card.qualifies(r)][:max(0, limit)]
+    if sort == "kickoff":
+        # The raw timestamp, not the clock string on the shaped pick: "3:00pm" sorts
+        # before "9:00am", and a day's card read in that order is wrong by half a day.
+        kept.sort(key=lambda r: str(when_of(r) or "9999"))
+    elif sort == "ev":
+        kept.sort(key=lambda r: -(_n(r.get("ev")) or float("-inf")))
+    picks = [shape_pick(r) for r in kept]
     return {
         "day": day_label,
         "rules_applied": RULES,
-        "ranked_by": "whether the record passes, then the stake tier, then the margin "
-                     "over break-even — this is the site's own order, not a judgement",
+        "ranked_by": BOARD_ORDERS.get(sort, BOARD_ORDERS["board"]),
+        # NAMED RATHER THAN LEFT TO BE INFERRED. Asked for the strongest bet of the day,
+        # the assistant answered only sometimes, because nothing told it which one that
+        # was: it had a ranked list and had to work out that the head of it was the
+        # answer. It is a field now.
+        #
+        # ALWAYS THE SITE'S OWN TOP ROW, never the first row of whatever order was asked
+        # for. "Strongest" is a judgement about the bet and must not change because the
+        # reader asked to see the day in time order — a board where the strongest bet
+        # moves when you re-sort it is a board that cannot be quoted.
+        "strongest": strongest_of(kept),
         "count": len(picks),
         "picks": picks,
     }
+
+
+def strongest_of(kept: List[dict]) -> Optional[dict]:
+    """The day's strongest bet: the first row of the SITE's ranking, said plainly.
+
+    `verified.rank` has already put record passes first, then stake tier, then margin over
+    break-even, so the head of that list is the answer — but the caller may have reordered
+    `kept` for display, so this re-derives the site's order rather than trusting position
+    zero. It is the one figure here that is a claim rather than a number, so it carries
+    the reason with it.
+
+    NOT THE BIGGEST EV. On every ladder the longest price shows the biggest EV, so
+    "strongest" and "highest EV" name different bets and the reader asking for one must
+    not be handed the other. When they differ, `also_highest_ev` says so.
+    """
+    if not kept:
+        return None
+    top = max(kept, key=lambda r: (
+        bool(r.get("passes")),
+        {"top": 2, "half": 1}.get(r.get("stake_tier") or "none", 0),
+        _n(r.get("margin")) or float("-inf")))
+    best_ev = max(kept, key=lambda r: _n(r.get("ev")) or float("-inf"))
+    out = shape_pick(top)
+    out["why"] = ("the site's top-ranked bet today: its record passes, it is a "
+                  f"{top.get('stake_tier') or 'none'} stake, and it clears break-even by "
+                  f"{out['margin_pp']} points")
+    out["also_highest_ev"] = (best_ev is top)
+    if best_ev is not top:
+        out["highest_ev_instead"] = (
+            f"{shape_pick(best_ev)['bet']} at {_f(best_ev.get('price'))} carries more EV "
+            f"({_f(best_ev.get('ev'), 1)}%) on a thinner margin "
+            f"({_f(best_ev.get('margin'), 1)} points) — bigger edge, weaker case")
+    return out
 
 
 def shape_fixture_lines(home: str, away: str, league: str, kickoff: str,
@@ -335,8 +427,10 @@ TOOLS: List[dict] = [
             "The site's ranked board of qualifying corner bets for a day, with the model "
             "price, the record at both ends and the margin over break-even on each. Use "
             "for 'what's a favourable bet this weekend' or 'anything on tonight'. The "
-            "order is the site's own ranking — read it out in that order and do not "
-            "re-rank, substitute or add a bet of your own."
+            "rows come back in the order the `sort` argument asked for — read them out "
+            "in that order and do not re-rank, substitute or add a bet of your own. The "
+            "`strongest` field names the day's strongest bet outright; lead with it "
+            "whenever the reader asks for the best, the strongest or the standout."
         ),
         "input_schema": {
             "type": "object",
@@ -345,6 +439,12 @@ TOOLS: List[dict] = [
                                 "description": "1 for today, 2 for today and tomorrow, up to 7."},
                 "min_odds": {"type": "number",
                              "description": "Optional floor on the price, when the reader asks for one."},
+                "sort": {"type": "string", "enum": ["board", "kickoff", "ev"],
+                         "description": "How to order the board. 'board' (the default) is "
+                                        "the site's own ranking. 'kickoff' for time or date "
+                                        "order. 'ev' for highest expected value first. Ask "
+                                        "for the order the reader wants here — never "
+                                        "reorder the rows yourself."},
             },
             "required": ["within_days"],
             "additionalProperties": False,
@@ -409,6 +509,14 @@ out as it stands.
 
 - Do not re-rank, do not pick a different line because its EV looks bigger, and do not
   assemble a bet the tools did not return.
+- Asked for the best, strongest or standout bet, quote the `strongest` field and its
+  `why`. Do not pick one yourself and do not say the board has no standout: if there are
+  picks at all, `strongest` names one. When `also_highest_ev` is false, say plainly that
+  the biggest EV on the board is a different bet and name it from `highest_ev_instead`.
+- If the reader wants the board in time order or biggest-EV-first, pass `sort` to
+  value_board and read back what it returns. Never reorder the rows yourself: retyping a
+  list of numbers into a new order is the easiest way to get one of them wrong, and the
+  `ranked_by` line that comes back tells the reader what they are looking at.
 - A line marked qualifies:false is refused. Say it is refused and why — usually because
   its record is too thin for the price, however large the EV. Never present it as a bet.
 - Prefer the shortest qualifying price when the reader asks for a banker: the longest

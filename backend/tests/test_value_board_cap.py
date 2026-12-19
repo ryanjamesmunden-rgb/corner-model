@@ -47,6 +47,18 @@ def _note() -> str:
     return SRC[start:SRC.index('"no_fixture"', start)]
 
 
+def _fn_source(name: str) -> str:
+    """The text of a module-level def, from its line to the next top-level statement."""
+    start = SRC.index(f"\ndef {name}(") + 1
+    rest = SRC[start:]
+    end = len(rest)
+    for i, line in enumerate(rest.splitlines(keepends=True)):
+        if i and line[:1] not in ("", " ", "\t", "\n", "#"):
+            end = sum(len(x) for x in rest.splitlines(keepends=True)[:i])
+            break
+    return rest[:end]
+
+
 def _value_board_body() -> str:
     """The text of the value_board endpoint, from its decorator to the next one."""
     start = SRC.index('@api_router.get("/value-board")')
@@ -250,8 +262,8 @@ class TestTheFirstPaintIsPrebuilt:
         becomes a row's `best`, and explain/ladder return a different shape entirely.
         A near-match would hand back a plausible board for a question nobody asked."""
         body = _value_board_body()
-        gate = body[body.index("_exact = ("):body.index("if _cache_ok() and _exact")]
-        for guard in ("explain", "ladder", "day", "league_id",
+        gate = body[body.index("_preset = ("):body.index("cached = await _screen(VALUE_SCREEN)")]
+        for guard in ("explain", "ladder", "league_id",
                       "within_days == VALUE_SCREEN_DAYS",
                       "float(min_ev) == VALUE_SCREEN_FLOOR"):
             assert guard in gate, guard
@@ -264,7 +276,7 @@ class TestTheFirstPaintIsPrebuilt:
         # The builder calls this very endpoint. Without _cache_ok the build would read the
         # screen it is itself building.
         body = _value_board_body()
-        assert "_cache_ok() and _exact" in body
+        assert "_cache_ok() and (_exact or _day_hit)" in body
 
     def test_an_empty_board_is_not_served_from_cache(self):
         # `if cached:` rather than `is not None`: an empty list falls through to the live
@@ -312,3 +324,83 @@ class TestACachedPriceSaysHowOldItIs:
         board = (ROOT / "frontend" / "src" / "components" / "ValueBoard.jsx").read_text()
         assert 'data-testid="value-built-at"' in board
         assert "priceAge(builtAt)" in board
+
+
+class TestADayIsTheCachedBoardFiltered:
+    """"TAKES AGES TO SHOW TODAY" — the day picker fell straight through the cache gate.
+
+    It is also the most-asked question this board gets, because the picker is how the
+    channel card is posted: a cumulative window carries Saturday's games into Sunday's
+    post, so the day is picked every time a card goes out."""
+
+    def test_the_gate_admits_a_day(self):
+        body = _value_board_body()
+        gate = body[body.index("_preset = ("):body.index("cached = await _screen(VALUE_SCREEN)")]
+        assert "_day_hit = _preset and bool(day)" in gate
+        assert "(_exact or _day_hit)" in gate
+
+    def test_a_day_does_not_have_to_match_the_horizon(self):
+        """The live path's day branch is an `elif`, so a request carrying a day ignores
+        within_days — and the page sends none with one, which would read as the server's
+        default 7 and never match."""
+        body = _value_board_body()
+        gate = body[body.index("_preset = ("):body.index("cached = await _screen(VALUE_SCREEN)")]
+        preset = gate[gate.index("_preset = ("):gate.index("# `within_days` is only")]
+        assert "within_days" not in preset
+        assert "_exact = _preset and not day and within_days == VALUE_SCREEN_DAYS" in gate
+
+    def test_the_floor_still_has_to_match(self):
+        """min_ev decides which rung becomes a row's `best`, so it cannot be re-derived
+        from a board built at another floor. A day at a different floor must still fall
+        through."""
+        body = _value_board_body()
+        preset = body[body.index("_preset = ("):body.index("_exact =")]
+        assert "float(min_ev) == VALUE_SCREEN_FLOOR" in preset
+
+    def test_a_day_the_cache_did_not_reach_falls_through(self):
+        """The board models in kick-off order to VALUE_MODEL_CAP, so a day near the far
+        end of the window can be entirely not_modelled. Serving that answers a question
+        about Saturday's prices with "this board goes as far as the next 60 kick-offs" on
+        every row — worse than the minute the live path takes to answer it properly."""
+        src = _fn_source("_value_board_for_day")
+        assert 'any(r.get("status") == "not_modelled" for r in mine)' in src
+        assert "return None" in src
+
+    def test_a_day_with_nothing_on_it_falls_through(self):
+        # An empty filter result is "the cache has no row for that day", which is not the
+        # same answer as "you priced nothing on it" and must not be served as one.
+        assert "if not mine or" in _fn_source("_value_board_for_day")
+
+    def test_non_matching_rows_are_restamped_not_dropped(self):
+        """The live path restamps them `outside_window` and returns them, and the count
+        under the board is read off those statuses."""
+        src = _fn_source("_value_board_for_day")
+        assert '"status": "outside_window"' in src
+
+    def test_the_refiled_board_is_reordered(self):
+        """Rows sort by status first, so restamping without re-sorting leaves the day's
+        own rows behind a block of outside_window ones — and `limit` then slices the day
+        off the board entirely."""
+        assert "_value_finish(out)" in _fn_source("_value_board_for_day")
+
+    def test_the_rows_are_copied_before_restamping(self):
+        # The cached payload is shared between requests; mutating it in place would leave
+        # one reader's day filter stamped on the next reader's board.
+        src = _fn_source("_value_board_for_day")
+        assert "dict(r)" in src
+
+
+class TestOneOrderingForBothPaths:
+    """Written twice they drift, and the drift is invisible: both paths return a plausible
+    board, ordered differently, and nothing fails."""
+
+    def test_the_live_path_uses_the_helper(self):
+        assert "rows, counts = _value_finish(rows)" in _value_board_body()
+
+    def test_the_sort_key_exists_once(self):
+        assert SRC.count('CREDIBILITY_ORDER.get(\n') == 1 or SRC.count(
+            '-(r["best"]["ev"] if r["best"] else 0)') == 1
+
+    def test_the_helper_notes_every_row(self):
+        src = _fn_source("_value_finish")
+        assert "_orphan_note" in src and "VALUE_STATUS_NOTE.get" in src

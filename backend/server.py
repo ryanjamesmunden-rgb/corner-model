@@ -4299,6 +4299,61 @@ def _screen_projections_for(days: int):
     return build
 
 
+def _value_finish(rows: list) -> tuple:
+    """Order the value board and stamp each row's note. Returns (rows, counts).
+
+    IN A FUNCTION BECAUSE TWO PATHS PRODUCE THIS BOARD — the live build and the cached
+    board refiled to one day. Written twice they drift, and the drift is invisible: both
+    return a plausible board, ordered differently, and nothing fails.
+
+    CREDIBILITY BEFORE SIZE, and this is the fix rather than a nicety. Ranking by EV alone
+    ranks by how far the model disagrees with the market, so the head of the board was the
+    model's worst errors — a screen whose first rows are the ones least worth backing,
+    under a footnote saying as much. The believable edges now come first, each band still
+    ordered by size within itself, and nothing is dropped: a +300% row is still on the
+    board, at the bottom, saying why it is there.
+    """
+    order = {s: i for i, s in enumerate(VALUE_STATUS_ORDER)}
+    rows.sort(key=lambda r: (order.get(r["status"], 99),
+                             CREDIBILITY_ORDER.get(
+                                 (r["best"] or {}).get("credibility"), 0),
+                             -(r["best"]["ev"] if r["best"] else 0),
+                             r.get("date") or ""))
+    counts = {}
+    for r in rows:
+        r["note"] = (_orphan_note(r["priced_at"]) if r["status"] == "no_fixture"
+                     else VALUE_STATUS_NOTE.get(r["status"], ""))
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    return rows, counts
+
+
+def _value_board_for_day(cached: list, day: str):
+    """The cached board refiled to one day, or None when the cache cannot answer honestly.
+
+    A DAY IS THE CACHED BOARD FILTERED, NOT A BOARD OF ITS OWN. The day picker is how the
+    channel card gets posted, so "Today" is the most-asked question this board gets — and
+    it was the one still taking a minute, because `day` fell through the cache gate. Every
+    cached row already carries its date, and the live path's day branch does nothing to a
+    row but restamp the non-matching ones `outside_window`, so the same answer is a filter
+    away.
+
+    IT REFUSES A DAY THE CACHE DID NOT REACH. The board models in kick-off order up to
+    VALUE_MODEL_CAP, so today and the days just after it are complete while a day near the
+    far end of the window can be entirely `not_modelled`. Serving that would answer a
+    question about Saturday's prices with "this board goes as far as the next 60
+    kick-offs" on every row — worse than the minute the live path takes to answer it
+    properly. So any `not_modelled` row on the asked-for day sends the request to the live
+    path instead.
+    """
+    mine = [r for r in cached if local_day(r.get("date")) == day]
+    if not mine or any(r.get("status") == "not_modelled" for r in mine):
+        return None
+    out = [dict(r) if local_day(r.get("date")) == day
+           else {**r, "status": "outside_window"}
+           for r in cached]
+    return _value_finish(out)[0]
+
+
 VALUE_SCREEN = "value_board"
 VALUE_SCREEN_DAYS = 30
 VALUE_SCREEN_FLOOR = -100.0
@@ -4663,6 +4718,17 @@ def _retry_cooldown_left(cached: Optional[dict]) -> float:
         return 0.0
     waited = (datetime.now(timezone.utc) - at).total_seconds()
     return max(0.0, SCREEN_RETRY_COOLDOWN_MINUTES * 60 - waited)
+
+
+async def _screen_exists(name: str) -> bool:
+    """Whether a screen has a payload to serve, without asking for one.
+
+    A DOCUMENT IS NOT A PAYLOAD: `_build_screen` stamps `last_attempt_at` before it
+    builds, so a screen whose first build was killed leaves a row with the mark and
+    nothing else. Only `built_at` marks a build that finished.
+    """
+    doc = await db.screens.find_one({"_id": name}, {"built_at": 1})
+    return bool(doc and doc.get("built_at"))
 
 
 async def _build_screen(name: str) -> dict:
@@ -9581,12 +9647,27 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
     #
     # `limit` is the exception and is applied below: it is a slice of a finished list, so
     # one board answers every limit up to the one it was built at.
-    _exact = (not explain and not ladder and not day
-              and (not league_id or league_id == "all")
-              and within_days == VALUE_SCREEN_DAYS
-              and float(min_ev) == VALUE_SCREEN_FLOOR)
-    if _cache_ok() and _exact:
+    _preset = (not explain and not ladder
+               and (not league_id or league_id == "all")
+               and float(min_ev) == VALUE_SCREEN_FLOOR)
+    # `within_days` is only part of the match when no day is asked for: the live path's day
+    # branch is an `elif`, so a request carrying a day ignores the horizon entirely — and
+    # the page sends no `within_days` at all with one, which would otherwise read as the
+    # server's default 7 and never match.
+    _exact = _preset and not day and within_days == VALUE_SCREEN_DAYS
+    _day_hit = _preset and bool(day)
+    if _cache_ok() and _day_hit and not await _screen_exists(VALUE_SCREEN):
+        # A DAY MUST NEVER BLOCK ON A BUILD IT DOES NOT NEED. `_screen` blocks when a
+        # screen has never been built, and this screen's build is the whole 30-day board —
+        # far more work than the live path does for one day, which models only that day's
+        # fixtures. So a day checks first and falls through rather than queueing behind a
+        # build it would be faster without. The first paint still blocks, because there
+        # the build and the answer are the same work.
+        _day_hit = False
+    if _cache_ok() and (_exact or _day_hit):
         cached = await _screen(VALUE_SCREEN)
+        if cached and day:
+            cached = _value_board_for_day(cached, day)
         if cached:
             if response is not None:
                 # WHEN THESE PRICES WERE READ, because a board served from cache is the
@@ -9867,23 +9948,7 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
         # in the wrong post. That function's own note has the reasoning.
         rows.append({**row, "status": "ok" if clearing else "below_floor"})
 
-    order = {s: i for i, s in enumerate(VALUE_STATUS_ORDER)}
-    # CREDIBILITY BEFORE SIZE, and this is the fix rather than a nicety. Ranking by EV
-    # alone ranks by how far the model disagrees with the market, so the head of the board
-    # was the model's worst errors — a screen whose first rows are the ones least worth
-    # backing, under a footnote saying as much. The believable edges now come first, each
-    # band still ordered by size within itself, and nothing is dropped: a +300% row is
-    # still on the board, at the bottom, saying why it is there.
-    rows.sort(key=lambda r: (order.get(r["status"], 99),
-                             CREDIBILITY_ORDER.get(
-                                 (r["best"] or {}).get("credibility"), 0),
-                             -(r["best"]["ev"] if r["best"] else 0),
-                             r.get("date") or ""))
-    counts = {}
-    for r in rows:
-        r["note"] = (_orphan_note(r["priced_at"]) if r["status"] == "no_fixture"
-                     else VALUE_STATUS_NOTE.get(r["status"], ""))
-        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    rows, counts = _value_finish(rows)
 
     # Orphans are already last in the sort, so this only ever trims the tail.
     kept, shown, hidden = [], 0, 0

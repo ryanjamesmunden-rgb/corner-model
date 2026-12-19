@@ -25,12 +25,26 @@ would notice, because all three leave a board that still returns rows:
   read, and look complete.
 """
 import os
+import pathlib
 import re
 
 SERVER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                       "server.py")
 with open(SERVER) as fh:
     SRC = fh.read()
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+CAP = int(re.search(r"^VALUE_MODEL_CAP = (\d+)$", SRC, re.M).group(1))
+
+
+def _note() -> str:
+    """The not_modelled note as the source spells it.
+
+    Read from the source rather than imported, so this also checks that the number a
+    reader is shown is the one the loop enforces — the note interpolates the constant."""
+    start = SRC.index('"not_modelled":')
+    return SRC[start:SRC.index('"no_fixture"', start)]
 
 
 def _value_board_body() -> str:
@@ -71,7 +85,10 @@ class TestTheCeiling:
     def test_the_counter_starts_at_zero_before_the_loop(self):
         body = _value_board_body()
         init = body.index("modelled = 0")
-        loop = body.index("for fid, doc in priced.items():")
+        # The loop is `for fid in sorted(priced, key=_kick)` — it was
+        # `for fid, doc in priced.items()` until the cap was ordered by kick-off, and
+        # anchoring on the old text here is how that change nearly went unchecked.
+        loop = body.index("for fid in sorted(priced")
         assert init < loop
 
 
@@ -122,3 +139,75 @@ class TestTheCountReachesTheBrowser:
         body = _value_board_body()
         line = next(l for l in body.splitlines() if "X-Value-Trimmed" in l)
         assert 'counts.get("not_modelled", 0)' in line
+
+class TestTheCapIsSizedByWhatFits:
+    """160 WAS NOT A CAP, IT WAS THE WHOLE BOARD. Paired with the 45-second client timeout
+    added the day before, it guaranteed failure: measured against production on 19
+    December, /api/verified — the same per-fixture modelling — answered in 66.2s over one
+    day, 92.4s over three and 95.0s over seven, and the page's own first load is the
+    seven-day one. The board reported "timed out" on every load."""
+
+    def test_the_cap_fits_inside_the_clients_patience(self):
+        # Not a magic number: the page asks for 40 rows, and the cap has to leave room for
+        # rows that are shaped and never make the shortlist without going so wide that the
+        # request cannot finish.
+        assert 40 <= CAP <= 80
+
+    def test_the_client_allows_longer_than_the_board_takes(self):
+        # A timeout below the board's measured cost is not a safeguard, it is a guarantee
+        # of failure — which is exactly what 45000 became.
+        api = (ROOT / "frontend" / "src" / "lib" / "api.js").read_text()
+        call = api[api.index("  valueBoard: ("):]
+        call = call[:call.index("bookTable")]
+        ms = int(re.search(r"timeout: (\d+)", call).group(1))
+        assert ms >= 90000, ms
+
+    def test_the_reader_is_told_why_a_long_load_is_long(self):
+        # 120 seconds of silent spinner is a broken page whatever it is doing.
+        board = (ROOT / "frontend" / "src" / "components" / "ValueBoard.jsx").read_text()
+        assert 'data-testid="value-slow"' in board
+        assert "setSlow(true)" in board
+        assert "clearTimeout(slowTimer)" in board
+
+
+class TestTheCapKeepsTheSoonestGames:
+    """A CAP IN FETCH ORDER DROPS TONIGHT'S GAMES. `priced` arrives in the order prices
+    were fetched, newest first, which has nothing to do with when the games are played —
+    a ladder pulled an hour ago for a fixture six days out sits ahead of a game kicking
+    off in two hours. Capped that way the board keeps an arbitrary 60 of 172 and silently
+    omits the ones a reader is about to bet on."""
+
+    def test_the_loop_is_ordered_by_kick_off(self):
+        src = _value_board_body()
+        assert "for fid in sorted(priced, key=_kick)" in src
+
+    def test_the_order_is_read_from_the_fixture_not_the_price(self):
+        src = _value_board_body()
+        kick = src[src.index("def _kick("):src.index("modelled = 0")]
+        assert "fixtures.get(fid)" in kick
+        assert '"date"' in kick
+
+    def test_a_fixtureless_price_sorts_last_and_costs_nothing(self):
+        # It becomes a `no_fixture` row before the cap is reached, so it must not be able
+        # to sort ahead of a real game and eat a model.
+        src = _value_board_body()
+        kick = src[src.index("def _kick("):src.index("modelled = 0")]
+        assert "9999" in kick
+
+    def test_the_note_names_what_the_cap_actually_keeps(self):
+        # "had already modelled its fill of fixtures" described an arbitrary 60. With the
+        # order fixed the note can say something a reader can act on.
+        note = _note()
+        assert "kick-off" in note
+        # INTERPOLATED, NOT TYPED. A note naming a literal 60 beside a constant somebody
+        # later sets to 40 is a board lying about its own limit, and nothing would catch
+        # it — so the test requires the constant itself rather than today's number.
+        assert "{VALUE_MODEL_CAP}" in note
+        assert CAP > 0
+
+    def test_all_upcoming_asks_for_more_than_seven_days(self):
+        # The label promised everything and the request asked for seven, because
+        # within_days defaults to 7 on the server rather than to no horizon.
+        q = (ROOT / "frontend" / "src" / "lib" / "valueQuery.js").read_text()
+        assert "ALL_UPCOMING_DAYS = 30" in q
+        assert "params.within_days = ALL_UPCOMING_DAYS" in q

@@ -42,17 +42,27 @@ export const dayOptions = (now = new Date()) => {
 export const dayOf = (when) =>
   String(when || "").startsWith("d:") ? String(when).slice(2) : "";
 
+/** What "All upcoming" asks for. See ALL_UPCOMING_DAYS below. */
+export const ALL_UPCOMING_DAYS = 30;
+
 /**
  * A "when" value and a floor -> the params /value-board takes.
  *
- * "all" sends NEITHER, which is what makes it mean all upcoming: within_days is optional
- * on the server and omitting it is how the horizon is switched off. Sending 0 would read
- * as a zero-day horizon and return nothing.
+ * "ALL UPCOMING" USED TO SEND NOTHING, and the note here claimed that switched the
+ * horizon off. It did not: `within_days` is `Optional[int] = 7` on the server, so omitting
+ * it asked for SEVEN DAYS under a label promising everything, and a price entered for a
+ * game nine days out could not be found on any setting the page offered. Sending 0 is not
+ * the fix either — that reads as a zero-day horizon and returns nothing.
+ *
+ * 30 is the server's own board ceiling, and asking for it is only affordable because the
+ * board now models in kick-off order up to VALUE_MODEL_CAP: a wider window adds rows that
+ * say where they stand, not models. The first rows are the same games either way.
  */
 export const boardParams = (when, floor, extra = {}) => {
   const params = { min_ev: Number(floor), limit: 40, ...extra };
   const day = dayOf(when);
   if (day) params.day = day;
   else if (String(when).startsWith("w:")) params.within_days = Number(String(when).slice(2));
+  else params.within_days = ALL_UPCOMING_DAYS;
   return params;
 };

@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Send, X, Loader2 } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
@@ -31,8 +31,23 @@ export default function ChannelBanner() {
 
   const level = promptLevel(user);
 
+  // ONE ATTEMPT PER MOUNT, AND IT HAS TO BE A REF.
+  //
+  // THE BUG: `busy` was both a dependency of this effect and set inside it, and the only
+  // thing that stopped it re-running was `link`. On SUCCESS that held — link is set, the
+  // guard returns. On FAILURE nothing was set: the catch swallowed the error, `finally`
+  // cleared `busy`, the effect re-ran with link still null and busy false, and fired the
+  // request again. Forever. Measured on one page load with the endpoint failing: ten
+  // calls to /api/telegram/vip-invite and still going, from a banner nobody asked for,
+  // against the same single worker every slow board on this site is queued behind.
+  //
+  // A ref rather than state, because the whole point is a value that does NOT re-render
+  // and therefore cannot feed itself back into this dependency list.
+  const tried = useRef(false);
+
   useEffect(() => {
-    if (level !== "loud" || hidden || link || busy) return;
+    if (level !== "loud" || hidden || link || tried.current) return;
+    tried.current = true;
     setBusy(true);
     api.vipInvite()
       .then((r) => setLink(r.invite_link))
@@ -40,7 +55,7 @@ export default function ChannelBanner() {
       // the account page has the button that explains what went wrong when pressed.
       .catch(() => {})
       .finally(() => setBusy(false));
-  }, [level, hidden, link, busy]);
+  }, [level, hidden, link]);
 
   if (level !== "loud" || hidden) return null;
   const copy = promptCopy(user);

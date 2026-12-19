@@ -302,10 +302,16 @@ export default function ValueBoard() {
   const [error, setError] = useState(null);
   // Priced fixtures this request stopped short of modelling. See VALUE_MODEL_CAP.
   const [trimmed, setTrimmed] = useState(0);
+  // True once this load has been going long enough to be worth explaining.
+  const [slow, setSlow] = useState(false);
 
   useEffect(() => {
     setLoading(true);
     setError(null);
+    setSlow(false);
+    // Cleared on unmount and on every re-query below, so a fast second load cannot
+    // inherit the first one's notice.
+    const slowTimer = setTimeout(() => setSlow(true), 8000);
     api.valueBoard(boardParams(days, floor))
       .then((d) => {
         setRows(Array.isArray(d) ? d : []);
@@ -322,7 +328,8 @@ export default function ValueBoard() {
         setRows([]); setPreview(null); setTrimmed(0);
         setError(valueErrorMessage(e));
       })
-      .finally(() => setLoading(false));
+      .finally(() => { clearTimeout(slowTimer); setLoading(false); });
+    return () => clearTimeout(slowTimer);
   }, [days, floor]);
 
   // Rows with no status are pre-split servers still in flight during a deploy; treat
@@ -370,8 +377,22 @@ export default function ValueBoard() {
       </div>
 
       {loading ? (
-        <div className="px-4 py-12 text-center text-muted-foreground animate-pulse font-mono-data text-sm">
-          Checking your prices against the model…
+        // A SPINNER THAT SAYS NOTHING FOR A MINUTE IS A BROKEN PAGE, whatever it is
+        // actually doing. This board builds a model per priced fixture and the whole-
+        // window load genuinely takes the best part of a minute on the free tier, so
+        // after eight seconds it stops implying it is nearly done and says what is
+        // happening — and names the control that makes it fast, which is the day picker
+        // above: a day is filtered before any model is built.
+        <div className="px-4 py-12 text-center text-muted-foreground font-mono-data text-sm">
+          <p className="animate-pulse">Checking your prices against the model…</p>
+          {slow && (
+            <p data-testid="value-slow"
+               className="mt-3 text-xs max-w-md mx-auto leading-relaxed font-sans">
+              Every game you have a price for gets its own model, so the whole window can
+              take up to a minute. Picking a single day above is much faster — and comes
+              back complete rather than capped.
+            </p>
+          )}
         </div>
       ) : error ? (
         // THE REQUEST FAILED, AND THAT IS A DIFFERENT SCREEN FROM AN EMPTY ONE. Three

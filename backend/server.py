@@ -8845,11 +8845,17 @@ VALUE_STATUS_ORDER = ["ok", "below_floor", "no_market", "outside_window", "kicke
 #: over the same shape of work took 96.8 seconds. Seven days is more than twice that, on
 #: a tenth of a CPU, which the gateway answers with a 502.
 #:
-#: THE ORDER THIS CAP KEEPS IS THE ONE `odds_docs` ALREADY CHOSE: newest price first. A
-#: fixture past the ceiling is not dropped — it comes back as `not_modelled`, which is the
-#: board's standing promise that a price never disappears without saying why. Raising it
-#: trades latency for depth; lowering it is the lever to pull if 502s return.
-VALUE_MODEL_CAP = 160
+#: 160 WAS NOT A CAP, IT WAS THE WHOLE BOARD, and pairing it with a 45-second client
+#: timeout turned "slow" into "never". Measured against production on 19 December,
+#: /api/verified — the same per-fixture modelling — answered in 66.2s over one day, 92.4s
+#: over three and 95.0s over seven. The page's own first load is the seven-day one, and
+#: 160 models of it cannot finish inside any timeout a reader will sit through. The board
+#: reported "timed out" on every single load.
+#:
+#: SO THE CAP IS SIZED BY WHAT FITS, and the page asks for 40 rows anyway. 60 leaves room
+#: for the rows that are shaped but never make the shortlist, and lands inside the 120s
+#: the client now allows with the free tier's cold start to spare.
+VALUE_MODEL_CAP = 60
 
 # How many price documents the board reads, newest first, and how many dead ones it will
 # show before folding the rest into a count. purge_orphan_odds should keep the dead ones
@@ -9048,8 +9054,9 @@ VALUE_STATUS_NOTE = {
     "kicked_off": "Already kicked off — kept as a record of what you priced, not a bet.",
     "no_teams": "The teams on this fixture are missing from the database, so it cannot "
                 "be modelled yet. It should return after the next sync.",
-    "not_modelled": "Priced, but this request had already modelled its fill of fixtures. "
-                    "Narrow the window or the day above and it will be priced in full.",
+    "not_modelled": "Priced, but this board goes as far as the next "
+                    f"{VALUE_MODEL_CAP} kick-offs. Pick its day above and it is "
+                    "priced in full — one day is a fraction of the work.",
     # Replaced per row by _orphan_note — the two causes need opposite messages.
     "no_fixture": "No fixture matches this price any more.",
 }
@@ -9616,8 +9623,25 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
         return out
 
     rows = []
+    # SOONEST KICK-OFF FIRST, WHICH IS WHAT MAKES THE CAP DEFENSIBLE.
+    #
+    # `priced` arrives in the order the prices were FETCHED, newest first, which has
+    # nothing to do with when the games are played — a ladder pulled an hour ago for a
+    # fixture six days out sits ahead of tonight's. Capped in that order the board keeps an
+    # arbitrary 60 of the 172 priced games and silently omits games kicking off in two
+    # hours, which is the one thing a reader cannot afford it to do.
+    #
+    # Ordered by kick-off, the cap means "the next 60 games you have a price for", which is
+    # a sentence the `not_modelled` note can honestly stand behind. A fixture with no
+    # document sorts last and costs nothing: it becomes a `no_fixture` row before the cap
+    # is ever reached.
+    def _kick(fid: str):
+        fx = fixtures.get(fid)
+        return str((fx or {}).get("date") or "9999")
+
     modelled = 0                    # models built this request; see VALUE_MODEL_CAP
-    for fid, doc in priced.items():
+    for fid in sorted(priced, key=_kick):
+        doc = priced[fid]
         row = {"fixture_id": fid,
                "priced_at": doc.get("updated_at"),      # None on rows entered before stamping
                # WHERE THE PRICE CAME FROM, carried so a caller can refuse to act on one the

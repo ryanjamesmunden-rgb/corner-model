@@ -4783,33 +4783,86 @@ def _refresh_screen_later(name: str) -> None:
         _refreshing.discard(name)
 
 
-async def _rebuild_screens() -> dict:
+#: True while a rebuild pass is running, so a second caller joins rather than stacks.
+#:
+#: The endpoint below takes no authentication — `get_current_user` never refuses, it
+#: returns the guest — so without this two visitors could each start a full pass over 67
+#: boards, each holding its own copy of every team document on a tenth of a CPU.
+_rebuilding_screens = False
+
+
+async def _rebuild_screens(names: Optional[List[str]] = None) -> dict:
     # ONE TEAM SCAN FOR THE WHOLE PASS, which is what makes 48 streak boards cost about
     # what 3 did. Without this each board repeats the same `find` over every team
     # document — the expensive half by far: all leagues, 5/5 overall, cached 10.1s
     # against 213.8s uncached for the identical 226 rows.
+    #
+    # `names` NARROWS THE PASS, and exists because the whole pass cannot finish inside a
+    # request. 67 boards do not fit in Render's 300-second gateway window: on 19 December
+    # the pass was cut at exactly 300.2s and `projections_3d`, `projections_7d` and
+    # `projections_14d` — registered that morning, never built — were still unbuilt after
+    # it, while the other 64 carried build times from earlier runs. A board that is never
+    # reached is a board that blocks its page forever, so a targeted pass is the only way
+    # to build a newly registered screen without waiting for the nightly job.
     #
     # The note on _teams_scope warns that sharing pins one copy in memory for the
     # duration instead of freeing it per board. True, and it is why this was left alone
     # while the instance was restarting under load. The peak is unchanged though: it is
     # ONE scan either way, and every uncached request already holds exactly that for as
     # long as it runs. This holds it longer, not more.
-    with _teams_scope():
-        out = {}
-        for name in SCREENS:
-            try:
-                await _build_screen(name)
-                out[name] = "ok"
-            except Exception as exc:                          # noqa: BLE001
-                logger.exception("screen build failed: %s", name)
-                out[name] = f"error: {exc}"
+    global _rebuilding_screens
+    wanted = [n for n in SCREENS if names is None or n in set(names)]
+    _rebuilding_screens = True
+    try:
+        with _teams_scope():
+            out = {}
+            for name in wanted:
+                try:
+                    await _build_screen(name)
+                    out[name] = "ok"
+                except Exception as exc:                      # noqa: BLE001
+                    logger.exception("screen build failed: %s", name)
+                    out[name] = f"error: {exc}"
+    finally:
+        _rebuilding_screens = False
     logger.info("screens rebuilt: %s", out)
     return {"rebuilt": out, "at": datetime.now(timezone.utc).isoformat()}
 
 
 @api_router.post("/screens/rebuild")
-async def screens_rebuild(user: dict = Depends(get_current_user)):
-    return await _rebuild_screens()
+async def screens_rebuild(names: Optional[str] = None, background: bool = False,
+                          user: dict = Depends(get_current_user)):
+    """Rebuild the prebuilt boards. Every board by default, as the nightly job calls it.
+
+    `names` is a comma-separated subset, and `background` answers at once and builds off
+    the request path. Both exist for the same reason: THE WHOLE PASS DOES NOT FIT IN A
+    REQUEST. See _rebuild_screens — 67 boards were cut at 300.2s by the gateway and the
+    three newest were never reached, so the Projected page kept blocking on a screen that
+    could only ever be built by the nightly job.
+
+    AN UNKNOWN NAME IS AN ERROR, not a silent no-op. A typo would otherwise answer "ok"
+    with an empty list, which reads exactly like a successful rebuild.
+    """
+    wanted = None
+    if names:
+        wanted = [n.strip() for n in names.split(",") if n.strip()]
+        unknown = [n for n in wanted if n not in SCREENS]
+        if unknown:
+            raise HTTPException(status_code=400,
+                                detail=f"No such screen: {', '.join(sorted(unknown))}")
+    if not background:
+        return await _rebuild_screens(wanted)
+    # Already running: say so rather than stacking a second pass, which on a tenth of a
+    # CPU is how one slow board becomes an outage.
+    if _rebuilding_screens:
+        return {"scheduled": [], "busy": True,
+                "at": datetime.now(timezone.utc).isoformat()}
+    try:
+        asyncio.get_running_loop().create_task(_rebuild_screens(wanted))
+    except RuntimeError:                                      # no loop: nothing to do
+        raise HTTPException(status_code=503, detail="No event loop to build on")
+    return {"scheduled": wanted or list(SCREENS), "busy": False,
+            "at": datetime.now(timezone.utc).isoformat()}
 
 
 @api_router.get("/screens/status")

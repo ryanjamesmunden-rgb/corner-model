@@ -253,3 +253,63 @@ class TestShowMoreDoesNotBlankTheTable:
             src = (ROOT / "frontend" / "src" / rel).read_text()
             assert re.search(r"import \{[^}]*keepPreviousData[^}]*\} from "
                              r'"@tanstack/react-query"', src), rel
+
+class TestTheRebuildCanReachANewScreen:
+    """THE PASS DOES NOT FIT IN A REQUEST. POST /api/screens/rebuild walks all 67 boards
+    in one handler; on 19 December Render's gateway cut it at exactly 300.2s and the three
+    projection screens, registered that morning and never built, were still unbuilt after
+    it — while the other 64 carried build times from earlier runs. A board the pass never
+    reaches blocks its page until the nightly job happens to run."""
+
+    def _handler(self) -> str:
+        src = (ROOT / "backend" / "server.py").read_text()
+        start = src.index('@api_router.post("/screens/rebuild")')
+        rest = src[start + 10:]
+        return src[start:start + 10 + rest.index("@api_router.")]
+
+    def test_the_pass_can_be_narrowed(self):
+        assert "names" in inspect.signature(s._rebuild_screens).parameters
+
+    def test_narrowing_keeps_the_registry_order(self):
+        # Built by filtering SCREENS rather than iterating the caller's list, so a caller
+        # cannot reorder a pass whose cheapness depends on one shared team scan.
+        body = inspect.getsource(s._rebuild_screens)
+        assert "for n in SCREENS if names is None" in body
+
+    def test_the_whole_pass_is_still_the_default(self):
+        # The nightly job calls it with no arguments. If that ever stopped meaning
+        # "everything", boards would go stale with nothing to say so.
+        assert inspect.signature(s._rebuild_screens).parameters["names"].default is None
+
+    def test_an_unknown_name_is_rejected(self):
+        # Not a silent no-op: a typo would answer "ok" with an empty list, which reads
+        # exactly like a rebuild that worked.
+        h = self._handler()
+        assert "No such screen" in h
+        assert "status_code=400" in h
+
+    def test_background_answers_without_waiting(self):
+        h = self._handler()
+        assert "background" in h
+        assert "create_task(_rebuild_screens(" in h
+
+    def test_two_passes_cannot_stack(self):
+        # The endpoint takes no authentication — get_current_user returns the guest rather
+        # than refusing — so two visitors could otherwise each hold their own copy of
+        # every team document on a tenth of a CPU.
+        h = self._handler()
+        assert "_rebuilding_screens" in h
+        body = inspect.getsource(s._rebuild_screens)
+        assert "_rebuilding_screens = True" in body
+        assert "finally:" in body
+
+    def test_the_flag_is_cleared_even_when_a_board_raises(self):
+        # Set outside the loop and cleared in a finally: a build that dies must not leave
+        # the site believing a pass is forever in flight.
+        body = inspect.getsource(s._rebuild_screens)
+        assert body.index("_rebuilding_screens = True") < body.index("with _teams_scope()")
+        assert body.index("finally:") < body.index("_rebuilding_screens = False")
+
+    def test_the_scheduled_job_is_unchanged(self):
+        src = (ROOT / "backend" / "server.py").read_text()
+        assert "scheduler.add_job(_rebuild_screens, CronTrigger(" in src

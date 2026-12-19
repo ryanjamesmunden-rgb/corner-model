@@ -271,8 +271,16 @@ export const api = {
   //
   // `__wakeBudget: 1` keeps the retry that a genuine cold start needs and drops the three
   // that only deepen the hole. The number is per request, so nothing else changes.
+  //
+  // 120s, NOT 45. A 45-second timeout against a board that takes 90 is not a safeguard,
+  // it is a guarantee of failure, and that is what it became: measured against production
+  // on 19 December, the same per-fixture modelling answered in 66.2s over one day and
+  // 95.0s over seven, and the page's own first load is the seven-day one. Every single
+  // load reported "the board timed out" — the fix for the hang had replaced it with a
+  // board that could never answer at all. VALUE_MODEL_CAP is what brings the work inside
+  // this; the number here is the free tier's cold start on top of it.
   valueBoard: (params) =>
-    axios.get(`${API}/value-board`, { params, timeout: 45000, __wakeBudget: 1 })
+    axios.get(`${API}/value-board`, { params, timeout: 120000, __wakeBudget: 1 })
       .then(withPreview),
   // WHICH BOOKMAKER IS WORTH AN ACCOUNT, over every price currently on file.
   // Its own call rather than part of the board payload: the board is fetched on

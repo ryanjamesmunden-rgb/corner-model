@@ -567,7 +567,11 @@ def test_the_value_board_decides_the_window_before_it_builds_a_model():
     kind of thing a later edit undoes without any test noticing."""
     import inspect
     src = inspect.getsource(server.value_board)
-    body = src[src.index('for fid, doc in priced.items():'):]
+    # The loop is `for fid in sorted(priced, key=_kick)` since the cap was ordered by
+    # kick-off; it was `for fid, doc in priced.items()`. Anchored on the old text this
+    # test raised ValueError rather than failing with a reason, which is the worst of
+    # both — a green-looking suite until somebody reads the error.
+    body = src[src.index('for fid in sorted(priced'):]
     window = body.index('"status": "outside_window"')
     model = body.index("fixture_model_from(")
     assert window < model, \

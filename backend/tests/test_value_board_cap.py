@@ -136,8 +136,11 @@ class TestTheCountReachesTheBrowser:
     def test_zero_is_sent_rather_than_omitted(self):
         """"The board is complete" and "this backend does not count" are different
         answers, and the UI distinguishes them by whether the header parses as a number."""
+        # Scoped to the live path: the prebuilt board counts its own rows instead, and
+        # finding that line first said nothing about this one.
         body = _value_board_body()
-        line = next(l for l in body.splitlines() if "X-Value-Trimmed" in l)
+        live = body[body.index("# NEWEST FIRST"):]
+        line = next(l for l in live.splitlines() if "X-Value-Trimmed" in l)
         assert 'counts.get("not_modelled", 0)' in line
 
 class TestTheCapIsSizedByWhatFits:
@@ -211,3 +214,101 @@ class TestTheCapKeepsTheSoonestGames:
         q = (ROOT / "frontend" / "src" / "lib" / "valueQuery.js").read_text()
         assert "ALL_UPCOMING_DAYS = 30" in q
         assert "params.within_days = ALL_UPCOMING_DAYS" in q
+
+class TestTheFirstPaintIsPrebuilt:
+    """CAPPING THE WORK WAS NOT ENOUGH AND WAS NEVER GOING TO BE. Asked what the board
+    showed after a minute, the answer was "spinner, no message" — the honest state of a
+    request nobody will sit through, whether or not it eventually answers. A board worth
+    reading has to be there when the tab opens."""
+
+    def test_the_screen_is_registered(self):
+        # Unregistered, the builder is dead code and the cache read never finds anything:
+        # the board silently goes back to the live path and the spinner comes back.
+        assert "VALUE_SCREEN: _screen_value_board" in SRC
+
+    def test_the_preset_is_what_the_page_actually_sends(self):
+        # boardParams("all", "-100") -> within_days 30, min_ev -100. If the page's first
+        # paint and the prebuilt board ever disagree by one parameter, the cache is never
+        # hit and nothing says so — the board just goes quietly back to a spinner.
+        q = (ROOT / "frontend" / "src" / "lib" / "valueQuery.js").read_text()
+        all_days = int(re.search(r"ALL_UPCOMING_DAYS = (\d+)", q).group(1))
+        assert int(re.search(r"^VALUE_SCREEN_DAYS = (\d+)$", SRC, re.M).group(1)) == all_days
+        board = (ROOT / "frontend" / "src" / "components" / "ValueBoard.jsx").read_text()
+        floor = re.search(r'useState\("(-?\d+)"\)', board[board.index("const [floor"):]).group(1)
+        assert float(re.search(r"^VALUE_SCREEN_FLOOR = (-?[\d.]+)$", SRC, re.M).group(1)) == float(floor)
+
+    def test_the_build_asks_for_the_preset(self):
+        build = SRC[SRC.index("async def _screen_value_board"):SRC.index("# The streak board's three venue tabs")]
+        for const in ("VALUE_SCREEN_DAYS", "VALUE_SCREEN_FLOOR", "VALUE_SCREEN_ROWS"):
+            assert const in build, const
+        # user={} stands in for a member; the gate is still require_member on the endpoint.
+        assert "user={}" in build
+
+    def test_only_an_exact_match_is_served(self):
+        """EVERY ONE OF THESE CHANGES THE ANSWER, not the presentation. `day` and
+        `league_id` drop fixtures before they are modelled, `min_ev` decides which rung
+        becomes a row's `best`, and explain/ladder return a different shape entirely.
+        A near-match would hand back a plausible board for a question nobody asked."""
+        body = _value_board_body()
+        gate = body[body.index("_exact = ("):body.index("if _cache_ok() and _exact")]
+        for guard in ("explain", "ladder", "day", "league_id",
+                      "within_days == VALUE_SCREEN_DAYS",
+                      "float(min_ev) == VALUE_SCREEN_FLOOR"):
+            assert guard in gate, guard
+
+    def test_the_cache_is_read_before_any_price_is_loaded(self):
+        body = _value_board_body()
+        assert body.index("_screen(VALUE_SCREEN)") < body.index("db.odds.find")
+
+    def test_the_gate_respects_cache_ok(self):
+        # The builder calls this very endpoint. Without _cache_ok the build would read the
+        # screen it is itself building.
+        body = _value_board_body()
+        assert "_cache_ok() and _exact" in body
+
+    def test_an_empty_board_is_not_served_from_cache(self):
+        # `if cached:` rather than `is not None`: an empty list falls through to the live
+        # path, so a board built during a quiet window cannot report "you have priced
+        # nothing" for a day that has since filled up.
+        body = _value_board_body()
+        assert "if cached:" in body
+
+    def test_limit_is_still_applied_to_the_cached_rows(self):
+        body = _value_board_body()
+        cached = body[body.index("if cached:"):body.index("# NEWEST FIRST")]
+        assert "cached[:max(1, min(limit, 100))]" in cached
+
+
+class TestACachedPriceSaysHowOldItIs:
+    """THE OBLIGATION PREBUILDING CREATES. Every other prebuilt board here is a record of
+    games already played, where hours of staleness change nothing. This one is a list of
+    LIVE PRICES, and an edge is a claim about a price — a board quietly showing this
+    morning's number as current is worse than a slow board, because it is wrong rather
+    than late."""
+
+    def test_the_build_time_is_sent(self):
+        body = _value_board_body()
+        assert "X-Value-Built-At" in body
+
+    def test_the_header_is_exposed_to_the_browser(self):
+        # A header a cross-origin reader cannot see is a header that does not exist.
+        expose = re.search(r"expose_headers=\[(.*?)\]", SRC, re.S).group(1)
+        assert "X-Value-Built-At" in expose
+
+    def test_it_is_only_sent_for_a_cached_board(self):
+        # A live build is current by definition, and stamping it would invite a reader to
+        # worry about an age that is always zero.
+        body = _value_board_body()
+        cached = body[body.index("if cached:"):body.index("# NEWEST FIRST")]
+        assert "X-Value-Built-At" in cached
+        assert "X-Value-Built-At" not in body[body.index("# NEWEST FIRST"):]
+
+    def test_the_client_reads_it(self):
+        api = (ROOT / "frontend" / "src" / "lib" / "api.js").read_text()
+        assert '"x-value-built-at"' in api
+        assert "body.builtAt" in api
+
+    def test_the_board_shows_it(self):
+        board = (ROOT / "frontend" / "src" / "components" / "ValueBoard.jsx").read_text()
+        assert 'data-testid="value-built-at"' in board
+        assert "priceAge(builtAt)" in board

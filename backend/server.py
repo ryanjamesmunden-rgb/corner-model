@@ -4299,6 +4299,28 @@ def _screen_projections_for(days: int):
     return build
 
 
+VALUE_SCREEN = "value_board"
+VALUE_SCREEN_DAYS = 30
+VALUE_SCREEN_FLOOR = -100.0
+VALUE_SCREEN_ROWS = 100
+
+
+async def _screen_value_board():
+    """The Value tab's first paint, built in advance. See VALUE_SCREEN.
+
+    `user={}` stands in for a member. The board is `require_member` and returns its rows
+    without going through `_preview`, so there is no per-tier trimming to preserve — the
+    gate is on the endpoint and this never bypasses it: a request still has to pass
+    require_member before anything here is read.
+
+    Built at VALUE_SCREEN_ROWS rather than the page's 40, because `limit` is applied on
+    the endpoint's last line and is not part of the computation, so one board answers
+    every limit the page asks for.
+    """
+    return await value_board(within_days=VALUE_SCREEN_DAYS, min_ev=VALUE_SCREEN_FLOOR,
+                             limit=VALUE_SCREEN_ROWS, user={})
+
+
 # The streak board's three venue tabs, each prebuilt.
 #
 # ONE SIDE WAS CACHED AND THE OTHER TWO WERE NOT, which is a worse arrangement than
@@ -4526,6 +4548,9 @@ SCREENS = {
     # seconds this replaces, and for why the four sorts are not four boards.
     **{_projection_screen_name(d): _screen_projections_for(d)
        for d in PROJECTION_PRESETS},
+    # THE VALUE TAB'S FIRST PAINT. The one board on the site that is the paid product, and
+    # the one that answered a spinner. See VALUE_SCREEN.
+    VALUE_SCREEN: _screen_value_board,
     # EVERY VENUE x PRESET x CACHED SUBJECT, which is 48 boards where it used to be 3.
     # See STREAK_PRESETS for the measurement that made three indefensible and for why
     # 48 costs one team scan rather than 48.
@@ -8857,6 +8882,22 @@ VALUE_STATUS_ORDER = ["ok", "below_floor", "no_market", "outside_window", "kicke
 #: the client now allows with the free tier's cold start to spare.
 VALUE_MODEL_CAP = 60
 
+#: THE BOARD THE PAGE OPENS ON, BUILT IN ADVANCE.
+#:
+#: Capping the work was not enough and was never going to be. Asked what the board showed
+#: after a minute, the answer was "spinner, no message" — which is the honest state of a
+#: request that takes longer than anybody will sit through, whether or not it eventually
+#: answers. A board worth reading has to be there when the tab opens.
+#:
+#: These are the exact parameters the Value tab sends on first paint: boardParams("all",
+#: "-100") -> within_days 30, min_ev -100, no day, no league. Nothing else is served from
+#: the cache, because everything else changes the ANSWER rather than the presentation:
+#: `day` and `league_id` drop fixtures before they are modelled, and `min_ev` decides
+#: which rung of a ladder becomes the row's `best`, so a board built at one floor cannot
+#: be re-read at another without the whole ladder. Those fall through to the live path,
+#: which the cap now bounds — and a single day is genuinely quick there, because the day
+#: filter runs before any model is built.
+
 # How many price documents the board reads, newest first, and how many dead ones it will
 # show before folding the rest into a count. purge_orphan_odds should keep the dead ones
 # at zero; this is what stops a flood of them burying the live rows if it ever doesn't.
@@ -9529,6 +9570,39 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
     `note` instead of disappearing. The board can still be empty — but only when you have
     genuinely entered nothing, which is a state the empty message can then state plainly.
     """
+    # THE FIRST PAINT IS SERVED FROM A PREBUILT BOARD. See VALUE_SCREEN.
+    #
+    # ONLY AN EXACT MATCH. Every parameter below changes the ANSWER rather than the
+    # presentation of it: `day` and `league_id` drop fixtures before they are modelled,
+    # `min_ev` decides which rung of a ladder becomes a row's `best`, and `explain` and
+    # `ladder` return a different shape entirely. Serving a near-match would hand back a
+    # plausible board for a question nobody asked, which is the one failure this endpoint
+    # was rewritten to make impossible.
+    #
+    # `limit` is the exception and is applied below: it is a slice of a finished list, so
+    # one board answers every limit up to the one it was built at.
+    _exact = (not explain and not ladder and not day
+              and (not league_id or league_id == "all")
+              and within_days == VALUE_SCREEN_DAYS
+              and float(min_ev) == VALUE_SCREEN_FLOOR)
+    if _cache_ok() and _exact:
+        cached = await _screen(VALUE_SCREEN)
+        if cached:
+            if response is not None:
+                # WHEN THESE PRICES WERE READ, because a board served from cache is the
+                # one screen here where age is not cosmetic: an edge is measured against a
+                # price, and a price from this morning is a different claim from a price
+                # from a minute ago. _data_version carries the odds clock, so a fetch
+                # marks this stale and _screen refreshes it behind the next reader.
+                doc = await db.screens.find_one({"_id": VALUE_SCREEN}, {"built_at": 1})
+                if doc and doc.get("built_at"):
+                    response.headers["X-Value-Built-At"] = str(doc["built_at"])
+                response.headers["X-Value-Ok"] = str(
+                    sum(1 for r in cached if r.get("status") == "ok"))
+                response.headers["X-Value-Trimmed"] = str(
+                    sum(1 for r in cached if r.get("status") == "not_modelled"))
+            return cached[:max(1, min(limit, 100))]
+
     # NEWEST FIRST, and this is not a nicety. Read in natural order the collection hands
     # back its oldest documents, which for a year were dead seed data — so the prices
     # typed in today sat past the cap and were never read. Sorting by when the price was
@@ -17940,7 +18014,7 @@ app.add_middleware(
     # browser cannot read is a header that does not exist. Without it the board would be
     # trimmed silently and look complete, which is the failure this whole endpoint is
     # written against. X-Value-Ok is deliberately NOT exposed — nothing reads it.
-    expose_headers=["X-Total-Rows", "X-Preview", "X-Value-Trimmed"],
+    expose_headers=["X-Total-Rows", "X-Preview", "X-Value-Trimmed", "X-Value-Built-At"],
 )
 
 

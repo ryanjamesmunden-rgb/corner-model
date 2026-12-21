@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { CalendarDays, Check, Loader2 } from "lucide-react";
 import { toast } from "sonner";
+import { copyOrDownload } from "@/lib/exportCopy";
 import { api } from "@/lib/api";
 import { telegramDay, dayHeading } from "@/lib/anglePost";
 import { boardParams, dayOf } from "@/lib/valueQuery";
@@ -36,17 +37,46 @@ export default function CopyDay({ when, floor, label = "",
   const copy = async () => {
     if (busy) return;
     setBusy(true);
-    try {
+    // Read after the copy, for the "nothing to post" message.
+    let rows = [];
+    let text = "";
+    // Thrown by `build` when nothing clears the floor, so nothing is copied or downloaded
+    // and the catch can say so instead of reporting a failure.
+    const nothing = new Error("no angle");
+    // BUILT AND COPIED IN ONE TAP. copyOrDownload asks for the clipboard before anything
+    // is awaited and fills it when the fetch lands, because iPhone Safari refuses a
+    // clipboard write that comes after a network wait. Same fix as ExportMenu; see
+    // lib/exportCopy.
+    const build = async () => {
       const d = await api.valueBoard(boardParams(when, floor, { ladder: true }));
-      const rows = (Array.isArray(d) ? d : []).filter((r) => !r.status || r.status === "ok");
+      rows = (Array.isArray(d) ? d : []).filter((r) => !r.status || r.status === "ok");
       // THE FLOOR, BUT NEVER BELOW ZERO. "Everything I've priced" is -100 and is a
       // sensible thing to look at; it is not a sensible thing to post. A card is a list
       // of bets, so the rungs on it have to be ones the model actually likes.
-      const text = telegramDay(rows, {
+      const card = telegramDay(rows, {
         site, heading: dayHeading(rows[0]?.date) || (label ? `📅 ${label}` : ""),
         minEv: Math.max(0, Number(floor)),
       });
-      if (!text) {
+      if (!card) throw nothing;
+      text = card;
+      return card;
+    };
+    try {
+      const { how } = await copyOrDownload(build, "corner-day.txt");
+      setDone(true);
+      setTimeout(() => setDone(false), 1800);
+      // The count is what tells you it worked without pasting it somewhere to look.
+      const games = text.split("\n\n").length - (text.startsWith("📅") ? 1 : 0);
+      const n = `${games} ${games === 1 ? "game" : "games"}`;
+      // SAID AS WHAT HAPPENED. If the browser would not give up the clipboard at all the
+      // card was saved as a file instead, and "copied" would send someone to paste nothing.
+      toast.success(how === "download"
+        ? `${n} saved as a file — the browser blocked the clipboard`
+        : `${n} copied`, {
+        description: "One angle per fixture, in kick-off order — paste into the channel.",
+      });
+    } catch (err) {
+      if (err === nothing) {
         // SAID, NOT SHRUGGED AT — the same rule CopyAngle follows. A button that quietly
         // does nothing is indistinguishable from one that is broken.
         toast.message(`No EV+ angle on ${label.toLowerCase() || "that day"}`, {
@@ -56,15 +86,6 @@ export default function CopyDay({ when, floor, label = "",
         });
         return;
       }
-      await navigator.clipboard.writeText(text);
-      setDone(true);
-      setTimeout(() => setDone(false), 1800);
-      // The count is what tells you it worked without pasting it somewhere to look.
-      const games = text.split("\n\n").length - (text.startsWith("📅") ? 1 : 0);
-      toast.success(`${games} ${games === 1 ? "game" : "games"} copied`, {
-        description: "One angle per fixture, in kick-off order — paste into the channel.",
-      });
-    } catch {
       toast.error("Couldn't build that card — try again, or copy the games one at a time");
     } finally {
       setBusy(false);

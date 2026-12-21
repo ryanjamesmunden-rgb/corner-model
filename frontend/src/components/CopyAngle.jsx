@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { Copy, Check, Loader2 } from "lucide-react";
 import { toast } from "sonner";
+import { copyOrDownload } from "@/lib/exportCopy";
 import { api } from "@/lib/api";
-import { telegramAngle } from "@/lib/anglePost";
+import { telegramAngle, POST_SIDES, teamFor, isUnder } from "@/lib/anglePost";
 
 // THE POST, READY TO PASTE, BESIDE THE ROW IT IS ABOUT.
 //
@@ -42,42 +43,61 @@ export default function CopyAngle({ row, site = "thecornermodel.com", className 
     e.stopPropagation();          // the row itself navigates to the fixture
     if (busy) return;
     setBusy(true);
-    try {
+    // Filled in by `build` once the fetch is back, read after the copy for the toasts.
+    let sides = [];
+    let pick = null;
+    // Thrown by `build` when no side has an angle, so nothing is copied or downloaded and
+    // the catch can say so instead of reporting a failure.
+    const nothing = new Error("no angle");
+    // BUILT AND COPIED IN ONE TAP. copyOrDownload asks for the clipboard before anything
+    // is awaited and fills it when the fetch lands, because iPhone Safari refuses a
+    // clipboard write that comes after a network wait. Same fix as ExportMenu; see
+    // lib/exportCopy.
+    const build = async () => {
       const d = await api.fixture(row.fixture_id);
       const markets = d?.model?.markets || [];
       // The row supplies the names, league and kick-off; the fetch supplies the ladder.
       const full = { ...row, ladder: markets };
-      const sides = ["home", "away"]
+      sides = POST_SIDES
         .map((group) => ({
           group,
-          team: group === "home" ? row.home_name : row.away_name,
+          team: `${teamFor(group, row.home_name, row.away_name)}${isUnder(group) ? " unders" : ""}`,
           text: telegramAngle(full, { group, site }),
         }))
         .filter((s) => s.text);
-
-      if (!sides.length) {
-        // SAID, NOT SHRUGGED AT. A button that does nothing is the bug this page has
-        // already had once; "there is no angle here" is a real answer.
-        toast.message("No EV+ corner angle on this game", {
-          description: "Nothing on either side clears the floor at 6+ or shorter.",
-        });
-        return;
-      }
-
       // ONE SIDE PER POST. A fixture where both teams clear the floor is two separate
       // arguments about two different corner distributions, and one post carrying five
       // picks is priced by the ledger at -4.4% over 112u against +13.0% for one or two.
-      const pick = sides.find((s) => s.group !== last) || sides[0];
-      await navigator.clipboard.writeText(pick.text);
+      // Tapping again moves on to the next side with an angle, round all four.
+      const from = sides.findIndex((s) => s.group === last);
+      pick = sides[(from + 1) % sides.length] || null;
+      if (!pick) throw nothing;
+      return pick.text;
+    };
+    try {
+      const { how } = await copyOrDownload(build, "corner-post.txt");
+
       setLast(pick.group);
       setDone(true);
       setTimeout(() => setDone(false), 1500);
 
-      const other = sides.find((s) => s.group !== pick.group);
-      toast.success(`${pick.team} copied — paste into the channel`, {
+      const other = sides.length > 1 ? sides[(sides.indexOf(pick) + 1) % sides.length] : null;
+      // SAID AS WHAT HAPPENED. If the browser would not give up the clipboard at all the
+      // post was saved as a file instead, and "copied" would send someone to paste nothing.
+      toast.success(how === "download"
+        ? `${pick.team} saved as a file — the browser blocked the clipboard`
+        : `${pick.team} copied — paste into the channel`, {
         description: other ? `${other.team} also has an angle — tap again for it.` : undefined,
       });
-    } catch {
+    } catch (err) {
+      if (err === nothing) {
+        // SAID, NOT SHRUGGED AT. A button that does nothing is the bug this page has
+        // already had once; "there is no angle here" is a real answer.
+        toast.message("No EV+ corner angle on this game", {
+          description: "No over up to 6+ and no under on either side clears the floor.",
+        });
+        return;
+      }
       // Not silent: the clipboard is refused outright in some app webviews, and a button
       // that looks like it worked is worse than one that admits it did not.
       toast.error("Couldn't build that post — try the fixture page");

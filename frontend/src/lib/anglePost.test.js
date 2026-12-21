@@ -394,3 +394,53 @@ describe("dayHeading", () => {
     expect(dayHeading(undefined)).toBe("");
   });
 });
+
+// --- unders --------------------------------------------------------------------------
+//
+// Added on 22 December, when every EV+ line on the board was an under and Copy the day
+// had nothing to copy. The channel writes them "under 3 Felgueiras": fewer than three.
+
+const under = (group, line, book, prob) => ({
+  key: `${group}_under_${line}`, group: `${group}_under`, line,
+  book_odds: book, prob, fair_odds: Number((100 / prob).toFixed(2)), quotes: [],
+});
+
+describe("unders on the copy post", () => {
+  it("writes an under in the channel's wording, line rounded up", () => {
+    const [r] = angleRungs(dayRow({ ladder: [under("away", 2.5, 4.21, 31)] }),
+                           { group: "away_under" });
+    expect(rungLines(r)[0]).toBe("🚩 under 3 Sheff Wed [4.21]");
+  });
+
+  it("puts the shortest price first, which is the HIGHEST under line", () => {
+    const rs = angleRungs(dayRow({ ladder: [under("away", 2.5, 4.21, 31),
+                                            under("away", 4.5, 1.65, 66)] }),
+                          { group: "away_under" });
+    expect(rs.map((r) => r.line)).toEqual([4.5, 2.5]);
+  });
+
+  it("is not cut off by the 6+ cap that applies to overs", () => {
+    const rs = angleRungs(dayRow({ ladder: [under("home", 7.5, 1.95, 57)] }),
+                          { group: "home_under", maxPlus: ANGLE_MAX_PLUS });
+    expect(rs).toHaveLength(1);
+  });
+
+  it("fills a day where the only value is on unders", () => {
+    const text = telegramDay([dayRow({ ladder: [under("away", 3.5, 2.37, 49)] })],
+                             { site: "x.com" });
+    expect(text).toContain("🚩 under 4 Sheff Wed [2.37]");
+  });
+
+  it("still takes one side per game, the better one", () => {
+    const text = telegramDay([dayRow({ ladder: [rung("home", 6, 1.90, 65),
+                                                under("away", 3.5, 2.37, 49)] })],
+                             { site: "x.com" });
+    expect(text).toContain("6+ Barnsley");
+    expect(text).not.toContain("under 4");
+  });
+
+  it("names the team for an under group", () => {
+    expect(teamFor("home_under", "Leganes", "Burgos")).toBe("Leganes");
+    expect(teamFor("away_under", "Leganes", "Burgos")).toBe("Burgos");
+  });
+});

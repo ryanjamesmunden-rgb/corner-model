@@ -444,3 +444,37 @@ describe("unders on the copy post", () => {
     expect(teamFor("away_under", "Leganes", "Burgos")).toBe("Burgos");
   });
 });
+
+// --- match totals ----------------------------------------------------------------------
+
+const total = (line, book, prob, dir = "over") => ({
+  key: `total_${dir}_${line}`, group: dir === "under" ? "total_under" : "total", line,
+  book_odds: book, prob, fair_odds: Number((100 / prob).toFixed(2)), quotes: [],
+});
+
+describe("match totals on the copy post", () => {
+  it("writes an over as \"11+ Match total\", past the 6+ team cap", () => {
+    const [r] = angleRungs(dayRow({ ladder: [total(10.5, 1.67, 81)] }),
+                           { group: "total", maxPlus: ANGLE_MAX_PLUS });
+    expect(rungLines(r)[0]).toBe("🚩 11+ Match total [1.67]");
+  });
+
+  it("writes an under as \"under 10 Match total\"", () => {
+    const [r] = angleRungs(dayRow({ ladder: [total(9.5, 2.0, 67, "under")] }),
+                           { group: "total_under" });
+    expect(rungLines(r)[0]).toBe("🚩 under 10 Match total [2.00]");
+  });
+
+  it("fills a day where the only value is on the match total", () => {
+    const text = telegramDay([dayRow({ ladder: [total(10.5, 1.67, 81)] })], { site: "x.com" });
+    expect(text).toContain("🚩 11+ Match total [1.67]");
+  });
+
+  it("still posts one ladder per game, the one with the best edge", () => {
+    const text = telegramDay([dayRow({ ladder: [total(10.5, 1.67, 81),      // +35.3%
+                                                rung("home", 6, 1.90, 65)] })], // +23.5%
+                             { site: "x.com" });
+    expect(text).toContain("11+ Match total");
+    expect(text).not.toContain("6+ Barnsley");
+  });
+});

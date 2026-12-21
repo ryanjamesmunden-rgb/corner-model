@@ -81,7 +81,7 @@ export default function CopyDay({ when, floor, label = "",
         // does nothing is indistinguishable from one that is broken.
         toast.message(`No EV+ angle on ${label.toLowerCase() || "that day"}`, {
           description: rows.length
-            ? `${rows.length} ${rows.length === 1 ? "game is" : "games are"} priced, but no over up to 6+ and no under clears the floor.`
+            ? `${rows.length} ${rows.length === 1 ? "game is" : "games are"} priced, but no team line, under or match total clears the floor.`
             : "Nothing priced for that day yet.",
         });
         return;

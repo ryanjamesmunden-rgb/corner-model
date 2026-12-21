@@ -500,13 +500,29 @@ class TestTheStrongestBetIsNamed:
     def test_it_is_the_sites_top_row_not_the_biggest_ev(self):
         """ON EVERY LADDER THE LONGEST PRICE SHOWS THE BIGGEST EV, so "strongest" and
         "highest EV" name different bets and the reader asking for one must not be handed
-        the other."""
-        solid = _board_row("solid", "2026-12-19T15:00:00+00:00", ev=10.0, price=1.80, margin=30.0)
-        longshot = _board_row("long", "2026-12-19T15:00:00+00:00", ev=90.0, price=6.00, margin=6.0)
-        st = assistant.shape_value_board([solid, longshot])["strongest"]
+        the other.
+
+        THE LONGER PRICE HERE IS 2.50, NOT 6.00, and that is the ceiling rather than a
+        softer test. This filters with `daily_card.qualifies`, whose MAX_ODDS is 2.50
+        since the card of 19 December was graded — nothing at 5.00 or longer landed, 0
+        from 12 — so a 6.00 row no longer reaches the board at all and the pair could not
+        coexist to be confused. The distinction still bites inside the band: margin is
+        ev / price, so 2.50 at +25% (10.0pp) shows the bigger EV while 1.80 at +20%
+        (11.1pp) is the stronger bet.
+        """
+        solid = _board_row("solid", "2026-12-19T15:00:00+00:00", ev=20.0, price=1.80, margin=11.1)
+        longer = _board_row("long", "2026-12-19T15:00:00+00:00", ev=25.0, price=2.50, margin=10.0)
+        st = assistant.shape_value_board([solid, longer])["strongest"]
         assert st["price"] == 1.8
         assert st["also_highest_ev"] is False
-        assert "6.0" in st["highest_ev_instead"]
+        assert "2.5" in st["highest_ev_instead"]
+
+    def test_a_longshot_never_reaches_the_assistant_at_all_now(self):
+        """The rung that once led this board cannot be shaped, let alone named. Hibernian
+        8+ at 9.00 showed +129.6%; the ceiling refuses it before any ranking happens."""
+        longshot = _board_row("long", "2026-12-19T15:00:00+00:00", ev=129.6,
+                              price=9.00, margin=6.0)
+        assert assistant.shape_value_board([longshot])["picks"] == []
 
     def test_it_says_so_when_they_are_the_same_bet(self):
         one = _board_row("a", "2026-12-19T15:00:00+00:00", ev=20.0)

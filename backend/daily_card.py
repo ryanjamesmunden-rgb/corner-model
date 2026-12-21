@@ -59,9 +59,36 @@ MIN_EV = 5.0
 #: that 10.00 too, and the EV column then reads as though the longest rung were the best
 #: bet on the page. Today's board had Hibernian 8+ at 9.00 showing +129.6%.
 #:
-#: 7.00 rather than posting_rungs' 4.00 because the specified example ran to 6.90
-#: (Famalicao 6+), so this excludes nothing that was actually being posted by hand.
-MAX_ODDS = 7.00
+#: 2.50 BECAUSE THE CARD WAS SETTLED AND THE LONG RUNGS ARE WHERE THE LOSSES ARE. This
+#: was 7.00 on the reasoning that the specified example ran to 6.90 (Famalicao 6+), "so
+#: this excludes nothing that was actually being posted by hand". That reasoning had no
+#: results behind it. The card of 19 December then became the first one graded in full —
+#: 28 fixtures, 56 rungs, every corner count checked — and it says the opposite:
+#:
+#:     price band    landed      1u flat ROI
+#:     1.60-1.99      8/12         +13.8%
+#:     2.00-2.49      9/14         +41.4%
+#:     2.50-3.49      2/11         -53.4%
+#:     3.50-4.99      2/7          +14.6%
+#:     5.00+          0/12        -100.0%
+#:
+#: Nothing at 5.00 or longer landed at all. Flat-staking all 56 lost 9.40u (-16.8%);
+#: cutting at 2.50 left 26 rungs that won 17 and made 7.45u (+28.7%).
+#:
+#: THE CEILING IS ALSO THE PROBABILITY FLOOR, which is why it is one rule and not two.
+#: Every rung on that card priced at or under 2.50 was already above 55% on the model's
+#: own number — the same 26 rungs either way — because the long prices ARE the low
+#: probabilities. A floor on `prob` would add a second rule that selects nothing new.
+#:
+#: WHAT THIS NUMBER IS AND IS NOT. 2.50 is where the evidence says the losses start, not
+#: a tuned optimum: 2.20 (+20.5%), 2.50 (+28.7%) and 3.00 (+20.6%) are one day apart on
+#: 26 bets and well inside noise. What survives across the sample is the shape — the two
+#: short bands profitable, 2.50-3.49 badly negative, 5.00+ a total loss — so the ceiling
+#: sits at the top of the last band that made money and is not worth moving by 0.10.
+#:
+#: It does cut rungs that were being posted by hand, Famalicao 6+ at 6.90 among them.
+#: That is the change, and the 56 graded rungs are the reason for it.
+MAX_ODDS = 2.50
 
 #: Ten GAMES, not ten bets.
 MAX_GAMES_PER_DAY = 10
@@ -297,6 +324,66 @@ def clock(iso: Optional[str]) -> str:
     return f"{(dt.hour % 12) or 12}:{dt.minute:02d}{'am' if dt.hour < 12 else 'pm'}"
 
 
+def plus_line(rung: dict) -> int:
+    """The line as the card PRINTS it: "over 4.5" is posted, and logged, as 5+.
+
+    ONE CONVERSION FOR THE POST AND THE LEDGER. This was inline in render_day, where it
+    was the only thing that knew a stored 4.5 is a printed 5. A ledger row built from
+    `line` directly would record the 4.5 while the channel read 5+, and the two would
+    disagree about which bet was sent — silently, and only visibly once something
+    settled. Both callers go through here so they cannot drift.
+    """
+    line = _num(rung.get("line"))
+    return int(line) + 1 if line is not None and line % 1 else int(line or 0)
+
+
+def pick_bodies(key: str, games: List[dict]) -> List[dict]:
+    """The day's rungs as ledger rows — the same bets, in the same order, render_day prints.
+
+    WHY THIS LIVES BESIDE THE RENDERER. The card is generated, pasted into the channel by
+    hand, and then has to be settled weeks later against what actually happened. Until now
+    the only record of what went out was the pasted message, so every monthly figure on
+    the site was typed in from a human tally: db.picks held the model's unattended
+    selections and nothing the channel had actually sent. A card that cannot be settled
+    produces claims that read as evidence while proving nothing, which is the failure this
+    whole module's docstring is about.
+
+    Built from the SAME `games` structure the post is rendered from, in the same pass, so
+    the ledger cannot hold a bet the card did not print or miss one it did. A separate
+    builder reading the board again would drift the moment the board moved.
+
+    PURE, AND IT DOES NOT MAP THE MARKET. Each row carries `market_key` as the board
+    stated it and leaves the mapping onto settlement's fields to value_pick_market, which
+    already does exactly that for frozen value picks and is already graded. Two mappings
+    of "5+" onto a stored line is how one of them ends up half a corner out.
+    """
+    out: List[dict] = []
+    for g in games:
+        for r in g.get("rungs") or []:
+            price = rung_price(r)
+            if price is None:
+                continue
+            out.append({
+                "day": key,
+                "fixture_id": g.get("fixture_id"),
+                "league_id": g.get("league_id") or "",
+                "home": g.get("home") or "",
+                "away": g.get("away") or "",
+                "kickoff": g.get("kickoff"),
+                "market_key": r.get("market_key") or r.get("key") or "",
+                "group": r.get("group"),
+                # The printed line, for the record to read the way the post read.
+                "plus": plus_line(r),
+                "subject": subject_of(r, g.get("home") or "", g.get("away") or ""),
+                "price": round(price, 2),
+                "ev": _num(r.get("ev")),
+                "prob": _num(r.get("prob")),
+                "fair_odds": _num(r.get("fair_odds")),
+                "margin": r.get("margin"),
+            })
+    return out
+
+
 def subject_of(rung: dict, home: str, away: str) -> str:
     """Who the rung is about, named as the card names it."""
     group = rung.get("group")
@@ -340,6 +427,10 @@ def select(rows: List[dict], max_games: int = MAX_GAMES_PER_DAY) -> List[Tuple[s
             "home": row.get("home_name") or row.get("home") or "?",
             "away": row.get("away_name") or row.get("away") or "?",
             "league": row.get("league_name") or row.get("league") or "",
+            # CARRIED FOR THE LEDGER, NOT FOR THE POST. Nothing printed uses it; the
+            # ledger cannot accept a pick without it, because settlement grades only the
+            # competitions the model syncs and checks this against MANAGED_LEAGUE_IDS.
+            "league_id": row.get("league_id") or "",
             "country": row.get("country") or "",
             "kickoff": ko,
             "rungs": rungs,
@@ -378,11 +469,10 @@ def render_day(key: str, games: List[dict],
         if g.get("fixture_id"):
             lines.append(f"{SITE}/fixture/{g['fixture_id']}")
         for r in g["rungs"]:
-            line = _num(r.get("line"))
             # Stored as "over 4.5" and posted as "5+", the off-by-one bot_cards.plus_line
             # exists to get right. Printing "4.5+" would put a different bet's name beside
-            # this bet's price.
-            plus = int(line) + 1 if line is not None and line % 1 else int(line or 0)
+            # this bet's price. Shared with pick_bodies so the post and the ledger agree.
+            plus = plus_line(r)
             price, ev = rung_price(r), _num(r.get("ev"))
             fair, prob = _num(r.get("fair_odds")), _num(r.get("prob"))
             mark = ""

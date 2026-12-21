@@ -3687,6 +3687,123 @@ async def add_pick(body: ManualPickBody, token: Optional[str] = None):
     return doc
 
 
+class CardPickRow(BaseModel):
+    """One rung of a posted card, exactly as daily_card.pick_bodies emits it."""
+    fixture_id: Optional[str] = None
+    league_id: str
+    home: str
+    away: str
+    kickoff: Optional[str] = None
+    market_key: str
+    plus: int
+    price: float
+    ev: Optional[float] = None
+    prob: Optional[float] = None
+    fair_odds: Optional[float] = None
+    margin: Optional[float] = None
+
+
+class CardPicksBody(BaseModel):
+    day: str                        # YYYY-MM-DD, the local day the card was posted for
+    picks: List[CardPickRow]
+    channel: str = "ev"             # which channel it went to, for splitting the record
+
+
+@api_router.post("/picks/card")
+async def log_card_picks(body: CardPicksBody, token: Optional[str] = None):
+    """Log a whole posted card to the ledger, so the channel's record settles itself.
+
+    WHY THIS EXISTS. /picks has taken a single manual pick since it was written, and the
+    ledger is still empty: `{"picks": 0, "settled": 0}`. Every figure published on /join
+    has therefore been typed in from a hand tally, and a day nobody tallies is a day of
+    results that no longer exist — the card of 18 December cannot be graded at all,
+    because the boards it came off were never snapshotted and nothing recorded what went
+    out. A card is twenty-odd rungs; logging them one call at a time is why it never
+    happened.
+
+    THE MAPPING IS value_pick_market's, NOT A NEW ONE. Each rung arrives with the
+    board's own `market_key` and is mapped onto settlement's fields by the same function
+    that freezes value picks. That is the function settlement already grades against, so
+    a card rung settles by exactly the path a frozen pick does — including the line
+    convention, where a team market is stored as "X+" and a total at the handle as typed.
+    Writing a second mapping here is how one of them ends up half a corner out.
+
+    IDEMPOTENT, because a card gets regenerated and re-posted. The natural key is the bet
+    itself — fixture, market, line, direction — so re-sending the same card updates
+    nothing and inserts nothing, and re-sending it after the board moved inserts only the
+    rungs that are new. Without this, every regeneration would double the day's stake.
+
+    TOKEN-GATED for the same reason /picks is: this writes the record the site publishes.
+    """
+    _check_tools_token(token)
+    try:
+        datetime.fromisoformat(body.day)
+    except Exception:
+        raise HTTPException(status_code=400, detail="day must be YYYY-MM-DD")
+
+    now = datetime.now(timezone.utc).isoformat()
+    inserted, skipped, rejected = 0, 0, []
+
+    for row in body.picks:
+        label = f"{row.plus}+ {row.market_key} ({row.home} v {row.away})"
+        if row.league_id not in MANAGED_LEAGUE_IDS:
+            rejected.append({"pick": label, "reason": f"unknown league '{row.league_id}'"})
+            continue
+        if row.price <= 1.0:
+            rejected.append({"pick": label, "reason": "price must be greater than 1.0"})
+            continue
+        # REFUSED RATHER THAN POSTED AND UNGRADEABLE. A both-teams or unparseable market
+        # has no settlement path, and a pick that can never settle is the one thing a
+        # ledger must not contain — it sits pending for ever and quietly shrinks the
+        # denominator every figure is computed against.
+        market = value_pick_market(row.market_key, row.home.strip(), row.away.strip())
+        if market is None:
+            rejected.append({"pick": label, "reason": f"market '{row.market_key}' cannot be settled"})
+            continue
+        # A rung the card would not print must not reach the ledger either: the record
+        # has to be the record of what was POSTED, and the ceiling is part of that.
+        if not (daily_card.MIN_ODDS <= row.price <= daily_card.MAX_ODDS):
+            rejected.append({"pick": label,
+                             "reason": f"price {row.price:.2f} outside the card's "
+                                       f"{daily_card.MIN_ODDS:.2f}-{daily_card.MAX_ODDS:.2f}"})
+            continue
+
+        key = (f"{row.fixture_id or ''}:{market['market']}:{market['line']}:"
+               f"{market['direction']}")
+        doc = {
+            "pick_id": str(uuid.uuid4()), "auto": False,
+            "league_id": row.league_id,
+            "league_name": COMPETITION_META[row.league_id]["name"],
+            "date": body.day, "home": row.home.strip(), "away": row.away.strip(),
+            "line": market["line"], "market": market["market"],
+            "direction": market["direction"], "team": market["team"],
+            "venue": market["venue"], "subject": market["subject"],
+            "odds": round(row.price, 2),
+            "market_key": row.market_key, "plus": row.plus,
+            "ev": row.ev, "model_prob": row.prob, "fair_odds": row.fair_odds,
+            "margin": row.margin,
+            "signal": f"{body.channel}_card", "selected_by": "card",
+            "card_key": key, "card_day": body.day,
+            "status": settlement.PENDING,
+            "created_at": now,
+        }
+        if row.fixture_id:
+            doc["fixture_id"] = row.fixture_id
+        if row.kickoff:
+            doc["kickoff"] = row.kickoff
+        res = await db.picks.update_one(
+            {"card_key": key, "card_day": body.day},
+            {"$setOnInsert": doc}, upsert=True)
+        if res.upserted_id is not None:
+            inserted += 1
+        else:
+            skipped += 1
+
+    return {"day": body.day, "channel": body.channel, "received": len(body.picks),
+            "logged": inserted, "already_logged": skipped,
+            "rejected": len(rejected), "details": rejected[:50]}
+
+
 @api_router.delete("/picks/{pick_id}")
 async def delete_pick(pick_id: str, token: Optional[str] = None):
     """Remove a mis-typed pick. Token-gated for the same reason as adding one.
@@ -3702,9 +3819,27 @@ async def delete_pick(pick_id: str, token: Optional[str] = None):
 
 
 @api_router.get("/picks")
-async def get_picks(user: dict = Depends(get_current_user)):
+async def get_picks(user: dict = Depends(get_current_user),
+                    channel: Optional[str] = None, limit: int = 500):
+    """The curated board by default; a channel's card record when asked for one.
+
+    THE TWO RECORDS ARE NOT ONE RECORD, and merging them would misreport both. The picks
+    logged by hand are the ones actually sent to VIP — a dozen a week, chosen, and the
+    thing /join advertises. The EV card is twenty-odd angles a day, posted as angles
+    rather than tips, and explicitly "not necessarily good tips". Averaging the second
+    into the first would publish a blended ROI that describes neither product, and it
+    would do it silently, by volume: the card outnumbers the picks about twenty to one.
+
+    So /picks still answers exactly what it answered before card logging existed, and a
+    card record is a thing you ask for by name.
+    """
     # auto-tracked Daily 2 picks live on their own ledger (/ledger), not the curated board
-    picks = await db.picks.find({"auto": {"$ne": True}}, {"_id": 0}).to_list(500)
+    query: dict = {"auto": {"$ne": True}}
+    if channel:
+        query["signal"] = f"{channel}_card"
+    else:
+        query["selected_by"] = {"$ne": "card"}
+    picks = await db.picks.find(query, {"_id": 0}).to_list(max(1, min(limit, 5000)))
     picks.sort(key=lambda p: (p.get("date") or "", p.get("kickoff") or "", p.get("home") or p.get("team") or ""))
     for p in picks:
         p["profit"] = _pick_profit(p)

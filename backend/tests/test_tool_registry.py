@@ -168,7 +168,7 @@ class TestTheWorkflowDropdownAgreesToo:
         `measure` promises no API calls. Those are named here rather than excluded by a
         pattern, so a third one cannot appear by accident."""
         OWN_ENDPOINT = {"country_leagues", "league_probe", "corner_halves",
-                        "goal_scores", "corner_odds"}
+                        "goal_scores", "corner_odds", "goal_events"}
         unknown = [o for o in self._dropdown()
                    if o not in server.MEASURE_MODES and o not in OWN_ENDPOINT]
         assert not unknown, (

@@ -38,6 +38,9 @@ import { recordLine, reasonFor } from "./chaseSlate.js";
 // clip may say AND when each part of it is on screen, so the still at progress 1 and
 // the frames before it cannot disagree about either.
 import { reelAt } from "./resultsReel.js";
+// The same 80% the panel calls "hot", so a clip and the page it came from cannot
+// disagree about what cyan means.
+import { HOT_PCT } from "./suggestion.js";
 // Same arrangement for the forward-looking clip: tipsReel decides what the card may claim
 // AND when each beat is on screen, so the still at progress 1 and the frames before it
 // cannot disagree about either. See renderTipsReel at the foot of this file.
@@ -4904,4 +4907,494 @@ export const renderAngleLadder = (canvas, {
   ctx.font = `500 23px ${FONT_BODY}`;
   ctx.fillText("18+ · begambleaware.org · not advice · prices move", pad, H - 60);
   return true;
+};
+
+// ----------------------------- The suggestion panel -----------------------------
+// WHAT THE PANEL SAYS, AS A CLIP, in the two shapes everything else on this page uses:
+// 9:16 for a Telegram or Instagram story and 16:9 for X. A portrait file posted to X gets
+// pillarboxed into a letterbox the size of a stamp, which is why the toggle exists rather
+// than one shape serving both.
+//
+// ONE DRAWING FUNCTION OF `progress`, so the still PNG is the frame at 1 and the video is
+// the same code sampled 150 times. Two implementations would drift, and the thing that
+// drifts first is which numbers are on it.
+//
+// EVERY NUMBER THE ROW SHOWS. Book price, the model's fair price and probability, EV, the
+// weaker venue record and the margin. A clip that keeps the EV and drops the record is the
+// exact failure the record floor was added to stop, and a clip is acted on by people who
+// cannot see the page it came from — so it carries the evidence or it carries nothing.
+//
+// A LINE THE PANEL WOULD NOT SUGGEST IS DRAWN WITHOUT THE TICK AND IN GREY. The picker
+// lets a reader choose any priced rung; sharing one is allowed, implying the site endorsed
+// it is not.
+//: A RECORD GOOD ENOUGH TO COLOUR ON ITS OWN. Below the site's 80% "hot" band, which
+//: keeps cyan meaning what it already means on the boards, and above the 50% floor that
+//: only says a line lands more often than not. A rung the floors refuse on margin but
+//: which has come in 7 of 10 is still worth looking at, and grey said otherwise.
+const SHARE_GREEN_PCT = 70;
+
+/**
+ * The row's colour: cyan for a run or an 8-in-10 record, green for value or a 7-in-10,
+ * grey for the rest.
+ *
+ * GREY IS NOT "REFUSED", IT IS "NEITHER". The old rule painted everything grey the moment
+ * the floors declined a rung, so a line landing 9 of 10 that missed the margin test by a
+ * point looked identical to one landing 2 of 10 — and a reader cannot tell a near miss
+ * from a bad bet when both are the same colour.
+ *
+ * WHAT HAS NOT CHANGED, DELIBERATELY: a priced rung with a weak record stays grey however
+ * big its EV. The record floor exists because `Benfica 9+ @4.60` read +EV against a side
+ * conceding 9+ in 0 of 10 away, and a green badge on that is the exact mistake it was
+ * built to stop. Colour follows the record, not the edge.
+ */
+const suggestTone = (row) => {
+  const w = typeof row.weak === "number" ? row.weak : null;
+  if (row.tier === "streak" || (row.ok && row.tier === "hot")) return C.primary;
+  if (w !== null && w >= HOT_PCT) return C.primary;
+  if (row.ok || (w !== null && w >= SHARE_GREEN_PCT)) return C.solid;
+  return C.dim;
+};
+
+/** The row's own mark: a run wears the fire, an ordinary suggestion a tick, the rest a dash. */
+const suggestMark = (row) => (!row.ok ? "–" : row.tier === "streak" ? "🔥" : "✓");
+
+/** `9+ Barnsley [1.53] Sky Bet` — the claim, in the channel's own shorthand. */
+const suggestClaim = (row) => row.label || "";
+
+/**
+ * `Model 1.30 (77%) · needs 65% · lands 78% · +13pp` — the figures for the wide clip.
+ *
+ * NO PRICE HERE. The wide card draws the odds and the book itself, directly under the
+ * claim, so putting them in this line too printed `1.92` twice on the same card.
+ */
+const suggestFigures = (row) => {
+  const bits = [];
+  if (row.fair !== null) {
+    bits.push(`Model ${row.fair.toFixed(2)}${row.prob !== null ? ` (${row.prob.toFixed(0)}%)` : ""}`);
+  }
+  if (row.be !== null) bits.push(`needs ${row.be.toFixed(0)}%`);
+  if (row.weak !== null) bits.push(`lands ${row.weak.toFixed(0)}%`);
+  if (row.margin !== null) bits.push(`${row.margin >= 0 ? "+" : ""}${row.margin.toFixed(0)}pp`);
+  return bits.join("  ·  ");
+};
+
+/** The suggestion panel as a 1080x1920 story — still at `progress = 1`, animated below it. */
+export const renderSuggestionStory = (canvas, { thread = null, progress = 1,
+                                                site = "thecornermodel.com",
+                                                brand = "THE CORNER MODEL" } = {}) => {
+  if (!thread || !thread.rows?.length) return false;
+  const W = STORY_W;
+  const H = STORY_H;
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext("2d");
+  const pad = 72;
+  const inner = W - pad * 2;
+  const P = clamp01(progress);
+  const useFlags = flagsRender(ctx);
+
+  ctx.fillStyle = C.bg;
+  ctx.fillRect(0, 0, W, H);
+  const glow = ctx.createRadialGradient(W / 2, 300, 100, W / 2, 300, 900);
+  glow.addColorStop(0, `${C.primary}22`);
+  glow.addColorStop(1, `${C.primary}00`);
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, W, 900);
+  ctx.textBaseline = "middle";
+
+  // ---- brand band
+  ctx.fillStyle = C.text;
+  ctx.font = `700 40px ${FONT_HEAD}`;
+  ctx.letterSpacing = "2px";
+  brandLock(ctx, brand, pad, 96);
+  ctx.letterSpacing = "0px";
+  const when = [thread.day, thread.time].filter(Boolean).join("  ·  ");
+  if (when) {
+    ctx.textAlign = "right";
+    ctx.fillStyle = C.muted;
+    ctx.font = `600 28px ${FONT_BODY}`;
+    ctx.fillText(when, W - pad, 96);
+    ctx.textAlign = "left";
+  }
+
+  // ---- the fixture, biggest thing on the clip
+  faded(ctx, seg(P, 0, 0.15), () => {
+    ctx.fillStyle = C.text;
+    ctx.font = fitFont(ctx, thread.match, { size: 78, max: inner, weight: 700,
+                                            family: FONT_HEAD });
+    ctx.fillText(thread.match, pad, 206);
+    const mark = useFlags ? flagFor(thread.leagueId) : countryCodeFor(thread.leagueId);
+    const sub = [mark, thread.league].filter(Boolean).join("  ·  ");
+    if (sub) {
+      ctx.fillStyle = C.muted;
+      ctx.font = `500 32px ${FONT_BODY}`;
+      ctx.fillText(ellipsize(ctx, sub, inner), pad, 272);
+    }
+  });
+
+  // ---- the headline, which is also what fills the top of a three-row clip
+  //
+  // A 9:16 canvas is taller than three cards need, and the first attempt left 600px of
+  // empty space under them — the clip read as though it had failed to finish drawing.
+  // Centring the stack only moved half the gap to the top. So the space earns its keep:
+  // the clip's own lead row, named, which is the one line a reader skimming a Telegram
+  // post actually needs. `lead` is already computed and already refuses to name a rung
+  // the floors rejected, so a clip of three refused lines simply has no headline.
+  let bandTop = 352;
+  if (thread.lead) {
+    faded(ctx, seg(P, 0.08, 0.22), () => {
+      ctx.fillStyle = C.muted;
+      ctx.font = `600 26px ${FONT_BODY}`;
+      ctx.letterSpacing = "3px";
+      ctx.fillText("BEST ON THE BOARD", pad, 356);
+      ctx.letterSpacing = "0px";
+      const lead = thread.lead;
+      const line = [lead.group, lead.label].filter(Boolean).join("  ");
+      ctx.fillStyle = C.primary;
+      ctx.font = fitFont(ctx, line, { size: 56, max: inner, weight: 700, family: FONT_HEAD });
+      ctx.fillText(line, pad, 416);
+      const tail = [
+        lead.price !== null ? `@ ${lead.price.toFixed(2)}` : null,
+        lead.weak !== null ? `lands ${lead.weak.toFixed(0)}%` : null,
+        lead.margin !== null
+          ? `${lead.margin >= 0 ? "+" : ""}${lead.margin.toFixed(0)}pp clear` : null,
+      ].filter(Boolean).join("  ·  ");
+      if (tail) {
+        ctx.fillStyle = C.muted;
+        ctx.font = `500 30px ${FONT_BODY}`;
+        ctx.fillText(ellipsize(ctx, tail, inner), pad, 470);
+      }
+    });
+    bandTop = 540;
+  }
+
+  // ---- one card per row, drawn in one at a time
+  //
+  // The card height is what the content needs (the warning line sits at y+212); the stack
+  // takes a third of the leftover above and two thirds below, so it reads top-down rather
+  // than floating in the middle, and the slack lands where a phone puts its own UI.
+  const gap = 28;
+  const bandH = H - bandTop - 230;
+  const n = thread.rows.length;
+  const cardH = Math.min(296, Math.floor((bandH - gap * (n - 1)) / n));
+  const slack = Math.max(0, bandH - (cardH * n + gap * (n - 1)));
+  // A THIRD OF THE SLACK, BUT NEVER A DROP. Taking a third reads well with three cards,
+  // where the leftover is small. With ONE card — a fixture where only one group is
+  // priced, which is most of them — the leftover is over a thousand pixels, so a third
+  // of it pushed the single card into the middle of the canvas with a blank screen above
+  // and below it. Capped, the stack sits under the headline whatever the row count, and
+  // the slack collects at the bottom where the phone puts its own UI.
+  const top = bandTop + Math.min(Math.floor(slack / 3), 72);
+  thread.rows.forEach((row, i) => {
+    const y = top + i * (cardH + gap);
+    // Each row owns a window of the timeline, so they arrive in order rather than all at
+    // once — which is the whole reason the video is worth more than the still.
+    const a = seg(P, 0.18 + i * 0.16, 0.34 + i * 0.16);
+    faded(ctx, a, () => {
+      const accent = suggestTone(row);
+      ctx.fillStyle = C.card;
+      roundRect(ctx, pad, y, inner, cardH, 28);
+      ctx.fill();
+      ctx.strokeStyle = `${accent}55`;
+      ctx.lineWidth = 3;
+      roundRect(ctx, pad, y, inner, cardH, 28);
+      ctx.stroke();
+      // A bar down the left in the row's own colour, so the tier reads before any text.
+      ctx.fillStyle = accent;
+      roundRect(ctx, pad, y + 20, 8, cardH - 40, 4);
+      ctx.fill();
+
+      const x = pad + 44;
+      ctx.fillStyle = C.muted;
+      ctx.font = `600 26px ${FONT_BODY}`;
+      ctx.letterSpacing = "2px";
+      const head = (row.group || "").toUpperCase();
+      ctx.fillText(head, x, y + 44);
+      ctx.letterSpacing = "0px";
+      // The refusal belongs beside the group, not under the figures: it qualifies the
+      // whole row, and down there it collided with the LANDS sub-line.
+      if (!row.ok) {
+        const hw = ctx.measureText(head).width;
+        ctx.fillStyle = C.dim;
+        ctx.font = `500 22px ${FONT_BODY}`;
+        ctx.fillText("· not a suggestion", x + hw + 16, y + 44);
+      }
+
+      ctx.fillStyle = accent;
+      ctx.font = `600 40px ${FONT_DATA}`;
+      ctx.fillText(suggestMark(row), x, y + 108);
+
+      // THE EV IS MEASURED BEFORE THE CLAIM IS FITTED. A constant gutter guessed at the
+      // EV's width and `Over 13.5 [3.80] Betfair` ran straight into `+93%` — the two
+      // longest strings on the clip, which is exactly the row a reader would share.
+      const ev = row.ev === null ? null
+        : `${row.ev > 0 ? "+" : ""}${row.ev.toFixed(0)}%`;
+      ctx.font = `600 46px ${FONT_DATA}`;
+      const evW = ev ? ctx.measureText(ev).width : 0;
+      const claimX = x + 56;
+      const claimMax = Math.max(120, (W - pad - 32 - evW - 32) - claimX);
+
+      ctx.fillStyle = row.ok ? C.text : C.muted;
+      const claim = suggestClaim(row);
+      ctx.font = fitFont(ctx, claim, { size: 48, max: claimMax, weight: 600,
+                                       family: FONT_DATA });
+      ctx.fillText(ellipsize(ctx, claim, claimMax), claimX, y + 108);
+
+      // THE THREE NUMBERS, GIVEN ROOM. Odds, the model's fair price, and how often it has
+      // actually landed were a single 25px dot-separated line — every figure a reader
+      // needs to judge the bet, set in the smallest type on the card. Three labelled
+      // columns instead, so the comparison a reader is making (what you get against what
+      // it is worth) is the thing the eye lands on.
+      //
+      // LANDS CARRIES THE COLOUR, not odds and not fair: it is the only one of the three
+      // that can be wrong about this bet, and it is what the green rule keys off.
+      const w = typeof row.weak === "number" ? row.weak : null;
+      const cols = [
+        ["ODDS", row.price === null ? "—" : row.price.toFixed(2),
+          row.book || (row.typed ? "typed" : ""), C.text],
+        ["FAIR", row.fair === null ? "—" : row.fair.toFixed(2),
+          row.prob === null ? "" : `${row.prob.toFixed(0)}% model`, C.text],
+        ["LANDS", w === null ? "—" : `${w.toFixed(0)}%`,
+          row.be === null ? "" : `needs ${row.be.toFixed(0)}%`, accent],
+      ];
+      const colW = Math.floor((inner - 88) / 3);
+      cols.forEach(([label, value, sub, tone], ci) => {
+        const cx = x + ci * colW;
+        ctx.fillStyle = C.muted;
+        ctx.font = `600 21px ${FONT_BODY}`;
+        ctx.letterSpacing = "2px";
+        ctx.fillText(label, cx, y + 158);
+        ctx.letterSpacing = "0px";
+        ctx.fillStyle = tone;
+        ctx.font = `600 42px ${FONT_DATA}`;
+        ctx.fillText(ellipsize(ctx, value, colW - 16), cx, y + 202);
+        if (sub) {
+          ctx.fillStyle = C.muted;
+          ctx.font = `400 23px ${FONT_DATA}`;
+          ctx.fillText(ellipsize(ctx, sub, colW - 16), cx, y + 234);
+        }
+      });
+
+      if (ev) {
+        ctx.textAlign = "right";
+        ctx.fillStyle = accent;
+        ctx.font = `600 46px ${FONT_DATA}`;
+        ctx.fillText(ev, W - pad - 32, y + 108);
+        ctx.textAlign = "left";
+      }
+
+    });
+  });
+
+  // ---- THE GAMES BEHIND THE NUMBER, on a one-line clip
+  //
+  // "Lands in 70%" is a claim. The ten games it came from are the evidence, and a reader
+  // scrolling Telegram has no way to check the first. One priced group is the common
+  // case — most fixtures carry a ladder on one side only — and that clip had a thousand
+  // pixels of empty canvas under it, so the space pays for itself.
+  //
+  // ONLY ON A ONE-ROW CLIP. Three cards plus three ten-game strips does not fit, and a
+  // strip truncated to four games is a worse claim than the percentage alone.
+  const solo = thread.rows.length === 1 ? thread.rows[0] : null;
+  if (solo && solo.games && solo.games.length) {
+    const gs = solo.games;
+    const gy = top + cardH + 86;
+    {
+      faded(ctx, seg(P, 0.5, 0.68), () => {
+        ctx.fillStyle = C.muted;
+        ctx.font = `600 26px ${FONT_BODY}`;
+        ctx.letterSpacing = "3px";
+        ctx.fillText(`LAST ${gs.length} ${solo.group === "Match total" ? "" : "AT THIS VENUE"}`
+          .trim(), pad, gy);
+        ctx.letterSpacing = "0px";
+
+        // W/D/L FIRST, because it is the question a reader actually has: does this only
+        // land when they are chasing? Rows with no goals on record are left out of the
+        // split rather than counted as a draw.
+        const br = solo.byResult || {};
+        const bits = ["W", "D", "L"]
+          .filter((k) => (br[k]?.n || 0) > 0)
+          .map((k) => `${k} ${br[k].hit}/${br[k].n}`);
+        const hits = gs.filter((g) => g.hit).length;
+        const head = `Landed ${hits}/${gs.length}` + (bits.length ? `   ·   ${bits.join("  ·  ")}` : "");
+        ctx.fillStyle = C.text;
+        ctx.font = `600 34px ${FONT_DATA}`;
+        ctx.fillText(ellipsize(ctx, head, inner), pad, gy + 54);
+      });
+
+      // One line per game: tick, opponent, the corner count, the result. The count is
+      // there so a near miss reads as a near miss — a 7-of-10 made of three blowouts
+      // and seven one-short games is a different bet from one that is never close.
+      const rowH = 54;
+      gs.forEach((g, i) => {
+        const yy = gy + 104 + i * rowH;
+        if (yy > H - 210) return;
+        faded(ctx, seg(P, 0.56 + i * 0.03, 0.70 + i * 0.03), () => {
+          const tone = g.hit ? C.solid : C.dim;
+          ctx.fillStyle = tone;
+          ctx.font = `600 30px ${FONT_DATA}`;
+          ctx.fillText(g.hit ? "✓" : "·", pad + 6, yy);
+
+          ctx.fillStyle = g.hit ? C.text : C.muted;
+          ctx.font = `400 30px ${FONT_BODY}`;
+          const where = g.home ? "v" : "at";
+          ctx.fillText(ellipsize(ctx, `${where} ${g.opponent || "?"}`, inner - 300),
+            pad + 52, yy);
+
+          ctx.textAlign = "right";
+          ctx.fillStyle = tone;
+          ctx.font = `600 30px ${FONT_DATA}`;
+          ctx.fillText(g.v === null ? "—" : String(g.v), W - pad - 108, yy);
+          ctx.fillStyle = C.muted;
+          ctx.font = `400 28px ${FONT_DATA}`;
+          ctx.fillText(g.result || "", W - pad - 20, yy);
+          ctx.textAlign = "left";
+        });
+      });
+    }
+  }
+
+  // ---- the footer, and it is the honest one
+  faded(ctx, seg(P, 0.82, 0.95), () => {
+    ctx.fillStyle = C.muted;
+    ctx.font = `500 30px ${FONT_BODY}`;
+    ctx.fillText(site, pad, H - 132);
+    ctx.font = `400 26px ${FONT_BODY}`;
+    ctx.fillText("18+ · begambleaware.org · not advice · prices move", pad, H - 76);
+  });
+  return canvas;
+};
+
+/** The same panel at 1920x1080 for X, where a portrait clip gets pillarboxed. */
+export const renderSuggestionWide = (canvas, { thread = null, progress = 1,
+                                               site = "thecornermodel.com",
+                                               brand = "THE CORNER MODEL" } = {}) => {
+  if (!thread || !thread.rows?.length) return false;
+  const W = WIDE_W;
+  const H = WIDE_H;
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext("2d");
+  const M = 96;
+  const inner = W - M * 2;
+  const P = clamp01(progress);
+  const useFlags = flagsRender(ctx);
+
+  ctx.fillStyle = C.bg;
+  ctx.fillRect(0, 0, W, H);
+  const glow = ctx.createRadialGradient(W / 2, 140, 80, W / 2, 140, 900);
+  glow.addColorStop(0, `${C.primary}1E`);
+  glow.addColorStop(1, `${C.primary}00`);
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, W, 700);
+  ctx.textBaseline = "middle";
+
+  ctx.fillStyle = C.text;
+  ctx.font = `700 34px ${FONT_HEAD}`;
+  ctx.letterSpacing = "2px";
+  brandLock(ctx, brand, M, 82);
+  ctx.letterSpacing = "0px";
+  const when = [thread.day, thread.time].filter(Boolean).join("  ·  ");
+  if (when) {
+    ctx.textAlign = "right";
+    ctx.fillStyle = C.muted;
+    ctx.font = `600 26px ${FONT_BODY}`;
+    ctx.fillText(when, W - M, 82);
+    ctx.textAlign = "left";
+  }
+
+  faded(ctx, seg(P, 0, 0.15), () => {
+    ctx.fillStyle = C.text;
+    ctx.font = fitFont(ctx, thread.match, { size: 72, max: inner, weight: 700,
+                                            family: FONT_HEAD });
+    ctx.fillText(thread.match, M, 178);
+    const mark = useFlags ? flagFor(thread.leagueId) : countryCodeFor(thread.leagueId);
+    const sub = [mark, thread.league].filter(Boolean).join("  ·  ");
+    if (sub) {
+      ctx.fillStyle = C.muted;
+      ctx.font = `500 28px ${FONT_BODY}`;
+      ctx.fillText(ellipsize(ctx, sub, inner), M, 236);
+    }
+  });
+
+  // SIDE BY SIDE RATHER THAN STACKED. 16:9 has width and no height; three stacked cards
+  // leave the bottom third empty and shrink the type that carries the numbers.
+  const n = thread.rows.length;
+  const gap = 32;
+  const cw = Math.floor((inner - gap * (n - 1)) / n);
+  const top = 300;
+  const ch = Math.min(540, H - top - 150);
+  thread.rows.forEach((row, i) => {
+    const x = M + i * (cw + gap);
+    const a = seg(P, 0.18 + i * 0.16, 0.34 + i * 0.16);
+    faded(ctx, a, () => {
+      const accent = suggestTone(row);
+      ctx.fillStyle = C.card;
+      roundRect(ctx, x, top, cw, ch, 26);
+      ctx.fill();
+      ctx.strokeStyle = `${accent}55`;
+      ctx.lineWidth = 3;
+      roundRect(ctx, x, top, cw, ch, 26);
+      ctx.stroke();
+      ctx.fillStyle = accent;
+      roundRect(ctx, x + 20, top + 20, cw - 40, 8, 4);
+      ctx.fill();
+
+      const tx = x + 32;
+      const tw = cw - 64;
+      ctx.fillStyle = C.muted;
+      ctx.font = `600 23px ${FONT_BODY}`;
+      ctx.letterSpacing = "2px";
+      ctx.fillText(ellipsize(ctx, (row.group || "").toUpperCase(), tw), tx, top + 76);
+      ctx.letterSpacing = "0px";
+
+      ctx.fillStyle = accent;
+      ctx.font = `600 34px ${FONT_DATA}`;
+      ctx.fillText(suggestMark(row), tx, top + 142);
+
+      ctx.fillStyle = row.ok ? C.text : C.muted;
+      ctx.font = fitFont(ctx, row.label, { size: 52, max: tw - 60, weight: 600,
+                                           family: FONT_DATA });
+      ctx.fillText(row.label, tx + 48, top + 142);
+
+      if (row.price !== null) {
+        ctx.fillStyle = C.text;
+        ctx.font = `600 44px ${FONT_DATA}`;
+        ctx.fillText(`[${row.price.toFixed(2)}]`, tx, top + 216);
+        if (row.book || row.typed) {
+          ctx.fillStyle = row.book ? C.muted : C.dim;
+          ctx.font = `500 24px ${FONT_BODY}`;
+          ctx.fillText(ellipsize(ctx, row.book || "typed price", tw), tx, top + 262);
+        }
+      }
+      if (row.ev !== null) {
+        ctx.fillStyle = accent;
+        ctx.font = `600 40px ${FONT_DATA}`;
+        ctx.fillText(`${row.ev > 0 ? "+" : ""}${row.ev.toFixed(0)}%`, tx, top + 330);
+      }
+      // Wrapped rather than ellipsized: in a column this narrow the figures are the point
+      // and cutting them off mid-number is worse than a second line.
+      ctx.fillStyle = C.muted;
+      ctx.font = `400 23px ${FONT_DATA}`;
+      wrapText(ctx, suggestFigures(row).replace(/ {2}· {2}/g, " · "), tw)
+        .slice(0, 4)
+        .forEach((ln, k) => ctx.fillText(ln, tx, top + 394 + k * 32));
+      if (!row.ok) {
+        ctx.fillStyle = C.dim;
+        ctx.font = `500 22px ${FONT_BODY}`;
+        ctx.fillText("not a suggestion", tx, top + ch - 34);
+      }
+    });
+  });
+
+  faded(ctx, seg(P, 0.82, 0.95), () => {
+    ctx.fillStyle = C.muted;
+    ctx.font = `500 28px ${FONT_BODY}`;
+    ctx.fillText(site, M, H - 92);
+    ctx.textAlign = "right";
+    ctx.font = `400 24px ${FONT_BODY}`;
+    ctx.fillText("18+ · begambleaware.org · not advice · prices move", W - M, H - 92);
+    ctx.textAlign = "left";
+  });
+  return canvas;
 };

@@ -6,7 +6,10 @@ import { api, tierMeta } from "@/lib/api";
 import PreviewWall from "@/components/PreviewWall";
 import { withFlag } from "@/lib/countryFlag";
 import { kickoffLabel } from "@/lib/kickoff";
-import { priceFreshness } from "@/lib/priceAge";
+import { priceFreshness, priceAge } from "@/lib/priceAge";
+import {
+  showDrift, driftArrow, driftText, driftClass, driftState, driftMeaning,
+} from "@/lib/drift";
 import TierBadge from "@/components/TierBadge";
 import BookOdds from "@/components/BookOdds";
 import { formatOdds } from "@/lib/oddsFormat";
@@ -16,7 +19,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import CopyDay from "@/components/CopyDay";
 import { dayOptions, boardParams } from "@/lib/valueQuery";
 import { valueErrorMessage } from "@/lib/valueError";
-import { gameStateBadge, gameStateReasons, UNMEASURED_HINT } from "@/lib/gameState";
+import { gameStateBadge, gameStateReasons, UNMEASURED_HINT,
+         favouritismChip, oppCornersChip } from "@/lib/gameState";
 
 // Everywhere you have found an edge, on one screen.
 //
@@ -93,6 +97,18 @@ function Line({ m, muted = false }) {
           own" — and the second question is what decides whether an edge is believable.
           Falls back to plain text on rows stored before the feed kept every book. */}
       <BookOdds m={m} muted={muted} />
+      {/* WHICH WAY THIS PRICE HAS GONE since it was last fetched. `dense` is true here:
+          the board is a list of forty rows, so a price that was checked and held says
+          nothing and prints nothing, while a real move gets an arrow and the old number.
+          A market with NO earlier price prints nothing at all — see drift.js for why
+          that must not read as "unchanged". */}
+      {showDrift(m.drift, true) && (
+        <span data-testid="value-drift" data-direction={driftState(m.drift)}
+          title={`${driftMeaning(m.drift)} (${m.drift.pct > 0 ? "+" : ""}${m.drift.pct}%)`}
+          className={`ml-1 text-[10px] font-sans ${driftClass(m.drift)}`}>
+          {driftArrow(m.drift)} {driftText(m.drift)}
+        </span>
+      )}
       <span className="text-muted-foreground/60 text-[10px]"> (fair {formatOdds(m.fair_odds, prefs.oddsFormat)})</span>
       {/* THE EV LOSES ITS COLOUR ONCE IT STOPS MEANING WHAT IT SAYS. tierMeta paints
           anything over 5% as a strong edge, so a +240% misprice rendered in the same
@@ -123,6 +139,10 @@ function Row({ r, muted = false, open, setOpen, navigate }) {
   const named = r.home_name || r.away_name;
   const gsBadge = muted ? null : gameStateBadge(r);
   const gsReasons = muted ? [] : gameStateReasons(r);
+  // Hidden on a muted row for the same reason the badge is: a row the reader has
+  // already filtered past should not be competing for attention with chips.
+  const favChip = muted ? null : favouritismChip(r);
+  const oppChip = muted ? null : oppCornersChip(r);
   return (
     <div data-testid="value-row" data-status={r.status || "ok"}
       className={`px-3 py-2.5 sm:px-4 sm:py-3 hover:bg-white/5 transition-colors ${muted ? "opacity-70" : ""}`}>
@@ -155,6 +175,32 @@ function Row({ r, muted = false, open, setOpen, navigate }) {
                   className={`ml-1.5 align-middle rounded border px-1 py-px text-[9px] uppercase
                     tracking-wide font-sans ${gsBadge.cls}`}>
                   {gsBadge.label}
+                </span>
+              )}
+              {/* HOW BIG A FAVOURITE, AND HOW LEAKY THE OPPONENT. Asked for by a reader,
+                  and unlike the badge above these two ARE measured — the strength gap
+                  separated monotonically across 19,738 team-matches where the chase and
+                  park traits did not. The gap is shown signed the reader's way round:
+                  positive means THIS side is the better one. */}
+              {favChip && (
+                <span data-testid="value-favouritism" data-band={favChip.band}
+                  title={favChip.title}
+                  className={`ml-1.5 align-middle rounded border px-1 py-px text-[9px] uppercase
+                    tracking-wide font-sans ${favChip.cls}`}>
+                  {favChip.label}
+                  {typeof favChip.edge === "number" && favChip.band !== "even" && (
+                    <span className="ml-1 opacity-70 normal-case">
+                      {favChip.edge > 0 ? "+" : ""}{favChip.edge.toFixed(1)}
+                    </span>
+                  )}
+                </span>
+              )}
+              {oppChip && (
+                <span data-testid="value-opp-corners" data-rating={oppChip.rating}
+                  title={oppChip.title}
+                  className={`ml-1.5 align-middle rounded border px-1 py-px text-[9px] uppercase
+                    tracking-wide font-sans ${oppChip.cls}`}>
+                  {oppChip.label}
                 </span>
               )}
             </p>
@@ -254,21 +300,39 @@ export default function ValueBoard() {
   const [open, setOpen] = useState({});          // fixture_id -> alternatives shown
   // Which of the four things went wrong, or null. See valueError.js.
   const [error, setError] = useState(null);
+  // Priced fixtures this request stopped short of modelling. See VALUE_MODEL_CAP.
+  const [trimmed, setTrimmed] = useState(0);
+  // True once this load has been going long enough to be worth explaining.
+  const [slow, setSlow] = useState(false);
+  // When a cached board's prices were read, or null when it was built on the request.
+  const [builtAt, setBuiltAt] = useState(null);
 
   useEffect(() => {
     setLoading(true);
     setError(null);
+    setSlow(false);
+    // Cleared on unmount and on every re-query below, so a fast second load cannot
+    // inherit the first one's notice.
+    const slowTimer = setTimeout(() => setSlow(true), 8000);
     api.valueBoard(boardParams(days, floor))
       .then((d) => {
         setRows(Array.isArray(d) ? d : []);
         setPreview(d?.preview ? { total: d.total } : null);
+        // Read off the response header, so it is `undefined` on a backend that does not
+        // count rather than 0 — "complete" and "did not say" are different answers.
+        setTrimmed(Number.isFinite(d?.trimmed) ? d.trimmed : 0);
+        setBuiltAt(d?.builtAt || null);
       })
       // A FAILURE IS NOT AN EMPTY BOARD. This used to be `.catch(() => setRows([]))`,
       // which sent a 401, a 402, a gateway timeout and a genuinely empty board to the
       // same screen — the one that says "You haven't priced anything yet", which is a
       // statement about the reader's own data and was wrong in three of those four cases.
-      .catch((e) => { setRows([]); setPreview(null); setError(valueErrorMessage(e)); })
-      .finally(() => setLoading(false));
+      .catch((e) => {
+        setRows([]); setPreview(null); setTrimmed(0); setBuiltAt(null);
+        setError(valueErrorMessage(e));
+      })
+      .finally(() => { clearTimeout(slowTimer); setLoading(false); });
+    return () => clearTimeout(slowTimer);
   }, [days, floor]);
 
   // Rows with no status are pre-split servers still in flight during a deploy; treat
@@ -316,8 +380,22 @@ export default function ValueBoard() {
       </div>
 
       {loading ? (
-        <div className="px-4 py-12 text-center text-muted-foreground animate-pulse font-mono-data text-sm">
-          Checking your prices against the model…
+        // A SPINNER THAT SAYS NOTHING FOR A MINUTE IS A BROKEN PAGE, whatever it is
+        // actually doing. This board builds a model per priced fixture and the whole-
+        // window load genuinely takes the best part of a minute on the free tier, so
+        // after eight seconds it stops implying it is nearly done and says what is
+        // happening — and names the control that makes it fast, which is the day picker
+        // above: a day is filtered before any model is built.
+        <div className="px-4 py-12 text-center text-muted-foreground font-mono-data text-sm">
+          <p className="animate-pulse">Checking your prices against the model…</p>
+          {slow && (
+            <p data-testid="value-slow"
+               className="mt-3 text-xs max-w-md mx-auto leading-relaxed font-sans">
+              Every game you have a price for gets its own model, so the whole window can
+              take up to a minute. Picking a single day above is much faster — and comes
+              back complete rather than capped.
+            </p>
+          )}
         </div>
       ) : error ? (
         // THE REQUEST FAILED, AND THAT IS A DIFFERENT SCREEN FROM AN EMPTY ONE. Three
@@ -385,6 +463,48 @@ export default function ValueBoard() {
       )}
 
       {preview && <PreviewWall total={preview.total} shown={rows.length} noun="games" />}
+
+      {/* HOW OLD THESE PRICES ARE, shown only when the board came from the prebuilt
+          screen. Every other cached board on this site is a record of games already
+          played, where a few hours changes nothing; this one is a list of live prices,
+          and an edge is a claim about a price. A board quietly showing this morning's
+          number as current is worse than a slow board — it is wrong rather than late.
+          Absent on a live build, which is current by definition. */}
+      {builtAt && !error && !loading && priceAge(builtAt) && (
+        <div className="px-3 py-2 border-t border-border text-[11px] leading-relaxed"
+             data-testid="value-built-at">
+          <p className="flex items-start gap-2 text-muted-foreground">
+            <Info className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+            <span>
+              Prices read <span className="text-foreground">{priceAge(builtAt).label}</span>.
+              {priceAge(builtAt).ms >= 2 * 60 * 60e3
+                ? " Old enough that the books may have moved — check each one before you take it."
+                : " Each row also carries its own price's age."}
+            </span>
+          </p>
+        </div>
+      )}
+
+      {/* THE BOARD SAYING IT IS INCOMPLETE, which is the one thing a trimmed board must
+          never leave to inference. The ceiling exists so the request answers at all (see
+          VALUE_MODEL_CAP) — but a reader who cannot see it would read a short board as
+          "nothing else has an edge" when the truth is "nothing else was looked at". */}
+      {trimmed > 0 && !error && (
+        <div className="px-3 py-2.5 border-t border-border text-[11px] text-muted-foreground
+                        leading-relaxed" data-testid="value-trimmed">
+          <p className="flex items-start gap-2">
+            <Info className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+            <span>
+              <span className="text-foreground">
+                {trimmed} more priced {trimmed === 1 ? "game is" : "games are"} stored than
+                this view priced.
+              </span>{" "}
+              They are listed below with no edge against them. Pick a single day above and
+              the whole of it is modelled.
+            </span>
+          </p>
+        </div>
+      )}
 
       {/* THE SELECTION EFFECT, now acted on rather than only admitted to. This said "be
           most suspicious of the biggest number" and then sorted the biggest numbers to the

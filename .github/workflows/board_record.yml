@@ -1,0 +1,184 @@
+# What each board has actually done, printed where it can be read.
+#
+# WHY THIS EXISTS. The record is already computed — /results/boards settles all five
+# boards through the same grader the Results page uses, and /projections/record settles
+# the projection board on its own terms. Both are token-gated, so the only way to read
+# them has been to sign in to the site, and the one question they answer ("which of these
+# boards is worth posting from") is asked far more often than anybody opens that page.
+#
+# THE EXISTING ROUTE DOES NOT WORK AND THIS IS NOT A SECOND COPY OF IT. record_export.yml
+# fetches tools/history.csv, which calls history_export.gather — and gather computes
+# EVERY board plus a 5,000-team load plus the consistency walk-forward replay no matter
+# which `kind` was asked for. On the free instance that is over 180 seconds, so the
+# download times out at 26 weeks and at 8 weeks identically, because `weeks` does not
+# reduce the work. These endpoints read one collection each and do not.
+#
+# IT PRINTS DENOMINATORS, NEVER A BLENDED RATE. The boards fail in different weather and
+# two of them are not comparable with the rest at all: Combined is a SHORTLIST of three of
+# the others, so adding the denominators counts the same games twice, and Value Finder
+# only has a row where a price was stored, so a quiet week on the odds feed is a small
+# denominator that says nothing about the model. The endpoint carries those caveats per
+# board and this passes them straight through rather than summarising them away.
+#
+# IT REPORTS, IT NEVER GATES. A board with nothing frozen in range is a fact about
+# coverage, not a failure, and the job ends green either way.
+name: Board record
+
+on:
+  workflow_dispatch:
+    inputs:
+      weeks:
+        description: "How far back for the board records (blank = 26)"
+        required: false
+        default: ""
+      days:
+        description: "How far back for the projection record (blank = 90)"
+        required: false
+        default: ""
+      top:
+        description: "How many of the highest-projected settled games to list (blank = 25)"
+        required: false
+        default: ""
+
+concurrency:
+  group: corner-board-record
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # The free instance sleeps, and the first request pays the cold start. Paying it
+      # here means the two fetches below are not the ones that time out.
+      - name: Wake the backend
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+        run: curl -s -o /dev/null --max-time 90 "$BACKEND/api/health" || true
+
+      - name: Fetch and print
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+          TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
+          WEEKS: ${{ inputs.weeks }}
+          DAYS: ${{ inputs.days }}
+          TOP: ${{ inputs.top }}
+        run: |
+          set -u
+          get () {
+            local path="$1" dest="$2" c
+            c=$(curl -s -o "$dest" -w '%{http_code}' --max-time 280 \
+              "$BACKEND/api/${path}" || echo 000)
+            echo "HTTP $c  ->  $dest"
+            [ "$c" = "200" ] || { echo "::warning::$path returned $c"; cat "$dest" || true;
+                                  return 1; }
+          }
+
+          ok_boards=0; ok_proj=0
+          get "results/boards?weeks=${WEEKS:-26}&token=$TOOLS_TOKEN" boards.json && ok_boards=1
+          get "projections/record?days=${DAYS:-90}&token=$TOOLS_TOKEN" proj.json && ok_proj=1
+
+          python3 - "$ok_boards" "$ok_proj" "${TOP:-25}" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          ok_boards, ok_proj = sys.argv[1] == "1", sys.argv[2] == "1"
+          top_n = max(1, min(int(sys.argv[3] or 25), 200))
+
+          def num(v, suffix="", dp=1):
+              return "—" if v is None else f"{v:.{dp}f}{suffix}"
+
+          if ok_boards:
+              d = json.load(open("boards.json"))
+              print(f"## Board records — last {d.get('weeks')} weeks\n")
+              print("| Board | Settled | Won | Hit rate | Board said | Snapshots |")
+              print("|---|---|---|---|---|---|")
+              for b in d.get("boards") or []:
+                  print(f"| **{b.get('label')}** | {b.get('settled', 0)} | {b.get('won', 0)} "
+                        f"| {num(b.get('hit_rate'), '%')} | {num(b.get('mean_prob'), '%')} "
+                        f"| {b.get('snapshots', 0)} |")
+              print()
+              # The caveats are per board and belong beside the numbers, not in a footnote
+              # somewhere else that says the denominators are comparable.
+              for b in d.get("boards") or []:
+                  if b.get("blurb"):
+                      print(f"- **{b.get('label')}** — {b['blurb']}")
+              print()
+          else:
+              print("## Board records\n\nCould not be fetched — see the log above.\n")
+
+          if ok_proj:
+              p = json.load(open("proj.json"))
+              print("## Projection board\n")
+              print("A projection is a number about a game, not a bet, so there is no "
+                    "win or loss here: what is graded is which side of each line the "
+                    "number called, and how far out it was.\n")
+              print(f"{p.get('settled', 0)} settled of {p.get('games', 0)} over "
+                    f"{p.get('snapshots', 0)} snapshots · bias "
+                    f"{num(p.get('bias'), ' corners', 2)} · mean absolute error "
+                    f"{num(p.get('mean_abs_error'), '', 2)}\n")
+
+              print("### Where it is accurate, and where it is not\n")
+              print("| Band | Settled | Projected | Actual | Bias |")
+              print("|---|---|---|---|---|")
+              for b in p.get("bands") or []:
+                  print(f"| {b.get('band')} | {b.get('settled', 0)} "
+                        f"| {num(b.get('avg_projected'), '', 2)} "
+                        f"| {num(b.get('avg_actual'), '', 2)} "
+                        f"| {num(b.get('bias'), '', 2)} |")
+              print()
+
+              print("### By line — which side the number called, and whether it landed\n")
+              print("| Line | Settled | Overall | Over called | Over hit | "
+                    "Under called | Under hit |")
+              print("|---|---|---|---|---|---|---|")
+              for L in p.get("lines") or []:
+                  o, u = L.get("over") or {}, L.get("under") or {}
+                  print(f"| {L.get('line')} | {L.get('settled', 0)} "
+                        f"| {num(L.get('rate'), '%')} | {o.get('called', 0)} "
+                        f"| {num(o.get('rate'), '%')} | {u.get('called', 0)} "
+                        f"| {num(u.get('rate'), '%')} |")
+              print()
+
+              # THE ROWS, NOT A SAMPLE OF THEM. The endpoint carries the settled games so a
+              # reader can check any line of the summary against a match they remember, and
+              # the first version of this printed the whole payload truncated to 3,000
+              # characters — which cut the rows off entirely and left the summary
+              # unverifiable, the one thing they are there to prevent.
+              #
+              # SORTED BY WHAT THE MODEL SAID, NOT BY WHAT HAPPENED. Ranking these by actual
+              # corners would be picking the winners after the fact: the question is whether
+              # the games the board called busiest actually were.
+              rows = [r for r in (p.get("rows") or []) if r.get("actual") is not None]
+              rows.sort(key=lambda r: -(r.get("projected") or 0))
+              pick = rows[:top_n]
+              print(f"### The {len(pick)} highest-projected settled games\n")
+              if not pick:
+                  print("None settled in this range.\n")
+              else:
+                  print("| Kick-off | Fixture | Projected | Actual | Diff |")
+                  print("|---|---|---|---|---|")
+                  for r in pick:
+                      ko = str(r.get("kickoff") or "")[:16].replace("T", " ")
+                      print(f"| {ko} | {r.get('home')} v {r.get('away')} "
+                            f"| {num(r.get('projected'), '', 2)} | {r.get('actual')} "
+                            f"| {num(r.get('error'), '', 1)} |")
+                  print()
+                  # WHAT AN ACCA OFF THIS LIST WOULD HAVE DONE, at the lines these games are
+                  # actually bought at. Every leg must land, so the product of the hit rates
+                  # is the number that matters and a per-leg rate flatters it badly.
+                  acts = [r["actual"] for r in pick]
+                  print("| Line | Legs landing | Rate | All of them |")
+                  print("|---|---|---|---|")
+                  for line in (8.5, 9.5, 10.5, 11.5):
+                      hit = sum(1 for a in acts if a > line)
+                      rate = hit / len(acts)
+                      print(f"| over {line} | {hit}/{len(acts)} | {rate * 100:.1f}% "
+                            f"| {'yes' if hit == len(acts) else 'NO'} |")
+                  print()
+          else:
+              print("## Projection board\n\nCould not be fetched — see the log above.\n")
+          PY
+
+          exit 0

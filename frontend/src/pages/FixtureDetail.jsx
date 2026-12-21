@@ -5,7 +5,16 @@ import {
   ArrowLeft, TrendingUp, TrendingDown, ClipboardPaste, Flame, Shield, MapPin, Swords,
   Lock, History, BarChart3, Video, Search,
 } from "lucide-react";
+import FixtureSuggestion from "@/components/FixtureSuggestion";
+import { BackButton, BackPanel } from "@/components/BackBet";
 import StarButton from "@/components/StarButton";
+import TeamLink from "@/components/TeamLink";
+import LeagueLink from "@/components/LeagueLink";
+import FixturePlacements from "@/components/FixturePlacements";
+import FoldSection from "@/components/FoldSection";
+import ChartPair from "@/components/ChartPair";
+import AtThisLine from "@/components/AtThisLine";
+import { gamesAtLine, quoteAt } from "@/lib/atLine";
 import ShareButtons from "@/components/ShareButtons";
 import PostPick from "@/components/PostPick";
 import { fixtureStreakShare, mismatchShare } from "@/lib/shareText";
@@ -52,6 +61,9 @@ import { canWritePrices } from "@/lib/locked";
 import ProbabilityChart from "@/components/ProbabilityChart";
 import { api, tierMeta, confMeta } from "@/lib/api";
 import { isCrossLeague, transferNote } from "@/lib/cupRow";
+import {
+  showDrift, driftArrow, driftText, driftClass, driftState, driftMeaning,
+} from "@/lib/drift";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 
 // Bands, not a gradient: a rate either reads as reliable, playable, thin or unlikely.
@@ -208,6 +220,60 @@ export default function FixtureDetail() {
     { key: "away", label: `${fixture.away_name} Corners`, team: away_team, venue: false },
   ];
 
+  // THE SUGGESTION PANEL'S INPUTS, BUILT FROM THE SAME ARRAYS THE LADDERS COLOUR BY.
+  //
+  // Derived here rather than inside the panel so the two cannot disagree. Two things have
+  // to match the ladders exactly or the panel contradicts the evidence under it:
+  //
+  //   VENUE. A team's rungs are coloured by its games at THIS venue — `recent` filtered
+  //   on `home`, counting `won` for its own corners and `conceded` for the opponent's.
+  //
+  //   WINDOW. The ladders default to the last ten (clampWindow: `Math.min(10, max)`).
+  //   Benfica carry 19 home games in `recent`, so a panel reading all of them printed
+  //   "53% in 19 games" above a ladder showing ten — the same claim, two samples.
+  //
+  // BOTH ENDS, because one is not a matchup. See the note on `score`.
+  const PANEL_WINDOW = 10;
+  const atVenue = (team, atHome, field) =>
+    (team?.recent || []).filter((g) => g.home === atHome && g[field] != null)
+      .slice(0, PANEL_WINDOW).map((g) => g[field]);
+  const matchTotals = (team, atHome) =>
+    (team?.recent || []).filter((g) => g.home === atHome && g.total != null)
+      .slice(0, PANEL_WINDOW).map((g) => g.total);
+  // THE SAME GAMES AS `values`, KEPT WHOLE. `values` is a list of bare numbers, which is
+  // all a hit rate needs; a shared picture needs to say WHICH games, because "7 of 10" is
+  // a claim and "7 of 10, and here they are" is evidence. Built by the same filter and
+  // slice so the two stay in step — a strip that disagreed with the percentage printed
+  // above it would be worse than no strip.
+  const gamesAt = (team, atHome, field) =>
+    (team?.recent || []).filter((g) => g.home === atHome && g[field] != null)
+      .slice(0, PANEL_WINDOW)
+      .map((g) => ({ v: g[field], opponent: g.opponent, gf: g.gf, ga: g.ga,
+                     state: g.ft_state, date: g.date, home: g.home }));
+  const suggestionGroups = [
+    { key: "total", label: "Match total",
+      markets: model.markets.filter((m) => m.group === "total"),
+      // Both sides' games at the venue they are about to play, which is how the
+      // match-total table counts them. No opponent end: a total has only the one.
+      values: [...matchTotals(home_team, true), ...matchTotals(away_team, false)],
+      // THE RUN IS MEASURED ON EACH SIDE SEPARATELY. `values` above is two teams'
+      // games joined end to end, which is right for a hit rate and wrong for a streak:
+      // a run counted across the join is the home side's run wearing the fixture's
+      // name. Passed apart, the streak is the one BOTH sides are currently on.
+      sequences: [matchTotals(home_team, true), matchTotals(away_team, false)],
+      games: [...gamesAt(home_team, true, "total"), ...gamesAt(away_team, false, "total")] },
+    { key: "home", label: fixture.home_name,
+      markets: model.markets.filter((m) => m.group === "home"),
+      values: atVenue(home_team, true, "won"),
+      against: atVenue(away_team, false, "conceded"),
+      games: gamesAt(home_team, true, "won") },
+    { key: "away", label: fixture.away_name,
+      markets: model.markets.filter((m) => m.group === "away"),
+      values: atVenue(away_team, false, "won"),
+      against: atVenue(home_team, true, "conceded"),
+      games: gamesAt(away_team, false, "won") },
+  ];
+
   return (
     <div className="space-y-2.5 sm:space-y-4" data-testid="fixture-detail-page">
       <button onClick={() => navigate(-1)} data-testid="back-btn" className="flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition-colors duration-150">
@@ -222,15 +288,29 @@ export default function FixtureDetail() {
               be found. */}
           <div className="flex items-start gap-2">
             <StarButton fixtureId={fixture.fixture_id} size="lg" />
+            {/* THE NAMES ARE LINKS NOW. They were the most clicked-looking text on the
+                page and went nowhere; each one opens that side's own page, with its venue
+                splits and what it has coming up. Plain text when the fixture document
+                carries no team id, rather than a dead link. */}
             <h1 className="font-head text-2xl sm:text-3xl font-bold tracking-tight">
-              {fixture.home_name} <span className="text-muted-foreground font-normal">vs</span> {fixture.away_name}
+              <TeamLink teamId={fixture.home_team_id} name={fixture.home_name}
+                testId="fixture-home-link" />
+              {" "}<span className="text-muted-foreground font-normal">vs</span>{" "}
+              <TeamLink teamId={fixture.away_team_id} name={fixture.away_name}
+                testId="fixture-away-link" />
             </h1>
           </div>
           <p className="font-mono-data text-xs text-muted-foreground mt-1">
             {/* League and country beside the kick-off, because a reader landing from a post
                 needs to know WHICH Liga Profesional this is before anything else on the
                 page means much. */}
-            {data.league_name && <span className="text-foreground">{data.league_name} · </span>}
+            {data.league_name && (
+              <span className="text-foreground">
+                <LeagueLink leagueId={data.league_id || fixture.league_id}
+                  name={data.league_name} testId="fixture-league-link" />
+                {" · "}
+              </span>
+            )}
             {new Date(fixture.date).toLocaleString()}
             {fixture.round && fixture.round !== "Upcoming" && (
               <span data-testid="fixture-round" className="ml-2 text-primary/80">· {fixture.round}</span>
@@ -304,6 +384,20 @@ export default function FixtureDetail() {
         </div>
       </div>
 
+      {/* WHETHER THE GAME IS WORTH ANYTHING, BEFORE ANY SCROLLING. Directly under the
+          header because that is the question a reader arrives with, and answering it at
+          the bottom of three ladders is answering it after they have left. Blurred
+          boards have no prices to read, so it shows nothing rather than "No value". */}
+      {/* `league_name` sits at the TOP of the payload, not inside `fixture` — which has
+          league_id, the names and the date but not the league's own name. Passing
+          `fixture` alone gave every shared clip a subtitle reading "ENG" and nothing
+          else. */}
+      {/* WHAT THE BOARDS ALREADY KNOW, before anything this page works out for itself.
+          First on the page because it answers "is this game worth your time at all" in
+          one line, without the reader having to read a chart to find out. Renders
+          nothing on a fixture that is on no board, which is most of them. */}
+      <FixturePlacements fixtureId={fixture.fixture_id} />
+
       {/* THE CAVEAT SITS ABOVE THE NUMBERS, not in a footnote under them.
           Everything below this line — the splits, the traits, the corner ladders, the
           priced markets — is each side's DOMESTIC form, and on a cross-league tie the two
@@ -321,12 +415,6 @@ export default function FixtureDetail() {
         </div>
       )}
 
-      {/* AND THEN WHAT THEY HAVE ACTUALLY DONE IN IT. The caveat above says the form
-          below was earned elsewhere; this says what little was earned here. Directly
-          under the caveat because the two are one thought, and absent entirely when
-          neither side has a game on file. */}
-      <CompetitionForm data={data} />
-
       {/* The headline answer, drawn. This leads the page on purpose: it is the one thing a
           visitor who has never used the site can read, and everything below is the detail
           behind it rather than the other way round. */}
@@ -334,7 +422,14 @@ export default function FixtureDetail() {
           hold a ruler to a probability mass function and recover the percentages the
           columns below now withhold, which would make the lock decorative. What replaces
           it says so plainly rather than leaving a gap where the page's headline was. */}
-      {blurred ? (
+      {/* ONE SECTION, TWO ANSWERS. The forecast and the record were 425px and 572px in
+          two separate sections a thousand pixels apart, with the same tappable-bar
+          control and nothing saying which was which once you had scrolled between them.
+          They are two halves of one question, so they are now one question. */}
+      <FoldSection id="chance" title="How likely is it?"
+        summary="The model's own distribution, and what these two have actually done — side by side.">
+      <ChartPair
+        model={blurred ? (
         <div className="bg-card border border-border rounded-lg px-4 py-5 text-center"
           data-testid="chart-locked">
           <div className="flex items-center justify-center gap-2 text-muted-foreground">
@@ -350,26 +445,50 @@ export default function FixtureDetail() {
       ) : (
         <ProbabilityChart distribution={model.distribution} lambdas={model.lambdas}
           markets={model.markets} leagueId={fixture.league_id} kickoff={fixture.date}
-          homeName={fixture.home_name} awayName={fixture.away_name} />
+          homeName={fixture.home_name} awayName={fixture.away_name}
+          homeTeam={home_team} awayTeam={away_team} />
       )}
+        record={<RecordUnderForecast fixture={fixture} model={model} homeTeam={home_team}
+                           awayTeam={away_team} leagueName={data.league_name} />}
+      />
+      </FoldSection>
 
-      {/* THE RECORD, STRAIGHT AFTER THE FORECAST. "57% chance of 10+" and "they have done it
-          in 8 of their last 10" are the two halves of one question, and they were a page
-          apart. */}
-      <RecordUnderForecast fixture={fixture} model={model} homeTeam={home_team}
-                           awayTeam={away_team} leagueName={data.league_name} />
+      {/* AND THEN WHAT THEY HAVE ACTUALLY DONE IN IT. The caveat above says the form
+          on this page was earned elsewhere; this says what little was earned here.
+
+          THE FOLD IS GUARDED, NOT JUST ITS CONTENTS. CompetitionForm returns null on a
+          league game and on a cup tie with nothing on file, but a FoldSection cannot see
+          that its child rendered nothing -- so every domestic fixture was carrying an
+          "In this competition" header that opened onto an empty box. The predicate is the
+          component's own, called here as well, rather than a second copy of the rule. */}
+      {data.competition?.is_cup
+        && [data.home_team?.competition_form, data.away_team?.competition_form]
+             .some(hasCompForm) && (
+        <FoldSection id="competition-form" title="In this competition"
+          summary="What each side has actually done in the cup, as opposed to their league.">
+          <CompetitionForm data={data} />
+        </FoldSection>
+      )}
 
       {/* AND WHO THEY ARE PLAYING. "They have done it in 8 of their last 10" and "this
           opponent is the kind that lets it happen" are consecutive questions, so the
           matchup sits directly under the record rather than down with the per-team
           cards, where reading it meant scrolling between two of them. */}
-      <ShotMatchup fixture={fixture} homeTeam={home_team} awayTeam={away_team} />
+      <FoldSection id="shot-matchup" title="Shot matchup"
+        summary="Whether this opponent is the kind that lets corners happen.">
+        <ShotMatchup fixture={fixture} homeTeam={home_team} awayTeam={away_team} />
+      </FoldSection>
 
       {/* Who is playing, in words. */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 sm:gap-4">
-        <TeamRead name={fixture.home_name} profile={home_team.profile} where="home" />
-        <TeamRead name={fixture.away_name} profile={away_team.profile} where="away" />
-      </div>
+      <FoldSection id="team-reads" title="Who is playing"
+        summary="Each side in a sentence — how they get their corners and how they give them up.">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 sm:gap-4">
+          <TeamRead name={fixture.home_name} profile={home_team.profile} where="home"
+            teamId={fixture.home_team_id} />
+          <TeamRead name={fixture.away_name} profile={away_team.profile} where="away"
+            teamId={fixture.away_team_id} />
+        </div>
+      </FoldSection>
 
       {/* WHAT A POSTED PICK QUOTES. Directly under the two "in words" cards, because it
           is the same question continued: those say what each side is, this says what is
@@ -377,27 +496,38 @@ export default function FixtureDetail() {
 
           KEYED ON THE FIXTURE so navigating to another game recomputes which side the
           panel opens on, rather than keeping the previous fixture's choice. */}
-      <PickContextPanel key={fixture.fixture_id} fixture={fixture}
+      <FoldSection id="pick-context" title="Pick context"
+        summary="What a posted pick would quote, and which of it bears on corners.">
+        <PickContextPanel key={fixture.fixture_id} fixture={fixture}
         context={data.pick_context} />
+      </FoldSection>
 
       {/* THE RUN THAT BROUGHT THEM HERE. /streaks advertises it, and clicking the fixture
           used to lose it: this payload was already on the page and went only to the share
           button, so the one thing that made the reader click was the one thing the
           destination never said. The share button stays, inside the panel now — POST THE
           GAME, NOT THE BOARD, and the model's price stays on the site as ever. */}
-      <RunningStreaks
-        streaks={data.streaks || []}
-        share={fixtureStreakShare({ fixture, streaks: data.streaks || [],
-                                    form: data.form || [], leagueName: data.league_name })}
-      />
+      <FoldSection id="streaks" title="Runs into this game"
+        summary={(data.streaks || []).length
+          ? `${(data.streaks || []).length} streaks running into this fixture.`
+          : "Any corner run either side carries into this fixture."}>
+        <RunningStreaks
+          streaks={data.streaks || []}
+          share={fixtureStreakShare({ fixture, streaks: data.streaks || [],
+                                      form: data.form || [], leagueName: data.league_name })}
+        />
+      </FoldSection>
 
       {/* THE MISMATCH: one side's corners-won record against the other's conceded record,
           at a line BOTH of them clear. The two streak boards each tell half of this and
           neither can say that those two sides are playing each other — which is the only
           version of it that is actionable. Renders on the fixtures where it is true and
           nowhere else; most games are not a mismatch. */}
-      <Mismatch home={home_team} away={away_team} fixture={fixture}
+      <FoldSection id="mismatch" title="The mismatch"
+        summary="One side's corners-won record against the other's conceded, at a line both clear.">
+        <Mismatch home={home_team} away={away_team} fixture={fixture}
                 leagueName={data.league_name} />
+      </FoldSection>
 
       {/* THE BULK ENTRY BOX. This parser was written, complete, and never rendered —
           `handlePaste` had no caller, so filling a ladder meant eight separate inputs
@@ -441,9 +571,6 @@ export default function FixtureDetail() {
             <div className="px-4 py-3 border-b border-border flex items-center gap-2 flex-wrap">
               <TrendingUp className="h-4 w-4 text-muted-foreground" />
               <h3 className="font-head font-semibold text-sm">{g.label}</h3>
-
-                );
-              })()}
             </div>
             {/* Wide on a phone: the card clips, so the table needs its own scroller. */}
             <div className="overflow-x-auto">
@@ -559,6 +686,22 @@ export default function FixtureDetail() {
                                 feed {m.feed_price.toFixed(2)}
                               </span>
                             )}
+                            {/* WHICH WAY THIS PRICE HAS MOVED SINCE THE MARKET OPENED.
+                                This page reads one fixture, so its price document comes
+                                back unsliced and the whole drift is available — the value
+                                board can only ask "since it was last fetched", and says
+                                why in its own query. `dense` is false here, so a price
+                                that was checked and HELD says so: before a bet, "we
+                                looked and it has not moved" is worth a line. A market
+                                with no earlier price still prints nothing at all. */}
+                            {showDrift(m.drift, false) && (
+                              <span data-testid={`market-drift-${m.key}`}
+                                    data-direction={driftState(m.drift)}
+                                    title={driftMeaning(m.drift)}
+                                    className={`block text-[9px] font-sans leading-none mt-0.5 ${driftClass(m.drift)}`}>
+                                {driftArrow(m.drift)} {driftText(m.drift)}
+                              </span>
+                            )}
                           </>
                         )}
                       </td>
@@ -635,29 +778,66 @@ export default function FixtureDetail() {
           of the evidence rather than above the price. It is the last input a reader picks
           up before deciding, and it reads as history once they have seen this season's
           form rather than as a competing version of it. Closed by default: a fixture page
-          that opens on nine rows of old results buries the numbers somebody came for. */}
-      <HeadToHead h2h={data.h2h} homeName={fixture.home_name} awayName={fixture.away_name} />
+          that opens on nine rows of old results buries the numbers somebody came for.
+
+          GUARDED LIKE THE COMPETITION FORM, and for the same reason: these two had never
+          met, HeadToHead returned null, and the page still offered a "Head to head" header
+          that opened onto nothing. Nothing on file is not the same as never played, which
+          is why the panel refuses to render either claim -- so the fold must refuse too. */}
+      {hasH2H(data.h2h) && (
+        <FoldSection id="h2h" title="Head to head"
+          summary="What these two have done to each other before.">
+          <HeadToHead h2h={data.h2h} homeName={fixture.home_name} awayName={fixture.away_name} />
+        </FoldSection>
+      )}
 
       {/* AFTER THE LADDERS, because it posts what they say. The pick is chosen off a
           priced line, so the composer belongs below the prices rather than above them —
           and the price it quotes is the one already typed in, never a second copy. */}
-      <PostPick
-        fixture={fixture}
-        markets={model.markets}
-        card={data.card || {}}
-        lambdas={model.lambdas}
-        leagueName={data.league_name}
-      />
+      <FoldSection id="post-pick" title="Post this pick"
+        summary="Compose the post for the channel, quoting the price already entered.">
+        <PostPick
+          fixture={fixture}
+          markets={model.markets}
+          card={data.card || {}}
+          lambdas={model.lambdas}
+          leagueName={data.league_name}
+        />
+      </FoldSection>
 
       {/* CAVEATS LAST, AND THAT IS THE ORDER THE RESEARCH IS DONE IN. This sat above the
           prices, which asked a reader to weigh "they might get a red card" before they had
           seen a single number — so the first thing on the page was a reason to doubt a claim
           nobody had made yet. It belongs where it is useful: after the evidence and the
           price, as the last pass before backing something. */}
-      <DoesItLand factors={keyFactors} fixture={fixture} model={model}
-                 homeTeam={home_team} awayTeam={away_team} />
+      {/* FOLDED, NOT CUT, and the distinction was checked rather than assumed. This
+          looks like a second copy of the suggestion panel's hit rate and is not: it is
+          the only place on the page that says WHY a line landed or missed — "won it
+          comfortably", "chased and still missed", and the behind/level/ahead split. No
+          other section carries game state. */}
+      {/* THE VERDICT, AND THEN WHY IT HOLDS. The suggestion panel used to open the page,
+          above everything it was a verdict ON -- a reader met "Over 9.5, lands 70%" before
+          a single one of the ten games behind it. It now sits immediately above the
+          section that takes those games apart by state, so the claim and its working are
+          one scroll: pick a line here, read what happened at that line underneath.
 
-      <ProjectedScore fixture={fixture} homeTeam={home_team} awayTeam={away_team} />
+          Absent on a blurred board, which has no prices to form a verdict from. */}
+      {!blurred && (
+        <FixtureSuggestion groups={suggestionGroups}
+          fixture={{ ...fixture, league_name: data.league_name }} />
+      )}
+
+      <FoldSection id="does-it-land" title="Why it landed, or did not"
+        summary="Each past game by state — chasing, level or ahead — and what that did to the count.">
+        <DoesItLand factors={keyFactors} fixture={fixture} model={model}
+                   homeTeam={home_team} awayTeam={away_team} />
+      </FoldSection>
+
+      {/* PROJECTED SCORE IS GONE, on the strength of its own footnote: "Goals only, from
+          each side's record at this venue — it prices nothing and moves no corner line."
+          477px of a 13-screen page, telling the reader at the bottom that it does not
+          bear on the decision. The goal numbers it drew are still on the page, in the
+          state splits that DO move a corner count. */}
 
       {/* THE EMPIRICAL SECOND OPINION, LAST AND CLOSED. It answers the same question the
           model above answers and answers it a completely different way — out of games
@@ -1035,6 +1215,22 @@ function TotalCorners({ markets, home, away, homeName, awayName,
                                 feed {m.feed_price.toFixed(2)}
                               </span>
                             )}
+                            {/* WHICH WAY THIS PRICE HAS MOVED SINCE THE MARKET OPENED.
+                                This page reads one fixture, so its price document comes
+                                back unsliced and the whole drift is available — the value
+                                board can only ask "since it was last fetched", and says
+                                why in its own query. `dense` is false here, so a price
+                                that was checked and HELD says so: before a bet, "we
+                                looked and it has not moved" is worth a line. A market
+                                with no earlier price still prints nothing at all. */}
+                            {showDrift(m.drift, false) && (
+                              <span data-testid={`market-drift-${m.key}`}
+                                    data-direction={driftState(m.drift)}
+                                    title={driftMeaning(m.drift)}
+                                    className={`block text-[9px] font-sans leading-none mt-0.5 ${driftClass(m.drift)}`}>
+                                {driftArrow(m.drift)} {driftText(m.drift)}
+                              </span>
+                            )}
                           </>
                         )}
                 </td>
@@ -1195,6 +1391,19 @@ function TeamBreakdown({ team, title, highlight, embedded = false, fixture, leag
           half: a mean of 5.4 is true of a side going 5,5,6,5,6 and of one going
           1,2,9,6,9, and the table could not tell you which you had. */}
 
+      {/* THE DETAIL FOLDS AND THE LADDER DOES NOT, which is where most of this page's
+          length was. Each team block measured ~1,800px and only ~410px of it was the
+          ladder a reader came for; the rest -- shots, possession, formation, what
+          separated them, and the game-by-game table -- is the evidence behind it, which
+          is worth having and is not worth scrolling past every time. */}
+      {/* ONE id, TWO instances. Each side opens on its own within a page -- the state is
+          per-component -- but both write the same remembered preference, so opening either
+          one means BOTH start open next time. That is the wanted behaviour: a reader who
+          wants the evidence wants it for whichever side they look at next. The testId is
+          per-side because two elements cannot carry the same data-testid. */}
+      <FoldSection id="team-detail" testId={`fold-team-detail-${highlight}`}
+        title="Behind the ladder"
+        summary="Shots, possession, shape, and the game-by-game record this is built from.">
       <ShotBlock feats={team.features?.[split]} intent={team.intent?.[split]}
         highlight={highlight} split={split} />
 
@@ -1292,6 +1501,7 @@ function TeamBreakdown({ team, title, highlight, embedded = false, fixture, leag
         </tbody>
       </table>
       </div>
+      </FoldSection>
     </Wrap>
   );
 }
@@ -1647,13 +1857,14 @@ function RecordUnderForecast({ fixture, model, homeTeam, awayTeam, leagueName })
       <Consistency games={games} highlight={key} teamName={name}
                    split={overall ? "overall" : key} windowLabel={windowLabel}
                    fixture={fixture} leagueName={leagueName}
+                   markets={model?.markets}
                    currentSeason={team?.current_season} />
     </section>
   );
 }
 
 function Consistency({ games, highlight, teamName, split, windowLabel, fixture, leagueName,
-                       currentSeason }) {
+                       markets, currentSeason }) {
   const [subjectKey, setSubjectKey] = useState("won");
   const [line, setLine] = useState(null);
   const [hover, setHover] = useState(null);
@@ -1719,6 +1930,12 @@ function Consistency({ games, highlight, teamName, split, windowLabel, fixture, 
   };
   const shown = hover != null ? bars.find((b) => b.key === hover) : null;
   const everyGame = at.hits === at.n;
+  // ONLY TWO SUBJECTS HAVE A MARKET OF THEIR OWN. "Corners won" is this side's, "Match
+  // total" is the match's. "Conceded" would have to borrow the OTHER side's corners,
+  // which is a different bet wearing this chart's record, and shots are not priced here.
+  const atQuote = subject.key === "won" ? quoteAt(markets, highlight, active)
+                : subject.key === "total" ? quoteAt(markets, "total", active)
+                : null;
 
   return (
     <div className="px-4 pt-3 pb-4 border-t border-border" data-testid={`bd-consistency-${highlight}`}>
@@ -1894,6 +2111,33 @@ function Consistency({ games, highlight, teamName, split, windowLabel, fixture, 
           </button>
         ))}
       </div>
+
+      {/* BELOW THE BARS, AND STAGGERED BEHIND A TAP. `line` is null until the reader picks
+          one -- `active` falls back to a default -- so the prices appear against a line
+          somebody chose.
+
+          ONLY TWO SUBJECTS CARRY A QUOTE. "Corners won" is this side's own market and
+          "Match total" is the match's; "conceded" would have to be quoted as the OTHER
+          side's corners, which is a different bet wearing this chart's record, and shots
+          have no market at all. Those two show the record alone rather than a price that
+          is not theirs. */}
+      <AtThisLine
+        shown={line != null}
+        line={active}
+        noun={subject.noun}
+        subjectLabel={windowLabel}
+        quote={atQuote}
+        /* THE MODEL'S PRICE COMES OFF THE SAME MARKET ROW, never recomputed here: the
+           backend prices every rung with the pmf that built the chart, and a second
+           implementation in JavaScript would drift from it. A line the ladder has no row
+           for therefore has no model price to show, and shows none. */
+        modelFair={atQuote?.fair ?? null}
+        modelProb={atQuote?.prob ?? null}
+        games={gamesAtLine(games, subject.pick, active)}
+        raw={games}
+        why={subject.key === "won"}
+        testId={`bd-cs-at-line-${highlight}`}
+      />
 
       {/* Both floors in one line, so the section says something before it is explored — and
           the caveat, on the panel that most invites the opposite reading. */}
@@ -2241,12 +2485,14 @@ const TRAIT_TONE = {
 };
 const TRAIT_ICON = { attack: Flame, defence: Shield, venue: MapPin };
 
-function TeamRead({ name, profile, where }) {
+function TeamRead({ name, profile, where, teamId }) {
   if (!profile) return null;
   return (
     <div className="bg-card border border-border rounded-lg p-4" data-testid={`team-read-${where}`}>
       <div className="flex items-center gap-2 mb-2">
-        <h3 className="font-head font-semibold text-sm truncate" title={name}>{name}</h3>
+        <h3 className="font-head font-semibold text-sm truncate" title={name}>
+          <TeamLink teamId={teamId} name={name} testId={`team-read-link-${where}`} />
+        </h3>
         <span className="ml-auto shrink-0 font-mono-data text-[10px] text-muted-foreground">
           {profile.games} {where} game{profile.games === 1 ? "" : "s"}
         </span>
@@ -3131,221 +3377,3 @@ function DoesItLand({ factors, fixture, model, homeTeam, awayTeam }) {
 }
 
 
-// ----------------------------- The projected score -----------------------------
-//
-// WHY A SCORE MODEL ON A CORNERS SITE. Because the corner rows that matter most are
-// conditional on the score and the page never said what the score was likely to be. "They
-// fade when behind" is the kind of row that decides a bet, and until now a reader had to
-// guess whether this side would BE behind. The goal rates answer that, and the scoreline
-// is what falls out of the same arithmetic on the way.
-//
-// IT DOES NOT MOVE THE PRICE, and the footnote says so. The site has a standing rule for
-// an unbacktested signal — the game-state badge wears a hint saying the board is not
-// sorted on it — and a goals model written this week does not get to outrank a corner
-// model with a measured record. Nothing here feeds a lambda, a fair price or an EV.
-//
-// HALF-TIME GETS THE TOP BILLING, not the scoreline. The scoreline is the part everyone
-// looks at and the half-time split is the part that bears on the bet, so the states run
-// across the full width and the scorelines sit underneath.
-function ProjectedScore({ fixture, homeTeam, awayTeam }) {
-  const homeGames = (homeTeam?.recent || []).filter((m) => m.home === true);
-  const awayGames = (awayTeam?.recent || []).filter((m) => m.home === false);
-  const sim = matchLambdas(homeGames, awayGames);
-  if (!sim) return null;          // one side short of a sample is no model, not half of one
-
-  const ht = stateChances(scoreGrid(sim.firstHalf.home, sim.firstHalf.away));
-  const ft = scoreGrid(sim.full.home, sim.full.away);
-  const out = outcomes(ft);
-  const top = topScorelines(ft, 5);
-  const pc = (v) => `${Math.round(v * 100)}%`;
-
-  // The three half-time states as one bar. Widths are the probabilities, so the row reads
-  // as a split rather than as three numbers that happen to be near each other.
-  const bar = [
-    { k: "home", label: `${fixture.home_name} ahead`, v: ht.leading, cls: "bg-tone-strong" },
-    { k: "level", label: "Level", v: ht.level, cls: "bg-muted-foreground/40" },
-    { k: "away", label: `${fixture.away_name} ahead`, v: ht.trailing, cls: "bg-tone-under" },
-  ];
-
-  return (
-    <section className="bg-card border border-border rounded-lg overflow-hidden"
-             data-testid="projected-score">
-      <div className="px-4 py-3 border-b border-border flex items-center gap-2 flex-wrap">
-        <Swords className="h-4 w-4 text-muted-foreground" />
-        <h3 className="font-head font-semibold text-sm">Projected score</h3>
-        <span className="ml-auto text-[10px] text-muted-foreground font-mono-data">
-          {sim.games.home} + {sim.games.away} games
-        </span>
-      </div>
-
-      <div className="px-4 py-3.5 flex flex-col gap-4">
-        <div>
-          <p className="text-[10px] uppercase tracking-wider text-muted-foreground mb-2">
-            At half-time
-          </p>
-          <div className="flex h-2 rounded-full overflow-hidden" data-testid="ht-bar">
-            {bar.map((b) => (
-              <div key={b.k} className={b.cls} style={{ width: `${b.v * 100}%` }} />
-            ))}
-          </div>
-          <div className="flex flex-wrap gap-x-4 gap-y-1 mt-2">
-            {bar.map((b) => (
-              <span key={b.k} className="text-[11px] text-muted-foreground"
-                    data-testid={`ht-${b.k}`}>
-                <span className="font-mono-data text-foreground">{pc(b.v)}</span>{" "}
-                <span className="truncate">{b.label}</span>
-              </span>
-            ))}
-          </div>
-        </div>
-
-        <div>
-          <p className="text-[10px] uppercase tracking-wider text-muted-foreground mb-2">
-            Likeliest full-time scores
-          </p>
-          <ul className="flex flex-wrap gap-2" data-testid="scorelines">
-            {top.map((s) => (
-              <li key={`${s.home}-${s.away}`}
-                  className="rounded border border-border px-2.5 py-1.5 font-mono-data text-xs">
-                <span className="text-foreground">{s.home}-{s.away}</span>{" "}
-                <span className="text-muted-foreground">{pc(s.p)}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-
-        {/* Expectancies alongside the markets, because the two answer different questions:
-            how many goals, and how they fall. */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-2 font-mono-data text-xs">
-          {[
-            [`${fixture.home_name} win`, pc(out.home)],
-            ["Draw", pc(out.draw)],
-            [`${fixture.away_name} win`, pc(out.away)],
-            ["Both score", pc(out.btts)],
-            ["Over 2.5", pc(out.over25)],
-            ["Goals", `${sim.full.home.toFixed(1)} - ${sim.full.away.toFixed(1)}`],
-          ].map(([k, v]) => (
-            <div key={k} className="min-w-0">
-              <p className="text-[10px] uppercase tracking-wider text-muted-foreground truncate">
-                {k}
-              </p>
-              <p className="text-foreground">{v}</p>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <p className="px-4 pb-3 text-[11px] text-muted-foreground">
-        Goals only, from each side's record at this venue — it prices nothing and moves no
-        corner line. Both halves are treated as independent, so it will not know that a side
-        two down at the break plays a different second half. And nothing here is adjusted
-        for the standard of opposition each side has been meeting, so a strong home record
-        against weak visitors reads the same as one earned the hard way.
-      </p>
-    </section>
-  );
-}
-
-
-// ----------------------------- Backing an angle -----------------------------
-// One tap on a market you have already priced. Everything except the stake is already on
-// the row and is captured server-side — the line, the price you got, the model's price,
-// the EV at that moment — so a slip records what was true WHEN IT WAS PLACED rather than
-// what the model thinks about it a week later.
-//
-// UNITS, NOT POUNDS. The group board totals in units and never collects cash, so asking
-// for cash here was the one place the denomination disagreed with itself. Units also make
-// the board readable: a room betting £5 and £500 produces one number that means the same
-// to both of them.
-//
-// PRESETS RATHER THAN A KEYBOARD. This is used on a phone, mid-scroll, deciding between
-// half a point and two. Four taps cover almost every real answer; the field is still there
-// for the rest.
-const UNIT_PRESETS = [0.5, 1, 2, 3];
-
-// A TRIGGER THAT STAYS ON SCREEN. These tables are seven columns wide and scroll sideways
-// on a phone, and the action column is the last one — so the button that is the whole
-// point of the page sat past the right edge, invisible until you thought to swipe a table
-// you had no reason to think was scrollable. The cell is sticky, so the call to action
-// rides along over whatever is underneath it.
-export function BackButton({ market, open, onToggle }) {
-  const { user } = useAuth();
-  if (!user || market.book_odds == null) return null;   // nothing to bet, or nobody to bet it
-  return (
-    <button onClick={onToggle} data-testid={`log-bet-${market.key}`}
-      title={open ? "Close" : "Back this and put it on the group board"}
-      className={`text-[10px] px-2 py-1 rounded border transition-colors whitespace-nowrap ${
-        open ? "border-border text-muted-foreground"
-             : "border-primary/40 text-primary hover:bg-primary/10"}`}>
-      {open ? "Close" : "I'm backing this"}
-    </button>
-  );
-}
-
-// THE FORM GETS ITS OWN ROW rather than being crammed into the action cell. Squeezed into
-// the cell it wrapped onto three lines and the row grew by 70px the instant you tapped —
-// the table jumped under your finger. Across the full width it is one line that reads
-// left to right, it starts at the left edge so a phone sees it without scrolling, and the
-// row it belongs to does not move at all.
-export function BackPanel({ fixtureId, market, onDone }) {
-  const [units, setUnits] = useState(1);
-  // PUBLIC BY DEFAULT, and said so in words rather than hidden in a settings screen: the
-  // point of the board is that the room can see what the room is on. Keeping one back is
-  // still one tap, because "I want this private" is a real thing to want and burying it
-  // would make people simply not log the bet at all.
-  const [shared, setShared] = useState(true);
-  const [busy, setBusy] = useState(false);
-
-  const place = async () => {
-    const n = Number(units);
-    if (!(n > 0)) { toast.error("Pick a stake"); return; }
-    setBusy(true);
-    try {
-      await api.placeBet({ fixture_id: fixtureId, market_key: market.key, stake: n, shared });
-      toast.success(shared
-        ? `Backing ${market.label} @ ${market.book_odds.toFixed(2)} — it's on the board`
-        : `Logged ${market.label} @ ${market.book_odds.toFixed(2)} — kept private`);
-      onDone();
-    } catch (e) {
-      toast.error(e?.response?.data?.detail || "Could not log that bet");
-    } finally { setBusy(false); }
-  };
-
-  return (
-    <div className="flex items-center gap-2 flex-wrap" data-testid={`log-bet-open-${market.key}`}>
-      <span className="text-[11px] text-muted-foreground font-sans">
-        <span className="text-foreground">{market.label}</span> @ {market.book_odds.toFixed(2)} —
-        staking
-      </span>
-      <div className="inline-flex rounded-md border border-border overflow-hidden">
-        {UNIT_PRESETS.map((u) => (
-          <button key={u} onClick={() => setUnits(u)}
-            data-testid={`log-bet-unit-${market.key}-${u}`}
-            className={`text-[11px] px-2.5 py-1 transition-colors ${
-              Number(units) === u ? "bg-primary text-primary-foreground font-semibold"
-                                  : "text-muted-foreground hover:text-foreground"}`}>
-            {u}u
-          </button>
-        ))}
-      </div>
-      <input
-        value={units} onChange={(e) => setUnits(e.target.value)}
-        inputMode="decimal"
-        onKeyDown={(e) => { if (e.key === "Enter") place(); if (e.key === "Escape") onDone(); }}
-        aria-label="Units"
-        data-testid={`log-bet-units-${market.key}`}
-        className="w-12 bg-black border border-border rounded px-1.5 py-1 text-right text-xs
-                   focus:outline-none focus:ring-2 focus:ring-primary" />
-      <button onClick={place} disabled={busy} data-testid={`log-bet-save-${market.key}`}
-        className="text-[11px] px-3 py-1 rounded bg-primary text-primary-foreground font-semibold disabled:opacity-50">
-        {busy ? "…" : shared ? "Back it" : "Log it"}
-      </button>
-      <button onClick={() => setShared((v) => !v)}
-        data-testid={`log-bet-share-${market.key}`}
-        className={`text-[11px] font-sans underline underline-offset-2 decoration-dotted transition-colors ${
-          shared ? "text-muted-foreground hover:text-foreground" : "text-tone-streak-fg"}`}>
-        {shared ? "everyone sees this" : "just for me"}
-      </button>
-    </div>
-  );
-}

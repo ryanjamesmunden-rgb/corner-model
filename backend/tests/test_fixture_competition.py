@@ -92,7 +92,11 @@ class TestStreaksUsesTheSharedMap:
         cup fields to live."""
         body = SRC[SRC.index("async def streaks("):]
         body = body[:body.index("@api_router.get(\"/features/coverage\")")]
-        assert "await _next_fixtures(q)" in body
+        # The helper, whatever query it is handed. This pinned `(q)` literally until the
+        # board started asking for every competition rather than its own league, so that
+        # a side whose domestic season has ended still shows a European tie. That is an
+        # argument change; what this test is about is that the map is not rebuilt here.
+        assert "await _next_fixtures(" in body
         # The tell-tale line of the old inline copy.
         assert 'next_fx[tid] = {"fixture_id"' not in body, \
             "streaks is rebuilding the next-fixture map again — it will drift again too"

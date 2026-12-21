@@ -234,3 +234,58 @@ class TestTheFrozenPriceUsesTheNameTheGraderReads:
         # returns nothing and would quietly understate the bank.
         e = [x for x in combined.snapshot_entries([self._row(book=1.0)]) if x["line"] == 5][0]
         assert e["price"] is None
+
+
+# --- re-freezing a day that was frozen too early ----------------------------------------
+
+class TestADayCanBeFrozenAgainWhenThatWouldPriceMore:
+    """The board could not be judged, and the reason was a schedule rather than a model.
+
+    182 of 226 settled claims between 10 Nov and 8 Dec carried no price, all-or-nothing by
+    day: Saturday 6 December froze 22 claims with not one price on any of them. The freeze
+    runs inside sync.yml, whose schedule GitHub does not keep — its runs over 5-8 December
+    landed at 00:40, 16:02, 00:48 and 20:23 UTC against a cron asking for 07:00 and 19:00 —
+    and odds.yml's own note measured the price fetch "firing about every 4.6 hours" for the
+    same reason. A freeze at 00:40 captures a board with no prices fetched yet, and the
+    endpoint being idempotent on a date-only tag then sealed the day.
+
+    MONOTONE ON PURPOSE: a re-freeze may only ever add prices. A later run that happens to
+    catch a thin board must not be able to overwrite a good one.
+    """
+
+    @staticmethod
+    def _entries(priced):
+        return [{"team_id": f"t{i}", "line": 5, "direction": "over", "subject": "team",
+                 "price": (1.9 if i < priced else None),
+                 "book_odds": (1.9 if i < priced else None)}
+                for i in range(6)]
+
+    def test_a_board_with_more_prices_replaces_the_one_frozen_too_early(self):
+        old, new = self._entries(0), self._entries(5)
+        assert server._priced_entries(new) > server._priced_entries(old)
+
+    def test_a_thinner_board_cannot_overwrite_a_good_one(self):
+        old, new = self._entries(5), self._entries(2)
+        assert not server._priced_entries(new) > server._priced_entries(old)
+
+    def test_nor_can_an_equal_one(self):
+        # No gain, so nothing is rewritten and the earlier claim stands.
+        old, new = self._entries(3), self._entries(3)
+        assert not server._priced_entries(new) > server._priced_entries(old)
+
+    def test_a_claim_counts_as_priced_under_either_key(self):
+        # snapshot_entries writes the same number as `price` AND `book_odds`; the history
+        # endpoint and the rebuild read different ones. Counting only one would misjudge
+        # which freeze is better.
+        assert server._priced_entries([{"price": 1.8}]) == 1
+        assert server._priced_entries([{"book_odds": 1.8}]) == 1
+        assert server._priced_entries([{"price": None, "book_odds": None}]) == 0
+
+    def test_the_archive_id_sorts_below_the_live_tag(self):
+        # one_claim_per_fixture sorts every combined snapshot by tag, newest first. An
+        # archived copy filed as "2026-12-06~00:40" would outrank "2026-12-06" — "~" is
+        # above every digit — and the history read would get back the snapshot that was
+        # just replaced. The archive lives in its own collection for that reason; this
+        # pins the ordering hazard that put it there.
+        assert "2026-12-06~00:40" > "2026-12-06"
+        assert "2026-12-06@00:40" > "2026-12-06"

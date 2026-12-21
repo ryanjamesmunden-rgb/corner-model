@@ -26,6 +26,7 @@ os.environ.setdefault("DB_NAME", "test_corner_model")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bot_cards  # noqa: E402
+import daily_card  # noqa: E402
 import server  # noqa: E402
 import settlement  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
@@ -161,12 +162,49 @@ class TestEveryFrozenBetCanSettle:
         assert settlement.grade_pick(m, 6, 4)[0] == settlement.WON
 
     def test_a_market_settlement_cannot_grade_is_refused_rather_than_guessed(self):
-        # resolve_market's team_corners branch forces direction "over", so a team under
-        # would settle as its own opposite. Freezing one would publish a bet that can
-        # never be graded correctly.
-        assert server.value_pick_market("home_under_4", "Home", "Away") is None
+        # `both_over_N` is the remaining one: parse_market_key does not recognise it and
+        # nothing grades "both sides reached N", so freezing one would publish a bet that
+        # can never be settled.
+        #
+        # THIS USED TO NAME home_under_4, and that is no longer the right example rather
+        # than the rule having softened. resolve_market's team_corners branch forced
+        # "over" and would have graded a team under as its own opposite; it honours the
+        # claim's direction now, so the under is gradeable and the refusal would be
+        # withholding a bet that settles perfectly well.
+        assert server.value_pick_market("both_over_4", "Home", "Away") is None
         assert server.value_pick_market("nonsense", "Home", "Away") is None
         assert server.value_pick_market("", "Home", "Away") is None
+
+    def test_a_team_under_is_frozen_and_settles_as_an_under(self):
+        # A HALF LINE, because that is what build_markets emits — `home_over_5.5`,
+        # `total_over_9.5`. A whole number here would make the grader push on an exact
+        # result, which is a real behaviour but not the one this market has.
+        m = server.value_pick_market("home_under_4.5", "Home", "Away")
+        assert m["market"] == "team_corners" and m["direction"] == "under"
+        # Written down as 5, graded as `< 4.5` — four or fewer, which is what "under 5
+        # corners" means to whoever backed it. The opposite of the over at the same line.
+        assert m["line"] == 5.0
+        assert settlement.grade_pick(m, 3, 7)[0] == settlement.WON
+        assert settlement.grade_pick(m, 4, 7)[0] == settlement.WON
+        assert settlement.grade_pick(m, 5, 7)[0] == settlement.LOST
+
+    def test_an_over_and_the_under_beside_it_settle_opposite_ways(self):
+        # The property worth having: on the same game the pair covers every result
+        # exactly once, so a record that says 70% for one says 30% for the other.
+        over = server.value_pick_market("home_over_4.5", "Home", "Away")
+        under = server.value_pick_market("home_under_4.5", "Home", "Away")
+        for corners in (0, 3, 4, 5, 9):
+            a = settlement.grade_pick(over, corners, 6)[0]
+            b = settlement.grade_pick(under, corners, 6)[0]
+            assert {a, b} == {settlement.WON, settlement.LOST}, corners
+
+    def test_a_total_under_is_frozen_and_can_still_push(self):
+        m = server.value_pick_market("total_under_9", "Home", "Away")
+        assert m["market"] == "asian_total" and m["direction"] == "under"
+        assert m["line"] == 9
+        assert settlement.grade_pick(m, 5, 4)[0] == settlement.VOID   # exactly 9
+        assert settlement.grade_pick(m, 4, 4)[0] == settlement.WON
+        assert settlement.grade_pick(m, 6, 4)[0] == settlement.LOST
 
 
 # --- what may be frozen --------------------------------------------------------------
@@ -284,19 +322,30 @@ class TestTheCardsPayload:
             row(fid="f2", hours=-1),                            # kicked off
             row(fid="f3", hours=72),                            # another day
             row(fid="f4", ev=-3.0),                             # below the floor
-            row(fid="f5", key="home_under_4"),                  # cannot be settled
+            # `both_over_4` rather than `home_under_4`: the under settles now, so it is
+            # no longer an example of a market that cannot be graded.
+            #
+            # AND IT FALLS AT AN EARLIER HURDLE THAN THE UNDER DID. posting_rungs drops a
+            # group outside POSTABLE_GROUPS before the settlement mapping is ever
+            # consulted, so this reports "no safe line clears the floor" rather than
+            # "market cannot be settled". Both are true of it; the posting rule simply
+            # gets there first. The two guards now agree on exactly one set of markets,
+            # which is the point of the change — "postable" and "gradeable" used to name
+            # different sets and that gap is what put an ungradeable claim in a message.
+            row(fid="f5", key="both_over_4"),                   # cannot be settled
             {**row(fid="f6"), "status": "no_fixture", "best": None},
         ])
         out = share(db, monkeypatch, min_ev=0.0)
         assert out["cards"] == []
         assert out["drops"] == {"price not typed in": 1, "kicked off": 1, "another day": 1,
-                                "below the floor": 1, "market cannot be settled": 1,
+                                "below the floor": 1,
+                                "no safe line clears the floor": 1,
                                 # The board's own slug, in words: this line is read by a
                                 # person deciding what to do next, and "no_fixture" is the
                                 # least alarming thing on the list wearing the scariest name.
                                 "on a game already played": 1}
         for phrase in ("price not typed in", "kicked off", "another day",
-                       "below the floor", "market cannot be settled"):
+                       "below the floor", "no safe line clears the floor"):
             assert phrase in out["note"]
 
     def test_a_preview_still_gets_the_diagnosis_without_writing_anything(self, db, monkeypatch):
@@ -481,3 +530,49 @@ class TestNothingIsPostedThatCannotBeGraded:
         assert subjects == {"Crawley Town", "Match total"}
         # The under's line must appear nowhere: 8+ was what it used to be published as.
         assert all(r["line"] != 8 for r in rows)
+
+
+class TestACardRungSettlesAsTheCardPrintedIt:
+    """The card prints "N+" and the ledger stores a handle. These have to mean the same
+    bet, and they are produced by different modules — daily_card.plus_line for the post,
+    server.value_pick_market for the row — so nothing but a test crossing both would catch
+    one of them being half a corner out. A card rung that settles a line low turns losers
+    into winners on a published record.
+    """
+
+    def _logged(self, market_key, home="Göztepe", away="Trabzonspor"):
+        """What the endpoint stores for a rung, and what the card prints for it."""
+        line = float(market_key.rsplit("_", 1)[-1])
+        printed = daily_card.plus_line({"line": line})
+        return server.value_pick_market(market_key, home, away), printed
+
+    def test_a_team_rung_lands_at_the_number_on_the_card(self):
+        m, printed = self._logged("home_over_4.5")
+        assert printed == 5                       # the post reads "5+ Göztepe"
+        assert settlement.grade_pick(m, 5, 0)[0] == settlement.WON
+        assert settlement.grade_pick(m, 4, 0)[0] == settlement.LOST
+
+    def test_a_match_total_lands_at_the_number_on_the_card(self):
+        m, printed = self._logged("total_over_9.5")
+        assert printed == 10                      # the post reads "10+ Match total"
+        # The two sides summed, and the line is a half so it cannot push.
+        assert settlement.grade_pick(m, 6, 4)[0] == settlement.WON
+        assert settlement.grade_pick(m, 5, 4)[0] == settlement.LOST
+
+    def test_every_group_the_card_posts_grades_at_its_printed_number(self):
+        for key in ("home_over_3.5", "home_over_6.5", "away_over_4.5",
+                    "total_over_8.5", "total_over_11.5"):
+            m, printed = self._logged(key)
+            assert m is not None, key
+            # Split the printed total between the sides so a team rung and a total rung
+            # are each given exactly `printed` of what they are graded on.
+            at = settlement.grade_pick(m, printed, 0)[0]
+            below = settlement.grade_pick(m, printed - 1, 0)[0]
+            assert (at, below) == (settlement.WON, settlement.LOST), key
+
+    def test_the_cards_price_band_is_read_from_daily_card_not_restated(self):
+        # The endpoint refuses a rung outside the card's own band, so if the ceiling moves
+        # the ledger follows it. Stated here because a hard-coded 2.50 in server.py would
+        # silently keep logging rungs the card had stopped printing.
+        assert daily_card.MIN_ODDS == 1.60
+        assert daily_card.MAX_ODDS == 2.50

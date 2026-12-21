@@ -404,13 +404,124 @@ def clv_percent(taken, closing) -> Optional[float]:
     return round((t / c - 1.0) * 100, 2)
 
 
+#: HOW MANY SNAPSHOTS OF A FIXTURE'S PRICES ARE KEPT.
+#:
+#: The feed write is `{"$set": doc}`, which replaces `odds` wholesale, so until this
+#: existed every refresh destroyed the price it was replacing and the only answer the app
+#: could give to "has this drifted?" was silence. The closing capture (db.odds_closing)
+#: covers bets already settled; nothing covered a game not yet played.
+#:
+#: EIGHT, because the refresh rule is distance-scaled — see allowed_age_hours — so a
+#: Saturday fixture is re-asked a handful of times across the week rather than hourly.
+#: Eight reaches back past the market opening for a typical fixture without turning a
+#: price document into a time series nobody reads.
+PRICE_HISTORY = 8
+
+#: Below this, a price has not moved — it has been rounded. Books quote corner lines in
+#: steps that put 1.91 and 1.92 on the same opinion, and an arrow on every one of those
+#: would make the arrow mean nothing. Two percent of the price, so it scales: a tick on
+#: 1.50 is noise and the same tick on 11.0 is not.
+DRIFT_FLOOR_PCT = 2.0
+
+
+def history_entry(doc: dict) -> Optional[dict]:
+    """One snapshot to append to a price document's history, or None if there is nothing.
+
+    A FETCH THAT FOUND NO CORNER MARKET MUST NOT PUSH. `fetch_one` stamps `checked_at` on
+    a fixture whose book has not opened a line yet, and that write goes down the same path
+    as a real one. Pushing an empty map for it would spend a history slot saying nothing
+    and — worse — make the oldest kept snapshot an empty one, so the opening price a drift
+    is measured against would read as "no price" on a fixture that has had one for days.
+    """
+    odds = {k: v for k, v in (doc.get("odds") or {}).items() if _price(v) is not None}
+    if not odds:
+        return None
+    return {"at": doc.get("fetched_at"), "odds": odds}
+
+
+def drift(current, previous) -> Optional[dict]:
+    """How one market's price has moved: `{"direction", "from", "to", "pct"}` or None.
+
+    DIRECTION IS ABOUT THE PRICE, NOT ABOUT THE BET, and the two read opposite ways round.
+    "up" means the odds lengthened — the market now thinks the event LESS likely, and the
+    bet is better value than it was. "down" means the market has come for it. The word is
+    deliberately about the number on the screen, because that is the thing a reader can
+    check against the book; which of the two is good news depends on which side they are
+    on, and the board says that in its own words rather than here.
+
+    None when either price is missing, and None again when the move is inside
+    DRIFT_FLOOR_PCT. An unmeasured drift and a drift of zero are different facts — the
+    same distinction clv_percent draws — so a market with no history reads as "not known",
+    never as "has not moved".
+    """
+    c, p = _price(current), _price(previous)
+    if c is None or p is None or p == 0:
+        return None
+    pct = (c / p - 1.0) * 100
+    if abs(pct) < DRIFT_FLOOR_PCT:
+        return {"direction": "flat", "from": p, "to": c, "pct": round(pct, 2)}
+    return {"direction": "up" if pct > 0 else "down",
+            "from": p, "to": c, "pct": round(pct, 2)}
+
+
+def drifts(doc: dict, since: str = "previous") -> Dict[str, dict]:
+    """Every market's movement for one price document, keyed the way `odds` is.
+
+    `since` picks what "moved" is measured from, and both answers are worth having:
+      "previous" — the last time this fixture was asked. Catches a line being taken.
+      "opening"  — the oldest snapshot still kept, so the whole of the drift so far.
+
+    An empty dict when the document has no history yet, which is every document written
+    before PRICE_HISTORY existed. That reads as "not known" at every call site rather than
+    as "flat", and it is why `drift` returns None instead of a zero.
+    """
+    hist = [h for h in (doc.get("history") or []) if (h or {}).get("odds")]
+    if not hist:
+        return {}
+    # The current prices live on the document itself; `history` includes the snapshot that
+    # produced them, so the comparison point is the one BEFORE the last — not the last.
+    past = (hist[0] if since == "opening" else hist[-2] if len(hist) > 1 else None)
+    if past is None:
+        return {}
+    now_odds = doc.get("odds") or {}
+    out = {}
+    for key, price in now_odds.items():
+        moved = drift(price, (past.get("odds") or {}).get(key))
+        if moved:
+            out[key] = {**moved, "since": past.get("at")}
+    return out
+
+
 def merge_prices(manual: Dict[str, float], feed: Dict[str, float]) -> Dict[str, dict]:
     """Prices for one fixture, each labelled with where it came from.
 
-    MANUAL ALWAYS WINS. A human typing a price has seen the market and chosen that
-    number; a feed price is the best of whatever was quoted when the fetch ran. Where
-    both exist the human's stands and the feed's is kept beside it, so a board can show
-    that a better price is available elsewhere without silently switching to it."""
+    MANUAL WINS, BUT NEVER ABOVE THE MARKET. A human typing a price has seen the market
+    and chosen that number, so where the typed price is at or below the best quote it
+    stands and the feed's is kept beside it — a board can then show that a better price
+    exists elsewhere without silently switching to it.
+
+    A TYPED PRICE ABOVE EVERY QUOTE IS CAPPED TO THE BEST QUOTE, and this is the half that
+    had to change. "Manual always wins" was unconditional, so a number nobody was offering
+    set the price the whole model measured against. Jong AZ v FC OSS was typed on 27
+    November and read on 7 December: sixteen of its twenty-four rungs sat above every live
+    quote, the worst at 4.50 against an available 3.30. The ladder published +83.2% EV on
+    that rung, and on two others the edge was entirely an artefact of the typed figure —
+    priced at the real market they came out at -4.7% and -9.5%.
+
+    An edge that exists only at a price nobody offers is not an edge, it is a typo with a
+    percentage next to it. So the price becomes what a reader can actually get, and
+    `typed_price` keeps what was entered.
+
+    THE CAPPED PRICE IS THE FEED'S, SO IT IS LABELLED AS THE FEED'S. feed_book_names
+    refuses to name a bookmaker for a typed price and gives the reason: attributing a
+    number a person typed to a book that never quoted it is "a false provenance, which is
+    worse than none at all because it reads as checkable". The same argument runs the
+    other way here — this number IS that book's, so `source` says so and the reader gets
+    the name they can check it against.
+
+    A rung the feed does not quote at all is left exactly as typed. There is nothing to
+    compare it with, and dropping it would throw away the only price anyone has.
+    """
     out: Dict[str, dict] = {}
     for k, v in (feed or {}).items():
         p = _price(v)
@@ -421,6 +532,10 @@ def merge_prices(manual: Dict[str, float], feed: Dict[str, float]) -> Dict[str, 
         if p is None:
             continue
         alt = out.get(k, {}).get("price")
+        if alt is not None and p > alt:
+            out[k] = {"price": alt, "source": SOURCE, "typed_price": p,
+                      "above_market": True, "feed_price": alt, "feed_better": False}
+            continue
         out[k] = {"price": p, "source": "manual"}
         if alt is not None:
             out[k]["feed_price"] = alt

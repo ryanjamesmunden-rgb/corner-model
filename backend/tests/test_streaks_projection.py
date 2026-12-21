@@ -115,6 +115,14 @@ class FakeCollection:
         # asks for a list of ids under the same `{"_id": 0}` projection as a full scan.
         self.calls = []
 
+    async def distinct(self, field):
+        """The values of one field across the collection, as Mongo returns them.
+
+        Used by the "who still has a game" lookup, which asks a yes/no question about
+        every team and so must not be answered by a capped find.
+        """
+        return sorted({d.get(field) for d in self._docs if d.get(field) is not None})
+
     def find(self, q=None, proj=None):
         self.projections.append(dict(proj or {}))
         self.calls.append((dict(q or {}), dict(proj or {})))
@@ -559,7 +567,11 @@ def test_the_value_board_decides_the_window_before_it_builds_a_model():
     kind of thing a later edit undoes without any test noticing."""
     import inspect
     src = inspect.getsource(server.value_board)
-    body = src[src.index('for fid, doc in priced.items():'):]
+    # The loop is `for fid in sorted(priced, key=_kick)` since the cap was ordered by
+    # kick-off; it was `for fid, doc in priced.items()`. Anchored on the old text this
+    # test raised ValueError rather than failing with a reason, which is the worst of
+    # both — a green-looking suite until somebody reads the error.
+    body = src[src.index('for fid in sorted(priced'):]
     window = body.index('"status": "outside_window"')
     model = body.index("fixture_model_from(")
     assert window < model, \
@@ -822,3 +834,90 @@ def test_an_unreadable_date_is_dropped_rather_than_raising(monkeypatch):
     bad = copy.deepcopy(whole[0])
     bad["next_fixture"]["date"] = "not a date"
     assert server._rows_within_days([bad], 1) == []
+
+
+# --------------------------------------------------------------------------------------
+# A SIDE WITH NOTHING LEFT TO PLAY.
+#
+# The "has a fixture" test used to live inside `within_days`, so the board's own default
+# -- the timeframe chip on "All", which sends no window -- kept every team whose season
+# had finished. On 16 December that was 20 of 233 live rows: fifteen MLS sides and five
+# from the Eliteserien, each showing a run with no game to take it into.
+#
+# Driven through the real handler rather than the helper, because the bug was never in
+# the rule -- it was in which branch the rule sat behind.
+# --------------------------------------------------------------------------------------
+
+def test_a_side_with_no_upcoming_fixture_is_off_the_unwindowed_board(monkeypatch):
+    # Only eng-l1-1's game is in the table, so eng-l1-2 is out of season.
+    solo = [{"fixture_id": "fx-solo", "league_id": "eng-l1",
+             "date": (NOW + timedelta(days=2)).isoformat().replace("+00:00", "Z"),
+             "home_team_id": "eng-l1-1", "away_team_id": "other-9",
+             "home_name": "Team eng-l1-1", "away_name": "Someone else"}]
+    rows = _board(monkeypatch, solo, within_days=None)
+    assert rows, "the fixture produced no rows, so this asserted nothing"
+    assert {r["team_id"] for r in rows} == {"eng-l1-1"}
+
+
+def test_the_old_board_is_one_argument_away(monkeypatch):
+    # The same call with the gate off keeps the out-of-season side, which is what proves
+    # the assertion above is about the gate and not about the fixture list being too thin
+    # to produce a second row.
+    solo = [{"fixture_id": "fx-solo", "league_id": "eng-l1",
+             "date": (NOW + timedelta(days=2)).isoformat().replace("+00:00", "Z"),
+             "home_team_id": "eng-l1-1", "away_team_id": "other-9",
+             "home_name": "Team eng-l1-1", "away_name": "Someone else"}]
+    rows = _board(monkeypatch, solo, within_days=None, playing_only=False)
+    assert {r["team_id"] for r in rows} == {"eng-l1-1", "eng-l1-2"}
+
+
+def test_a_european_tie_keeps_a_side_whose_league_has_finished(monkeypatch):
+    """THE EXCEPTION, AND THE REASON THE LOOKUP IGNORES THE BOARD'S LEAGUE.
+
+    eng-l1-2 has no domestic game left; their only fixture is a cup tie stored under
+    another competition. Asked of that league alone the answer is "nothing to play",
+    which is how a side with a real game to bet on would vanish from the board.
+    """
+    euro = [{"fixture_id": "fx-dom", "league_id": "eng-l1",
+             "date": (NOW + timedelta(days=2)).isoformat().replace("+00:00", "Z"),
+             "home_team_id": "eng-l1-1", "away_team_id": "other-9",
+             "home_name": "Team eng-l1-1", "away_name": "Someone else"},
+            {"fixture_id": "fx-ucl", "league_id": "ucl", "cross_league": True,
+             "date": (NOW + timedelta(days=4)).isoformat().replace("+00:00", "Z"),
+             "home_team_id": "eng-l1-2", "away_team_id": "esp-ll-3",
+             "home_name": "Team eng-l1-2", "away_name": "A Spanish side"}]
+    rows = _board(monkeypatch, euro, within_days=None, league_id="eng-l1")
+    assert "eng-l1-2" in {r["team_id"] for r in rows}
+
+
+def test_the_windowed_board_is_unchanged_by_the_new_gate(monkeypatch):
+    # `within_days` already dropped these rows. The gate must not alter a board that was
+    # already correct, or this trades one wrong answer for another.
+    near = _fixtures_at(0.5)
+    assert json.dumps(_board(monkeypatch, near, within_days=1), sort_keys=True) == \
+        json.dumps(_board(monkeypatch, near, within_days=1, playing_only=False),
+                   sort_keys=True)
+
+
+def test_the_european_tie_is_NAMED_on_a_single_league_board(monkeypatch):
+    """Surviving the gate is not enough: the row has to say which game it is for.
+
+    `_next_fixtures` took the board's own query, so on a single-league board a cup tie in
+    another competition was invisible — the side stayed but its next fixture read as
+    nothing, which looks exactly like the out-of-season rows this change removes.
+    """
+    euro = [{"fixture_id": "fx-dom", "league_id": "eng-l1",
+             "date": (NOW + timedelta(days=2)).isoformat().replace("+00:00", "Z"),
+             "home_team_id": "eng-l1-1", "away_team_id": "other-9",
+             "home_name": "Team eng-l1-1", "away_name": "Someone else"},
+            {"fixture_id": "fx-ucl", "league_id": "ucl", "cross_league": True,
+             "date": (NOW + timedelta(days=4)).isoformat().replace("+00:00", "Z"),
+             "home_team_id": "eng-l1-2", "away_team_id": "esp-ll-3",
+             "home_name": "Team eng-l1-2", "away_name": "A Spanish side"}]
+    rows = _board(monkeypatch, euro, within_days=None, league_id="eng-l1")
+    row = next(r for r in rows if r["team_id"] == "eng-l1-2")
+    nf = row.get("next_fixture") or {}
+    assert nf.get("fixture_id") == "fx-ucl"
+    assert nf.get("opponent") == "A Spanish side"
+    # The chip that says a run earned at home is about to meet a side measured elsewhere.
+    assert nf.get("cross_league") is True

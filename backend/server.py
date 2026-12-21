@@ -48,11 +48,14 @@ import projection_record
 import state_corners
 import formations
 import odds_feed
+import placements as placements_lib
 import possession_splits
 import provider_budget
 import similar_games
 import verified
 import game_state
+import daily_card
+import assistant
 from pick_context import pick_context
 from settlement import settle_pending
 
@@ -841,7 +844,8 @@ def corner_distribution(lam: float, group: str, max_k: int = 30) -> List[dict]:
 def build_markets(lambdas: dict, odds: Dict[str, float],
                   home: Optional[dict] = None, away: Optional[dict] = None,
                   books: Optional[Dict[str, str]] = None,
-                  better: Optional[Dict[str, float]] = None) -> List[dict]:
+                  better: Optional[Dict[str, float]] = None,
+                  drift: Optional[Dict[str, dict]] = None) -> List[dict]:
     """Every market this model can price for one fixture.
 
     THE OVERS COME FIRST AND UNCHANGED. Everything downstream — the value board's ladder,
@@ -878,6 +882,13 @@ def build_markets(lambdas: dict, odds: Dict[str, float],
     # sits on the board all week suppressing a better one the feed found on Tuesday, and
     # no screen says a word.
     better = better or {}
+    # WHICH WAY EACH PRICE HAS MOVED since it was last fetched, keyed as `odds` is.
+    # Optional and empty by default: the boards price dozens of fixtures at a time and
+    # read drift from their own merged document, so only the single-fixture screens pass
+    # it. A key absent from it has no earlier price to compare against — which is not the
+    # same fact as a price that has held, and the row says so by carrying no `drift` at
+    # all rather than a zero.
+    drift = drift or {}
     rows = []
     specs = [("total", "Total", lambdas["total"], TOTAL_LINES),
              ("home", "Home Team", lambdas["home"], TEAM_LINES),
@@ -899,12 +910,16 @@ def build_markets(lambdas: dict, odds: Dict[str, float],
                          # sides is not news, and a nudge that fires on every row is one
                          # nobody reads.
                          "feed_price": better.get(key),
+                         "drift": drift.get(key),
                          "tier": tier_for_ev(ev) if ev is not None else None})
     rows.extend(markets.build_extra_markets(
         lambdas, odds, team_ge=nb_ge, total_ge=poisson_ge, fair_odds=fair_odds,
         ev_percent=ev_percent, tier_for_ev=tier_for_ev,
         team_lines=TEAM_LINES, total_lines=TOTAL_LINES,
-        pairs=markets.pair_counts(home, away) if (home or away) else None))
+        pairs=markets.pair_counts(home, away) if (home or away) else None,
+        # THE TWO MAPS THE OVER PATH ABOVE ALREADY USES. Without them every under on the
+        # site reported no bookmaker and `typed: False` — see build_extra_markets.
+        books=books, better=better, drift=drift))
     return rows
 
 
@@ -912,7 +927,8 @@ def fixture_model_from(home: dict, away: dict, league: dict, odds: Dict[str, flo
                        with_distribution: bool = False,
                        away_league: Optional[dict] = None,
                        books: Optional[Dict[str, str]] = None,
-                       better: Optional[Dict[str, float]] = None) -> dict:
+                       better: Optional[Dict[str, float]] = None,
+                       drift: Optional[Dict[str, dict]] = None) -> dict:
     """The model for one fixture, from documents ALREADY LOADED.
 
     Split out so a screen that prices many fixtures at once can fetch its teams and
@@ -931,7 +947,7 @@ def fixture_model_from(home: dict, away: dict, league: dict, odds: Dict[str, flo
                                away_league.get("avg_shots") or REF_SHOTS,
                                away_league.get("avg_blocked") or 0.0)
     out = {"lambdas": lambdas,
-           "markets": build_markets(lambdas, odds, home, away, books, better),
+           "markets": build_markets(lambdas, odds, home, away, books, better, drift),
            "confidence": confidence_for(home, away)}
     # OPT-IN, because it is ~60 rows per fixture and the boards price dozens at a time.
     # Only the single-fixture screens draw the curve, so only they ask for it.
@@ -947,7 +963,8 @@ async def _league_doc(league_id) -> dict:
 
 async def get_fixture_model(fixture: dict, odds: Dict[str, float],
                             books: Optional[Dict[str, str]] = None,
-                            better: Optional[Dict[str, float]] = None) -> dict:
+                            better: Optional[Dict[str, float]] = None,
+                            drift: Optional[Dict[str, dict]] = None) -> dict:
     home = await db.teams.find_one({"team_id": fixture["home_team_id"]}, {"_id": 0})
     away = await db.teams.find_one({"team_id": fixture["away_team_id"]}, {"_id": 0})
     # EACH SIDE'S OWN LEAGUE, not the fixture's. They are the same for all 27 domestic
@@ -957,7 +974,7 @@ async def get_fixture_model(fixture: dict, odds: Dict[str, float],
     h_league = await _league_doc((home or {}).get("league_id") or fixture["league_id"])
     a_league = await _league_doc((away or {}).get("league_id") or fixture["league_id"])
     return fixture_model_from(home, away, h_league, odds, with_distribution=True,
-                              books=books, better=better,
+                              books=books, better=better, drift=drift,
                               away_league=a_league)
 
 
@@ -1027,6 +1044,24 @@ async def require_member(request: Request) -> dict:
     return user
 
 
+async def require_premium(request: Request) -> dict:
+    """For screens on the premium band.
+
+    NOTHING USES THIS YET, AND THAT IS DELIBERATE. The bands and the tier are built; what
+    premium actually unlocks has not been decided, and gating a screen is the one step
+    that takes something away from people who already pay for it. Wiring this to an
+    endpoint is a one-line change per endpoint when that decision is made.
+
+    STANDARD IS THE DEFAULT, so an account whose tier is missing reads as standard rather
+    than as premium — see billing.TIER_STANDARD for why that direction and not the other.
+    """
+    user = await require_member(request)
+    if (user.get("tier") or billing.TIER_STANDARD) != billing.TIER_PREMIUM:
+        raise HTTPException(status_code=402,
+                            detail="This is on the premium membership")
+    return user
+
+
 class RedeemBody(BaseModel):
     code: str
 
@@ -1093,6 +1128,10 @@ def _public_user(u: dict) -> dict:
             "email": u.get("email"), "picture": u.get("picture"),
             "member": bool(u.get("member")),
             "member_source": u.get("member_source"),
+            # WHICH BAND THEY ARE ON. Absent on every account written before premium
+            # existed, which reads as standard — the same default the gate uses, so the
+            # page and the backend cannot disagree about what somebody has.
+            "tier": u.get("tier") or billing.TIER_STANDARD,
             "grandfathered": bool(u.get("grandfathered")),
             "member_since": u.get("member_since"),
             "subscription_status": u.get("subscription_status"),
@@ -2579,6 +2618,225 @@ async def list_favourite_teams(user: dict = Depends(require_user), within_days: 
     return {"teams": out, "missing": len(favs) - len(out), "within_days": within_days}
 
 
+#: How far ahead a team page looks. A month covers the run a reader is deciding about and
+#: keeps a side in a cup competition from filling the list with one-off ties months away.
+TEAM_PAGE_DAYS = 45
+
+#: Past games shown on a team page. The same 20 the form graph uses, so the two agree.
+TEAM_PAGE_PAST = FAVOURITE_FORM_GAMES
+
+
+def _upcoming_for_team(rows, team_id, now, horizon):
+    """This side's fixtures inside the window, soonest first, each with its opponent.
+
+    A fixture whose date will not parse is DROPPED rather than defaulted to now: a row
+    with no usable kick-off placed at the top of "next up" is the worst possible answer,
+    because it reads as the most imminent game.
+
+    A stored date with no timezone is read as UTC, which is what sync writes; treating it
+    as local would move every kick-off by the container's offset and silently drop the
+    games either side of the window's edges.
+    """
+    out = []
+    for fx in rows or []:
+        try:
+            dt = datetime.fromisoformat((fx.get("date") or "").replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        if dt < now or dt > horizon:
+            continue
+        is_home = fx.get("home_team_id") == team_id
+        out.append({
+            "fixture_id": fx.get("fixture_id"), "date": fx.get("date"),
+            "round": fx.get("round"), "is_home": is_home,
+            "opponent": (fx.get("away_name") if is_home else fx.get("home_name")) or "",
+            # The OPPONENT'S id as well as their name, so the next page is one tap away
+            # and the reader can walk a run of fixtures without going back to a board.
+            "opponent_id": fx.get("away_team_id") if is_home else fx.get("home_team_id"),
+            "league_id": fx.get("league_id"),
+        })
+    out.sort(key=lambda f: str(f["date"] or ""))
+    return out
+
+
+@api_router.get("/team/{team_id}")
+async def team_page(team_id: str, within_days: int = TEAM_PAGE_DAYS,
+                    user: dict = Depends(get_current_user)):
+    """One side on its own: its venue splits, its last games, and what is coming up.
+
+    WHY THIS EXISTS. Every board on this site names two teams and links to the fixture
+    between them, so the only way to ask "what else has this side got on" was to go back
+    to a list and search for them. A team name is the most clicked-looking text on the
+    page and it went nowhere.
+
+    NO GATE BEYOND WHAT THE FIXTURE PAGE ALREADY SHOWS. The splits and the per-game
+    corner counts are the same numbers `/fixtures/{id}` serves to everyone; there are no
+    prices here at all, so there is nothing to blur. A price belongs to a fixture and a
+    bookmaker, not to a team.
+
+    UPCOMING FIXTURES ARE THE POINT, so a side with none comes back with an empty list
+    and a reason rather than a 404 — a team between seasons, or one whose league has
+    stopped syncing, is a different thing from a team that does not exist, and collapsing
+    the two is how "no such team" ends up on screen for a side the reader was just
+    looking at.
+    """
+    team = await db.teams.find_one({"team_id": team_id}, {"_id": 0})
+    if not team:
+        raise HTTPException(status_code=404, detail="No such team")
+
+    league = await db.leagues.find_one({"league_id": team.get("league_id")}, {"_id": 0}) or {}
+    now = datetime.now(timezone.utc)
+    horizon = now + timedelta(days=max(1, min(within_days, 120)))
+    rows = await db.fixtures.find(
+        {"$or": [{"home_team_id": team_id}, {"away_team_id": team_id}]},
+        {"_id": 0}).to_list(500)
+
+    upcoming = _upcoming_for_team(rows, team_id, now, horizon)
+
+    return {
+        "team_id": team_id,
+        "name": team.get("name", ""),
+        "league_id": team.get("league_id"),
+        "league_name": league.get("name", ""),
+        "current_season": league.get("season"),
+        "league_avg_corners": league.get("avg_corners"),
+        "real_samples": team.get("real_samples", 0),
+        # Same three venues and four windows the fixture page shows, from the same helper,
+        # so a number here can be checked against a number there.
+        "splits": {sp: {str(w): team_split(_src(team), sp, w) for w in [3, 5, 10, 0]}
+                   for sp in ["home", "away", "overall"]},
+        "form": _favourite_team_form(team, TEAM_PAGE_PAST),
+        "fixtures": upcoming,
+        "within_days": within_days,
+    }
+
+
+#: How far ahead a league page looks. A fortnight is the next round or two in most
+#: competitions, which is what "what is on in this league" means to a reader. A season's
+#: worth of fixtures is a different page and nobody has asked for one.
+LEAGUE_PAGE_DAYS = 14
+
+
+def _upcoming_in_league(rows, now, horizon):
+    """Every fixture in the window, soonest first, with BOTH sides named.
+
+    This is the league's view of the same rows `_upcoming_for_team` reads, and it cannot
+    share that helper: a team page says "v Brighton" because it already knows whose page
+    it is, and a league page has no such side, so each row has to carry both names and
+    both ids.
+
+    A fixture whose date will not parse is DROPPED for the reason given over there: a row
+    with no usable kick-off sorts to the top of a list headed "next up" and so reads as
+    the most imminent game in the competition.
+    """
+    out = []
+    for fx in rows or []:
+        try:
+            dt = datetime.fromisoformat((fx.get("date") or "").replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        if dt < now or dt > horizon:
+            continue
+        out.append({
+            "fixture_id": fx.get("fixture_id"),
+            "date": fx.get("date"),
+            "round": fx.get("round"),
+            "home_name": fx.get("home_name") or "",
+            "away_name": fx.get("away_name") or "",
+            # Both team ids, so a reader can walk league -> fixture -> team -> league
+            # without going back through a board to find the side they just read about.
+            "home_team_id": fx.get("home_team_id"),
+            "away_team_id": fx.get("away_team_id"),
+        })
+    out.sort(key=lambda f: str(f["date"] or ""))
+    return out
+
+
+@api_router.get("/league/{league_id}")
+async def league_page(league_id: str, within_days: int = LEAGUE_PAGE_DAYS,
+                      user: dict = Depends(get_current_user)):
+    """One competition on its own: its corner level, its sides ranked, and what is next.
+
+    WHY THIS EXISTS, and it is the same gap the team page filled. Every board and every
+    fixture header on this site names a league and a country, and that text went nowhere
+    — so "what else is on in the Eerste Divisie" meant going back to a list and filtering
+    it. The league name sits beside the team names, which ARE links, which makes it read
+    as the one broken link on the page.
+
+    NOT /leagues/{id}/fixtures, WHICH ALREADY EXISTS. That endpoint prices every fixture
+    through `get_fixture_model`, and one fixture takes seconds on this container — a
+    twenty-game round would time the page out before it drew anything. A league page is a
+    place to START from, so it answers from stored documents only: no model, no odds, no
+    EV. The prices are one tap away on each fixture's own page, which is where a price
+    belongs anyway, because it belongs to a bookmaker and a market rather than a league.
+
+    THE TABLE IS SEASON-TO-DATE, not a window. A league page is the wider view by
+    definition — the fixture page and the team page both carry the last 3/5/10 — so
+    narrowing it here would give the reader a third slightly different version of a
+    number they have already seen twice. Home and away come along because the rank is on
+    the overall figure and a side can be a different team at each venue.
+
+    NAME AND COUNTRY COME FROM THE METADATA, not the stored document, for the reason
+    spelled out in `/leagues`: a league doc is only rewritten when that league next
+    syncs, so a freshly added competition would render with an empty country for hours.
+    The collection is a cache of the metadata here, not the source of truth.
+
+    A COMPETITION IN THE METADATA BUT NOT YET SYNCED IS NOT A 404. It has a name and a
+    country and no games, which is a real thing to show; collapsing it into "no such
+    league" is how a reader gets told a competition does not exist while they are reading
+    its name on the page they came from.
+    """
+    league = await db.leagues.find_one({"league_id": league_id}, {"_id": 0})
+    meta = LEAGUE_META.get(league_id) or {}
+    if not league and not meta:
+        raise HTTPException(status_code=404, detail="No such league")
+    league = league or {}
+
+    now = datetime.now(timezone.utc)
+    horizon = now + timedelta(days=max(1, min(within_days, 120)))
+    teams, rows = await asyncio.gather(
+        db.teams.find({"league_id": league_id}, {"_id": 0}).to_list(200),
+        db.fixtures.find({"league_id": league_id}, {"_id": 0}).to_list(500),
+    )
+
+    table = []
+    for t in teams:
+        src = _src(t)
+        overall = team_split(src, "overall", 0)
+        table.append({
+            "team_id": t.get("team_id"),
+            "name": t.get("name", ""),
+            "played": overall["played"],
+            "for_avg": overall["for_avg"],
+            "against_avg": overall["against_avg"],
+            "total_avg": overall["total_avg"],
+            "home": team_split(src, "home", 0),
+            "away": team_split(src, "away", 0),
+            "real_samples": t.get("real_samples", 0),
+        })
+    # Corners won, most first, and the NAME breaks the tie rather than the collection's
+    # order: two sides on the same average would otherwise swap places between requests.
+    table.sort(key=lambda r: (-(r["for_avg"] or 0), r["name"]))
+
+    return {
+        "league_id": league_id,
+        "name": meta.get("name") or league.get("name") or league_id,
+        "country": meta.get("country") or league.get("country", ""),
+        "tier": meta.get("tier"),
+        "is_cup": cups.is_cup(league_id),
+        "season": league.get("season"),
+        "avg_corners": league.get("avg_corners"),
+        "avg_shots": league.get("avg_shots"),
+        "teams": table,
+        "fixtures": _upcoming_in_league(rows, now, horizon),
+        "within_days": within_days,
+    }
+
+
 @api_router.post("/favourites/teams/{team_id}")
 async def add_favourite_team(team_id: str, user: dict = Depends(require_user)):
     """Idempotent — following twice is a double tap, not an error."""
@@ -3144,6 +3402,14 @@ async def public_config():
             # lookup rather than a Stripe round trip per visitor. None when Stripe cannot
             # be read, and the page falls back to its own copy rather than showing blanks.
             "plan_prices": await asyncio.to_thread(billing.plan_prices),
+            # WHICH BAND BUYS WHICH TIER, and the tiers that have any band configured.
+            # Served rather than hardcoded for the same reason `plans` is: the page groups
+            # the buttons into columns, and a column whose bands have no price behind them
+            # is a column that should not be drawn. Setting a premium price on Render is
+            # what makes the premium column appear.
+            "plan_tiers": {p: billing.tier_for(p) for p in billing.available_plans()},
+            "tiers": billing.available_tiers(),
+            "plan_labels": {p: billing.PLANS[p]["label"] for p in billing.available_plans()},
             # THE OFFER, from the backend rather than hardcoded in the bundle, so changing
             # TRIAL_DAYS on Render changes what the page PROMISES at the same moment it
             # changes what checkout DOES. A page advertising ten free days against a
@@ -3184,7 +3450,7 @@ async def health():
     screens = {}
     if db_ok:
         try:
-            built = {d["_id"]: d for d in await db.screens.find({}, {"payload": 0}).to_list(50)}
+            built = {d["_id"]: d for d in await db.screens.find({}, {"payload": 0}).to_list(None)}
             screens = {name: bool(built.get(name)) and not await _screen_is_stale(built[name])
                        for name in SCREENS}
         except Exception:                                     # noqa: BLE001
@@ -3421,6 +3687,123 @@ async def add_pick(body: ManualPickBody, token: Optional[str] = None):
     return doc
 
 
+class CardPickRow(BaseModel):
+    """One rung of a posted card, exactly as daily_card.pick_bodies emits it."""
+    fixture_id: Optional[str] = None
+    league_id: str
+    home: str
+    away: str
+    kickoff: Optional[str] = None
+    market_key: str
+    plus: int
+    price: float
+    ev: Optional[float] = None
+    prob: Optional[float] = None
+    fair_odds: Optional[float] = None
+    margin: Optional[float] = None
+
+
+class CardPicksBody(BaseModel):
+    day: str                        # YYYY-MM-DD, the local day the card was posted for
+    picks: List[CardPickRow]
+    channel: str = "ev"             # which channel it went to, for splitting the record
+
+
+@api_router.post("/picks/card")
+async def log_card_picks(body: CardPicksBody, token: Optional[str] = None):
+    """Log a whole posted card to the ledger, so the channel's record settles itself.
+
+    WHY THIS EXISTS. /picks has taken a single manual pick since it was written, and the
+    ledger is still empty: `{"picks": 0, "settled": 0}`. Every figure published on /join
+    has therefore been typed in from a hand tally, and a day nobody tallies is a day of
+    results that no longer exist — the card of 18 December cannot be graded at all,
+    because the boards it came off were never snapshotted and nothing recorded what went
+    out. A card is twenty-odd rungs; logging them one call at a time is why it never
+    happened.
+
+    THE MAPPING IS value_pick_market's, NOT A NEW ONE. Each rung arrives with the
+    board's own `market_key` and is mapped onto settlement's fields by the same function
+    that freezes value picks. That is the function settlement already grades against, so
+    a card rung settles by exactly the path a frozen pick does — including the line
+    convention, where a team market is stored as "X+" and a total at the handle as typed.
+    Writing a second mapping here is how one of them ends up half a corner out.
+
+    IDEMPOTENT, because a card gets regenerated and re-posted. The natural key is the bet
+    itself — fixture, market, line, direction — so re-sending the same card updates
+    nothing and inserts nothing, and re-sending it after the board moved inserts only the
+    rungs that are new. Without this, every regeneration would double the day's stake.
+
+    TOKEN-GATED for the same reason /picks is: this writes the record the site publishes.
+    """
+    _check_tools_token(token)
+    try:
+        datetime.fromisoformat(body.day)
+    except Exception:
+        raise HTTPException(status_code=400, detail="day must be YYYY-MM-DD")
+
+    now = datetime.now(timezone.utc).isoformat()
+    inserted, skipped, rejected = 0, 0, []
+
+    for row in body.picks:
+        label = f"{row.plus}+ {row.market_key} ({row.home} v {row.away})"
+        if row.league_id not in MANAGED_LEAGUE_IDS:
+            rejected.append({"pick": label, "reason": f"unknown league '{row.league_id}'"})
+            continue
+        if row.price <= 1.0:
+            rejected.append({"pick": label, "reason": "price must be greater than 1.0"})
+            continue
+        # REFUSED RATHER THAN POSTED AND UNGRADEABLE. A both-teams or unparseable market
+        # has no settlement path, and a pick that can never settle is the one thing a
+        # ledger must not contain — it sits pending for ever and quietly shrinks the
+        # denominator every figure is computed against.
+        market = value_pick_market(row.market_key, row.home.strip(), row.away.strip())
+        if market is None:
+            rejected.append({"pick": label, "reason": f"market '{row.market_key}' cannot be settled"})
+            continue
+        # A rung the card would not print must not reach the ledger either: the record
+        # has to be the record of what was POSTED, and the ceiling is part of that.
+        if not (daily_card.MIN_ODDS <= row.price <= daily_card.MAX_ODDS):
+            rejected.append({"pick": label,
+                             "reason": f"price {row.price:.2f} outside the card's "
+                                       f"{daily_card.MIN_ODDS:.2f}-{daily_card.MAX_ODDS:.2f}"})
+            continue
+
+        key = (f"{row.fixture_id or ''}:{market['market']}:{market['line']}:"
+               f"{market['direction']}")
+        doc = {
+            "pick_id": str(uuid.uuid4()), "auto": False,
+            "league_id": row.league_id,
+            "league_name": COMPETITION_META[row.league_id]["name"],
+            "date": body.day, "home": row.home.strip(), "away": row.away.strip(),
+            "line": market["line"], "market": market["market"],
+            "direction": market["direction"], "team": market["team"],
+            "venue": market["venue"], "subject": market["subject"],
+            "odds": round(row.price, 2),
+            "market_key": row.market_key, "plus": row.plus,
+            "ev": row.ev, "model_prob": row.prob, "fair_odds": row.fair_odds,
+            "margin": row.margin,
+            "signal": f"{body.channel}_card", "selected_by": "card",
+            "card_key": key, "card_day": body.day,
+            "status": settlement.PENDING,
+            "created_at": now,
+        }
+        if row.fixture_id:
+            doc["fixture_id"] = row.fixture_id
+        if row.kickoff:
+            doc["kickoff"] = row.kickoff
+        res = await db.picks.update_one(
+            {"card_key": key, "card_day": body.day},
+            {"$setOnInsert": doc}, upsert=True)
+        if res.upserted_id is not None:
+            inserted += 1
+        else:
+            skipped += 1
+
+    return {"day": body.day, "channel": body.channel, "received": len(body.picks),
+            "logged": inserted, "already_logged": skipped,
+            "rejected": len(rejected), "details": rejected[:50]}
+
+
 @api_router.delete("/picks/{pick_id}")
 async def delete_pick(pick_id: str, token: Optional[str] = None):
     """Remove a mis-typed pick. Token-gated for the same reason as adding one.
@@ -3436,9 +3819,27 @@ async def delete_pick(pick_id: str, token: Optional[str] = None):
 
 
 @api_router.get("/picks")
-async def get_picks(user: dict = Depends(get_current_user)):
+async def get_picks(user: dict = Depends(get_current_user),
+                    channel: Optional[str] = None, limit: int = 500):
+    """The curated board by default; a channel's card record when asked for one.
+
+    THE TWO RECORDS ARE NOT ONE RECORD, and merging them would misreport both. The picks
+    logged by hand are the ones actually sent to VIP — a dozen a week, chosen, and the
+    thing /join advertises. The EV card is twenty-odd angles a day, posted as angles
+    rather than tips, and explicitly "not necessarily good tips". Averaging the second
+    into the first would publish a blended ROI that describes neither product, and it
+    would do it silently, by volume: the card outnumbers the picks about twenty to one.
+
+    So /picks still answers exactly what it answered before card logging existed, and a
+    card record is a thing you ask for by name.
+    """
     # auto-tracked Daily 2 picks live on their own ledger (/ledger), not the curated board
-    picks = await db.picks.find({"auto": {"$ne": True}}, {"_id": 0}).to_list(500)
+    query: dict = {"auto": {"$ne": True}}
+    if channel:
+        query["signal"] = f"{channel}_card"
+    else:
+        query["selected_by"] = {"$ne": "card"}
+    picks = await db.picks.find(query, {"_id": 0}).to_list(max(1, min(limit, 5000)))
     picks.sort(key=lambda p: (p.get("date") or "", p.get("kickoff") or "", p.get("home") or p.get("team") or ""))
     for p in picks:
         p["profit"] = _pick_profit(p)
@@ -3676,35 +4077,35 @@ def value_pick_day(when: Optional[datetime] = None) -> str:
 def value_pick_market(key: str, home: str, away: str):
     """Map a market key onto the fields settlement.resolve_market grades, or None.
 
-    RETURNS None RATHER THAN A GUESS. settlement cannot grade a team-corner under from
-    `resolve_market`'s team_corners branch, which forces direction "over", and
-    parse_market_key does not recognise `both_*` at all. Freezing either anyway would put
-    a bet on the card that can never settle, which is the one failure a ledger must not
-    have.
+    RETURNS None RATHER THAN A GUESS. parse_market_key does not recognise `both_*` at
+    all, so a both-teams rung still cannot be written down: nothing grades "both sides
+    reached N" and freezing one would put a bet on the card that can never settle, which
+    is the one failure a ledger must not have.
 
-    WHAT IT NO LONGER MEANS. This used to read "build_markets emits overs only", and that
-    sentence went stale when #374 widened the ladder to `home_under` / `away_under` /
-    `total_under` and `both`. The guard here held — nothing ungradeable was ever frozen —
-    but the Telegram path does not come through here, so those groups reached a message
-    and were printed as the opposite bet while being absent from every settled record.
-    bot_cards.POSTABLE_GROUPS is the matching guard on that side; the test that ties the
-    two together is TestNothingIsPostedThatCannotBeGraded.
+    UNDERS ARE ACCEPTED NOW, AND THAT IS A REAL CHANGE. This refused every direction but
+    "over", because resolve_market's team_corners branch forced "over" and would have
+    settled a team under as its own opposite — every loser recorded as a winner. That
+    branch honours the claim's direction now, and asian_total always did, so both halves
+    of a total or team market can be frozen and settled.
+
+    What that unlocks is the strike-rate test: verified.record_at counts in the claim's
+    own direction too, so an under can be checked against both sides' records exactly as
+    an over is. Before this, build_markets priced unders that nothing could grade and
+    nothing could evaluate — on one board, 180 of them cleared the EV floor.
     """
     parsed = parse_market_key(key)
     if parsed is None:
         return None
     group, direction, line = parsed
-    if direction != "over":
-        return None
     if group == "total":
         # Graded against the match total at the line as typed, so a whole line can push.
         # `team` still names a side because settlement resolves which side's corners are
         # "team" from it; for a total the two sides sum either way round.
-        return {"market": "asian_total", "line": line, "direction": "over",
+        return {"market": "asian_total", "line": line, "direction": direction,
                 "team": home, "venue": "home", "subject": "match"}
     # Stored as "X+" because that is what resolve_market's team_corners branch expects:
-    # it grades `line - 0.5` as an over, so 5.5 has to be written down as 6.
-    return {"market": "team_corners", "line": line + 0.5, "direction": "over",
+    # it grades `line - 0.5` in the claim's own direction, so 5.5 is written down as 6.
+    return {"market": "team_corners", "line": line + 0.5, "direction": direction,
             "team": home if group == "home" else away,
             "venue": group, "subject": "team"}
 
@@ -3900,6 +4301,26 @@ SCREEN_SCHEMA = 6   # 4: fixture-board angles gained `mismatch`, and rows gained
 # Must match TOP_TEAMS_LIMIT in frontend/src/components/BestTeams.jsx, or that screen
 # misses its cache on every visit.
 TOP_TEAMS_LIMIT = 60
+
+#: HOW LONG A FAILED BUILD IS LEFT ALONE, and why this has to live in the database.
+#
+# `_refreshing` below already stops two rebuilds of one screen running at once, and that
+# is enough for a build that RAISES: the `finally` clears the name and the next visitor
+# gets a fresh attempt. It is no help at all for a build that takes the PROCESS with it.
+#
+# Seen on 12 December: a combined rebuild was started, the worker was killed under it, and
+# the instance then answered exactly one request before dying again — ten times over. The
+# note on `_screen` already describes the shape ("the outage feeds itself") and the fix it
+# describes — serve stale, rebuild in the background — stops the REQUEST hanging but not
+# the process dying. `_combined_rows` loads every team document five times over, and when
+# that is killed it takes the serving worker with it.
+#
+# A set in memory cannot break that loop, because the memory holding it is what died. So
+# the attempt is written to the screen document BEFORE the build starts, and a restarted
+# worker reads it back and declines. Stale is served instead, which is the whole point of
+# the cache; what the reader loses is some movement on one board, against a site that
+# answers at all.
+SCREEN_RETRY_COOLDOWN_MINUTES = 20
 _building_screen = contextvars.ContextVar("building_screen", default=False)
 _screen_locks: Dict[str, asyncio.Lock] = {}
 
@@ -3914,6 +4335,180 @@ async def _screen_chase():
 
 async def _screen_mismatches():
     return await top_mismatches(within_days=7, limit=30, user={})
+
+
+#: Every (within_days, min_hits) pair the Perfect Games page can ask for.
+#:
+#: SIX BOARDS COST NO EXTRA SCAN. `perfect_games` reads two things: `streaks`, which is
+#: already prebuilt at both 4-of-5 and 5-of-5 (see STREAK_PRESETS), and
+#: `_all_mismatches`, which scans the whole team collection with WIDE_TEAM_PROJECTION —
+#: the scan `_screen_mismatches` ALREADY makes in the nightly pass. `_rebuild_screens`
+#: runs inside `_teams_scope()`, where an identical scan happens once, so these six reuse
+#: it and add nothing to the build.
+#:
+#: Live, each request WAS that scan. /api/perfect-games took 235 SECONDS on 14 December
+#: with the page's own defaults (within_days=7, min_hits=4, limit=30) and returned a
+#: correct 65KB board that no browser waited for. The page's `.catch(() => setRows([]))`
+#: then rendered "No fixture has both a run and a favourable matchup in this window",
+#: which blames the filter for a timeout — the same bug lib/boardError.js was written for.
+#:
+#: Must match WINDOWS x RUNS in frontend/src/components/PerfectGames.jsx.
+PERFECT_PRESETS = ((3, 4), (3, 5), (7, 4), (7, 5), (14, 4), (14, 5))
+
+
+def _perfect_screen_name(within_days: int, min_hits: int) -> Optional[str]:
+    """The screen holding one Perfect Games filter pair, or None when it is not prebuilt."""
+    if (within_days, min_hits) not in PERFECT_PRESETS:
+        return None
+    return f"perfect_{within_days}d_{min_hits}of5"
+
+
+def _screen_perfect_games_for(within_days: int, min_hits: int):
+    """A builder for one pair, closed over its arguments like _screen_streaks_for, so the
+    screen's name and the board it holds cannot drift apart.
+
+    Built at the endpoint's own cap of 100 rather than the page's 30: `limit` is applied
+    at the very end of `perfect_games` and is not part of the computation, so one board
+    answers every limit the page asks for.
+    """
+
+    async def build():
+        return await perfect_games(within_days=within_days, min_hits=min_hits,
+                                   limit=100, user={})
+
+    return build
+
+
+#: THE PROJECTED CORNERS PAGE, prebuilt — because live it does not answer at all.
+#:
+#: MEASURED 18 DECEMBER. /api/fixture-board?days=7 runs the SAME `_fixture_projections(7)`
+#: scan this page runs, and it did not answer in 280 SECONDS: the connection never
+#: completed. The Projected page's own default is days=7, and `api.projections` had no
+#: timeout, so the page sat on its loading row for ever. Third time this exact shape has
+#: been found — see PERFECT_PRESETS for 235 seconds and STREAK_PRESETS for 213.8.
+#:
+#: WHY THE SORT IS NOT PART OF THE KEY. `projections` calls `_fixture_projections(days)`,
+#: then sorts the result, then applies `limit` — so the scan depends on the WINDOW alone
+#: and the four sorts are a list sort over rows already in hand. Prebuilding per sort
+#: would multiply the only expensive part by four to save nothing, so a screen holds the
+#: endpoint's payload for its window at the default sort and the other three sorts of the
+#: same window are served by re-sorting it. That is why `_projection_screen_name` takes no
+#: sort: a name that accepted one would imply four boards exist when there is one.
+#:
+#: THREE WINDOWS, NOT FIVE. The page offers 3, 7, 14, 21 and 28; its own comment says the
+#: last two exist "for looking past an international break", which is a question asked
+#: occasionally rather than on arrival. Those two still compute live — now behind a 45s
+#: timeout, so they fail with a message instead of hanging.
+#:
+#: Must match the head of DAYS in frontend/src/pages/Projections.jsx.
+PROJECTION_PRESETS = (3, 7, 14)
+
+
+def _projection_screen_name(days: int) -> Optional[str]:
+    """The screen holding one window of the Projected board, or None when it is live.
+
+    Takes no `sort` on purpose — see PROJECTION_PRESETS. The window is the whole of the
+    cost and the whole of the key.
+    """
+    if int(days) not in PROJECTION_PRESETS:
+        return None
+    return f"projections_{int(days)}d"
+
+
+def _screen_projections_for(days: int):
+    """A builder for one window, closed over it like _screen_perfect_games_for.
+
+    Built at PROJECTION_MAX_ROWS rather than the page's first page of 200, because `limit`
+    is applied at the very end of `projections` and is not part of the computation — so
+    one board answers every limit the page asks for, including "show more".
+
+    `user={}` builds the MEMBER view. The endpoint trims it per tier on the way out, so a
+    board built for the signed-out view would have to be rebuilt for everybody else; built
+    this way round, the trimming still happens per request.
+    """
+
+    async def build():
+        return await projections(days=days, sort="total",
+                                 limit=PROJECTION_MAX_ROWS, user={})
+
+    return build
+
+
+def _value_finish(rows: list) -> tuple:
+    """Order the value board and stamp each row's note. Returns (rows, counts).
+
+    IN A FUNCTION BECAUSE TWO PATHS PRODUCE THIS BOARD — the live build and the cached
+    board refiled to one day. Written twice they drift, and the drift is invisible: both
+    return a plausible board, ordered differently, and nothing fails.
+
+    CREDIBILITY BEFORE SIZE, and this is the fix rather than a nicety. Ranking by EV alone
+    ranks by how far the model disagrees with the market, so the head of the board was the
+    model's worst errors — a screen whose first rows are the ones least worth backing,
+    under a footnote saying as much. The believable edges now come first, each band still
+    ordered by size within itself, and nothing is dropped: a +300% row is still on the
+    board, at the bottom, saying why it is there.
+    """
+    order = {s: i for i, s in enumerate(VALUE_STATUS_ORDER)}
+    rows.sort(key=lambda r: (order.get(r["status"], 99),
+                             CREDIBILITY_ORDER.get(
+                                 (r["best"] or {}).get("credibility"), 0),
+                             -(r["best"]["ev"] if r["best"] else 0),
+                             r.get("date") or ""))
+    counts = {}
+    for r in rows:
+        r["note"] = (_orphan_note(r["priced_at"]) if r["status"] == "no_fixture"
+                     else VALUE_STATUS_NOTE.get(r["status"], ""))
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    return rows, counts
+
+
+def _value_board_for_day(cached: list, day: str):
+    """The cached board refiled to one day, or None when the cache cannot answer honestly.
+
+    A DAY IS THE CACHED BOARD FILTERED, NOT A BOARD OF ITS OWN. The day picker is how the
+    channel card gets posted, so "Today" is the most-asked question this board gets — and
+    it was the one still taking a minute, because `day` fell through the cache gate. Every
+    cached row already carries its date, and the live path's day branch does nothing to a
+    row but restamp the non-matching ones `outside_window`, so the same answer is a filter
+    away.
+
+    IT REFUSES A DAY THE CACHE DID NOT REACH. The board models in kick-off order up to
+    VALUE_MODEL_CAP, so today and the days just after it are complete while a day near the
+    far end of the window can be entirely `not_modelled`. Serving that would answer a
+    question about Saturday's prices with "this board goes as far as the next 60
+    kick-offs" on every row — worse than the minute the live path takes to answer it
+    properly. So any `not_modelled` row on the asked-for day sends the request to the live
+    path instead.
+    """
+    mine = [r for r in cached if local_day(r.get("date")) == day]
+    if not mine or any(r.get("status") == "not_modelled" for r in mine):
+        return None
+    out = [dict(r) if local_day(r.get("date")) == day
+           else {**r, "status": "outside_window"}
+           for r in cached]
+    return _value_finish(out)[0]
+
+
+VALUE_SCREEN = "value_board"
+VALUE_SCREEN_DAYS = 30
+VALUE_SCREEN_FLOOR = -100.0
+VALUE_SCREEN_ROWS = 100
+
+
+async def _screen_value_board():
+    """The Value tab's first paint, built in advance. See VALUE_SCREEN.
+
+    `user={}` stands in for a member. The board is `require_member` and returns its rows
+    without going through `_preview`, so there is no per-tier trimming to preserve — the
+    gate is on the endpoint and this never bypasses it: a request still has to pass
+    require_member before anything here is read.
+
+    Built at VALUE_SCREEN_ROWS rather than the page's 40, because `limit` is applied on
+    the endpoint's last line and is not part of the computation, so one board answers
+    every limit the page asks for.
+    """
+    return await value_board(within_days=VALUE_SCREEN_DAYS, min_ev=VALUE_SCREEN_FLOOR,
+                             limit=VALUE_SCREEN_ROWS, user={})
 
 
 # The streak board's three venue tabs, each prebuilt.
@@ -3937,14 +4532,68 @@ async def _screen_mismatches():
 STREAK_SCREENS = {"home": "streaks", "away": "streaks_away",
                   "overall": "streaks_overall"}
 
+#: EVERY PRESET THE PAGE OFFERS, not just the one that was cached.
+#:
+#: Measured 12 December, all leagues, 5/5 overall team corners: the cached board answers
+#: in 10.1s and the IDENTICAL computation answers in 213.8s when one parameter pushes it
+#: off the cache — same 226 rows, 21x the time. Until now exactly three boards were built
+#: (5/5, over, team, one per venue), so of roughly 288 combinations the page can ask for,
+#: three were fast. Reported, accurately, as "it works until you change the filter".
+#:
+#: WHY THIS IS AFFORDABLE NOW AND WAS NOT BEFORE. The cost is the team scan, not the
+#: walk, and `_rebuild_screens` now runs inside `_teams_scope()` — so N boards share ONE
+#: scan instead of paying for N. The note on that scope warns it pins a copy in memory
+#: for the duration rather than freeing it per board, which is true and is the reason it
+#: was left alone on an instance that keeps restarting. What that note does not say, and
+#: what makes this safe: the peak is still ONE scan. Every uncached request already holds
+#: exactly that, for as long as it runs. Holding it longer does not hold more. What is
+#: added per board is its payload, a few hundred rows.
+#:
+#: Matches PRESETS in frontend/src/components/StreakFinder.jsx. A preset here that the
+#: page cannot ask for is a board nobody reads; one there and missing here is a filter
+#: that takes three and a half minutes, which is what this is fixing.
+STREAK_PRESETS = ((5, 4), (5, 5), (10, 7), (10, 8), (10, 9), (10, 10), (15, 11), (20, 15))
 
-def _screen_streaks_for(side: str):
-    """A builder for one venue. Closed over `side` rather than registered three times by
-    hand, so the arguments cannot drift apart between the three — which is the exact
-    class of bug this whole block exists to fix."""
+#: The metrics worth prebuilding. `team` is the default and `shots` is the other one the
+#: metric control offers — both were reported. `conceded`, `match` and the shots variants
+#: stay live for now: each one added is another board in the nightly pass, and these two
+#: are what the page opens on.
+STREAK_SUBJECTS_CACHED = ("team", "shots")
+
+
+def _streak_screen_name(side: str, window: int, min_hits: int, subject: str) -> str:
+    """The screen holding one filter combination, or None when it is not prebuilt.
+
+    The three ORIGINAL names are kept exactly as they were — /api/health's
+    `screens_fresh` keys are read by things outside this file, and renaming the home
+    board to fit a scheme would shift them for no gain.
+    """
+    if (window, min_hits) == (5, 5) and subject == "team" and side in STREAK_SCREENS:
+        return STREAK_SCREENS[side]
+    if (window, min_hits) not in STREAK_PRESETS or subject not in STREAK_SUBJECTS_CACHED:
+        return None
+    if side not in STREAK_SCREENS:
+        return None
+    return f"streaks:{side}:{window}-{min_hits}:{subject}"
+
+
+def _screen_streaks_for(side: str, window: int = 5, min_hits: int = 5,
+                        subject: str = "team"):
+    """A builder for one combination. Closed over its arguments rather than registered by
+    hand, so they cannot drift apart between boards — which is the exact class of bug
+    this whole block exists to fix.
+
+    `min_line` follows the subject because the ladders do: a shots run starts at 9 where
+    a corner run starts at 3, and prebuilding a shots board with the corner floor would
+    cache a board the page never asks for. It must match MIN_LINE in
+    frontend/src/lib/streakMetrics.js.
+    """
+    min_line = 9 if subject in ("shots", "shots_conceded") else 3
+
     async def build():
-        return await streaks(league_id="all", side=side, window=5, min_hits=5,
-                             min_line=3, direction="over", subject="team", user={})
+        return await streaks(league_id="all", side=side, window=window,
+                             min_hits=min_hits, min_line=min_line, direction="over",
+                             subject=subject, user={})
     return build
 
 
@@ -4079,9 +4728,26 @@ SCREENS = {
     "fixture_board": _screen_fixture_board,
     "chase": _screen_chase,
     "mismatches": _screen_mismatches,
-    # All three venue tabs — see STREAK_SCREENS for why one was not enough.
-    **{name: _screen_streaks_for(side)
-       for side, name in STREAK_SCREENS.items()},
+    # EVERY WINDOW x RUN THE PERFECT GAMES PAGE OFFERS. Six boards that share the team
+    # scan `mismatches` above already makes — see PERFECT_PRESETS for the 235 seconds
+    # this replaces.
+    **{_perfect_screen_name(d, h): _screen_perfect_games_for(d, h)
+       for (d, h) in PERFECT_PRESETS},
+    # THE THREE WINDOWS THE PROJECTED PAGE OPENS ON. One scan each, shared with every
+    # other board in the pass through _teams_scope. See PROJECTION_PRESETS for the 280
+    # seconds this replaces, and for why the four sorts are not four boards.
+    **{_projection_screen_name(d): _screen_projections_for(d)
+       for d in PROJECTION_PRESETS},
+    # THE VALUE TAB'S FIRST PAINT. The one board on the site that is the paid product, and
+    # the one that answered a spinner. See VALUE_SCREEN.
+    VALUE_SCREEN: _screen_value_board,
+    # EVERY VENUE x PRESET x CACHED SUBJECT, which is 48 boards where it used to be 3.
+    # See STREAK_PRESETS for the measurement that made three indefensible and for why
+    # 48 costs one team scan rather than 48.
+    **{_streak_screen_name(side, w, h, subj): _screen_streaks_for(side, w, h, subj)
+       for side in STREAK_SCREENS
+       for (w, h) in STREAK_PRESETS
+       for subj in STREAK_SUBJECTS_CACHED},
     # THE HOME PAGE. Last to be added and the one that mattered most — see _screen_browse.
     "browse": _screen_browse,
     "angle_board": _screen_angle_board,
@@ -4175,7 +4841,39 @@ async def _screen_is_stale(doc: dict) -> bool:
     return (datetime.now(timezone.utc) - built).total_seconds() > SCREEN_STALE_HOURS * 3600
 
 
+def _retry_cooldown_left(cached: Optional[dict]) -> float:
+    """Seconds still to wait before this screen may be built again. 0 means go ahead.
+
+    Read from `last_attempt_at`, which `_build_screen` writes BEFORE it builds — so an
+    attempt that never came back is indistinguishable from one that failed, which is
+    exactly right. A killed process leaves no other trace.
+    """
+    at = _iso_to_dt((cached or {}).get("last_attempt_at"))
+    if at is None:
+        return 0.0
+    waited = (datetime.now(timezone.utc) - at).total_seconds()
+    return max(0.0, SCREEN_RETRY_COOLDOWN_MINUTES * 60 - waited)
+
+
+async def _screen_exists(name: str) -> bool:
+    """Whether a screen has a payload to serve, without asking for one.
+
+    A DOCUMENT IS NOT A PAYLOAD: `_build_screen` stamps `last_attempt_at` before it
+    builds, so a screen whose first build was killed leaves a row with the mark and
+    nothing else. Only `built_at` marks a build that finished.
+    """
+    doc = await db.screens.find_one({"_id": name}, {"built_at": 1})
+    return bool(doc and doc.get("built_at"))
+
+
 async def _build_screen(name: str) -> dict:
+    # STAMPED BEFORE THE BUILD, NOT AFTER, because the failure this guards against never
+    # reaches an `after`. A build that is killed must still leave the mark that stops the
+    # next worker repeating it; one that succeeds overwrites the whole document below.
+    await db.screens.update_one(
+        {"_id": name},
+        {"$set": {"last_attempt_at": datetime.now(timezone.utc).isoformat()}},
+        upsert=True)
     token = _building_screen.set(True)
     try:
         payload = await SCREENS[name]()
@@ -4205,18 +4903,35 @@ async def _screen(name: str):
 
     The per-screen lock still matters: without it the first visitors after a sync would
     all miss together and each kick off the same full scan.
+
+    A DOCUMENT IS NOT THE SAME THING AS A PAYLOAD, which matters since `_build_screen`
+    stamps `last_attempt_at` before it builds: a screen whose first build was killed
+    leaves a row with the mark and nothing else. Reading `payload` off that row is a
+    KeyError on every request for the board, so what counts as cached is a payload rather
+    than the presence of a row.
     """
-    cached = await db.screens.find_one({"_id": name})
+    doc = await db.screens.find_one({"_id": name})
+    cached = doc if (doc and doc.get("payload") is not None) else None
     if cached and not await _screen_is_stale(cached):
         return cached["payload"]
     if cached:
         _refresh_screen_later(name)
         return cached["payload"]
+    # NEVER BUILT, so there is nothing to serve and this one has to block — but it must
+    # not block on a build that has just been killed. Without this the first worker after
+    # a crash runs the same doomed build, dies, and the one after it does it again; with
+    # it, one board answers 503 for twenty minutes and the rest of the site stays up.
+    left = _retry_cooldown_left(doc)
+    if left > 0:
+        raise HTTPException(
+            status_code=503,
+            detail=f"{name} is being rebuilt after a failed attempt; try again in "
+                   f"{int(left // 60) + 1} min")
     lock = _screen_locks.setdefault(name, asyncio.Lock())
     async with lock:
-        cached = await db.screens.find_one({"_id": name})  # may have been rebuilt while waiting
-        if cached:
-            return cached["payload"]
+        doc = await db.screens.find_one({"_id": name})  # may have been rebuilt while waiting
+        if doc and doc.get("payload") is not None:
+            return doc["payload"]
         return (await _build_screen(name))["payload"]
 
 
@@ -4258,6 +4973,12 @@ def _refresh_screen_later(name: str) -> None:
     started from has already been answered from the stale copy, and a build that dies
     must leave that copy in place rather than take anything down with it. The log line
     is how it is noticed.
+
+    `_refreshing` STOPS TWO AT ONCE; THE COOLDOWN STOPS TWO IN A ROW. The set is enough
+    for a build that raises, because the `finally` clears the name and the next visitor is
+    owed a fresh go. It does nothing for a build that takes the process with it — the set
+    lived in that process. So the cooldown is read from the screen row, which is the only
+    thing that outlives the worker.
     """
     if name in _refreshing:
         return
@@ -4265,6 +4986,16 @@ def _refresh_screen_later(name: str) -> None:
 
     async def go():
         try:
+            doc = await db.screens.find_one({"_id": name}, {"last_attempt_at": 1})
+            left = _retry_cooldown_left(doc)
+            if left > 0:
+                # Checked HERE rather than before the task is created so the read is off
+                # the request path too: the point of this function is that a visitor who
+                # finds a stale screen pays nothing for the rebuild, and a database round
+                # trip is not nothing on a tenth of a CPU.
+                logger.warning("screen rebuild skipped, %ds of cooldown left: %s",
+                               int(left), name)
+                return
             await _build_screen(name)
             logger.info("screen refreshed in the background: %s", name)
         except Exception:                                     # noqa: BLE001
@@ -4278,28 +5009,92 @@ def _refresh_screen_later(name: str) -> None:
         _refreshing.discard(name)
 
 
-async def _rebuild_screens() -> dict:
-    out = {}
-    for name in SCREENS:
-        try:
-            await _build_screen(name)
-            out[name] = "ok"
-        except Exception as exc:                              # noqa: BLE001
-            logger.exception("screen build failed: %s", name)
-            out[name] = f"error: {exc}"
+#: True while a rebuild pass is running, so a second caller joins rather than stacks.
+#:
+#: The endpoint below takes no authentication — `get_current_user` never refuses, it
+#: returns the guest — so without this two visitors could each start a full pass over 67
+#: boards, each holding its own copy of every team document on a tenth of a CPU.
+_rebuilding_screens = False
+
+
+async def _rebuild_screens(names: Optional[List[str]] = None) -> dict:
+    # ONE TEAM SCAN FOR THE WHOLE PASS, which is what makes 48 streak boards cost about
+    # what 3 did. Without this each board repeats the same `find` over every team
+    # document — the expensive half by far: all leagues, 5/5 overall, cached 10.1s
+    # against 213.8s uncached for the identical 226 rows.
+    #
+    # `names` NARROWS THE PASS, and exists because the whole pass cannot finish inside a
+    # request. 67 boards do not fit in Render's 300-second gateway window: on 19 December
+    # the pass was cut at exactly 300.2s and `projections_3d`, `projections_7d` and
+    # `projections_14d` — registered that morning, never built — were still unbuilt after
+    # it, while the other 64 carried build times from earlier runs. A board that is never
+    # reached is a board that blocks its page forever, so a targeted pass is the only way
+    # to build a newly registered screen without waiting for the nightly job.
+    #
+    # The note on _teams_scope warns that sharing pins one copy in memory for the
+    # duration instead of freeing it per board. True, and it is why this was left alone
+    # while the instance was restarting under load. The peak is unchanged though: it is
+    # ONE scan either way, and every uncached request already holds exactly that for as
+    # long as it runs. This holds it longer, not more.
+    global _rebuilding_screens
+    wanted = [n for n in SCREENS if names is None or n in set(names)]
+    _rebuilding_screens = True
+    try:
+        with _teams_scope():
+            out = {}
+            for name in wanted:
+                try:
+                    await _build_screen(name)
+                    out[name] = "ok"
+                except Exception as exc:                      # noqa: BLE001
+                    logger.exception("screen build failed: %s", name)
+                    out[name] = f"error: {exc}"
+    finally:
+        _rebuilding_screens = False
     logger.info("screens rebuilt: %s", out)
     return {"rebuilt": out, "at": datetime.now(timezone.utc).isoformat()}
 
 
 @api_router.post("/screens/rebuild")
-async def screens_rebuild(user: dict = Depends(get_current_user)):
-    return await _rebuild_screens()
+async def screens_rebuild(names: Optional[str] = None, background: bool = False,
+                          user: dict = Depends(get_current_user)):
+    """Rebuild the prebuilt boards. Every board by default, as the nightly job calls it.
+
+    `names` is a comma-separated subset, and `background` answers at once and builds off
+    the request path. Both exist for the same reason: THE WHOLE PASS DOES NOT FIT IN A
+    REQUEST. See _rebuild_screens — 67 boards were cut at 300.2s by the gateway and the
+    three newest were never reached, so the Projected page kept blocking on a screen that
+    could only ever be built by the nightly job.
+
+    AN UNKNOWN NAME IS AN ERROR, not a silent no-op. A typo would otherwise answer "ok"
+    with an empty list, which reads exactly like a successful rebuild.
+    """
+    wanted = None
+    if names:
+        wanted = [n.strip() for n in names.split(",") if n.strip()]
+        unknown = [n for n in wanted if n not in SCREENS]
+        if unknown:
+            raise HTTPException(status_code=400,
+                                detail=f"No such screen: {', '.join(sorted(unknown))}")
+    if not background:
+        return await _rebuild_screens(wanted)
+    # Already running: say so rather than stacking a second pass, which on a tenth of a
+    # CPU is how one slow board becomes an outage.
+    if _rebuilding_screens:
+        return {"scheduled": [], "busy": True,
+                "at": datetime.now(timezone.utc).isoformat()}
+    try:
+        asyncio.get_running_loop().create_task(_rebuild_screens(wanted))
+    except RuntimeError:                                      # no loop: nothing to do
+        raise HTTPException(status_code=503, detail="No event loop to build on")
+    return {"scheduled": wanted or list(SCREENS), "busy": False,
+            "at": datetime.now(timezone.utc).isoformat()}
 
 
 @api_router.get("/screens/status")
 async def screens_status(user: dict = Depends(get_current_user)):
     version = await _data_version()
-    docs = {d["_id"]: d for d in await db.screens.find({}, {"payload": 0}).to_list(50)}
+    docs = {d["_id"]: d for d in await db.screens.find({}, {"payload": 0}).to_list(None)}
     return {"data_version": version,
             "screens": {name: {"built_at": (docs.get(name) or {}).get("built_at"),
                                "fresh": bool(docs.get(name)) and not await _screen_is_stale(docs[name])}
@@ -4416,6 +5211,319 @@ async def explain_pick(req: ExplainReq, user: dict = Depends(get_current_user)):
     return {"explanation": text, "cached": False}
 
 
+# ---- the corner assistant — a question answered from this site's own data ----------------
+#
+# WHY A TOOL LOOP AND NOT A SEARCH. There is nothing to search: every answer a reader
+# wants is already a computed figure on a board here. So the model gets five narrow tools
+# (assistant.TOOLS), each returning a few hundred tokens, and its job is to choose one and
+# read the result out. It has no knowledge of its own to fall back on, which is the point.
+#
+# AND IT DOES NOT PICK. `value_board` hands back rows this app has already ranked and
+# already filtered by the posting rules; naming a bet here is reading that order out, not
+# forming a view. See assistant.py.
+
+ASSISTANT_MODEL = "claude-sonnet-5-5"
+
+#: Hard stop on one conversation's tool calls. A loop that cannot terminate is a loop that
+#: bills, and five is already more tools than any of these questions needs.
+ASSISTANT_MAX_TURNS = 5
+
+#: Per-question ceiling, separate from the monthly one. Catches a single pathological
+#: question before it eats a month, which a monthly cap alone only reports afterwards.
+ASSISTANT_MAX_USD_PER_ASK = 0.25
+
+
+class AskReq(BaseModel):
+    question: str
+    #: Prior turns, so a follow-up ("and away?") works. Trimmed server-side — a client
+    #: that sent its whole history would be choosing how much we get billed.
+    history: List[dict] = []
+
+
+def _month_key(now: Optional[datetime] = None) -> str:
+    n = now or datetime.now(timezone.utc)
+    return f"{n.year:04d}-{n.month:02d}"
+
+
+async def _assistant_spent(user_id: str) -> dict:
+    """What this member has spent this calendar month.
+
+    IN MONGO, NOT IN MEMORY. The explainer's throttle above is an in-process deque: it
+    resets on every Render restart and each worker keeps its own, so as a spend cap it
+    would be decorative. A cap has to survive a redeploy to be a cap.
+    """
+    doc = await db.assistant_usage.find_one(
+        {"_id": f"{user_id}:{_month_key()}"}, {"_id": 0}) or {}
+    return {"usd": float(doc.get("usd") or 0.0), "questions": int(doc.get("questions") or 0)}
+
+
+async def _assistant_charge(user_id: str, usd: float, tokens: dict) -> None:
+    await db.assistant_usage.update_one(
+        {"_id": f"{user_id}:{_month_key()}"},
+        {"$inc": {"usd": round(usd, 6), "questions": 1,
+                  "input_tokens": int(tokens.get("input_tokens") or 0),
+                  "output_tokens": int(tokens.get("output_tokens") or 0)},
+         "$set": {"user_id": user_id, "month": _month_key(),
+                  "last_at": datetime.now(timezone.utc).isoformat()}},
+        upsert=True)
+
+
+#: A short memory of the checked board, so one conversation does not rebuild it per
+#: question. In-process and per-worker, which is fine for a CACHE and would not be for the
+#: spend cap — a cache that forgets costs a rebuild, a cap that forgets costs money.
+_assistant_board: Dict[tuple, tuple] = {}
+_ASSISTANT_BOARD_TTL = 600.0
+
+
+async def _assistant_checked_board(within_days: int, min_ev: float) -> List[dict]:
+    """The verified board, cached for ten minutes.
+
+    WHY THIS IS NOT JUST `await verified_card(...)`. That call checks every priced rung
+    across the window, and the widest form of it — seven days with no EV floor, which is
+    what showing a fixture's REFUSED lines needs — is among the slowest things this app
+    does. Called straight from a tool, it is a bot that appears to hang. The sync rebuilds
+    the underlying prices on its own clock, so ten minutes of staleness costs a reader
+    nothing they would notice and saves a rebuild per question.
+    """
+    key = (int(within_days), round(float(min_ev), 1))
+    now = datetime.now(timezone.utc).timestamp()
+    hit = _assistant_board.get(key)
+    if hit and now - hit[0] < _ASSISTANT_BOARD_TTL:
+        return hit[1]
+    card = await verified_card(within_days=within_days, min_ev=min_ev,
+                               include_fails=True, user={"user_id": "assistant"})
+    rows = card.get("rows") or []
+    _assistant_board[key] = (now, rows)
+    # Two keys is all any question needs; more than that is a leak, not a cache.
+    for stale in [k for k, v in _assistant_board.items() if now - v[0] > _ASSISTANT_BOARD_TTL]:
+        _assistant_board.pop(stale, None)
+    return rows
+
+
+async def _assistant_tool(name: str, args: dict) -> dict:
+    """Run one tool and return the SMALL payload the model sees.
+
+    Every branch here reuses a function the site already runs — `verified_card` for the
+    board, `verified.venue_games` for a record, `_upcoming_for_team` for fixtures — so a
+    figure the assistant states is the same figure the page states. A second computation
+    here is how the bot and the board end up disagreeing in front of a member.
+    """
+    if name == "find_team":
+        q = str(args.get("name") or "").strip()
+        if len(q) < 2:
+            return {"matches": [], "note": "name too short to search"}
+        rows = await db.teams.find(
+            {"name": {"$regex": re.escape(q), "$options": "i"}},
+            {"_id": 0, "team_id": 1, "name": 1, "league_id": 1}).to_list(12)
+        leagues = {l["league_id"]: l.get("name", "")
+                   for l in await db.leagues.find({}, {"_id": 0}).to_list(200)}
+        return {"matches": [{"team_id": r["team_id"], "name": r.get("name", ""),
+                             "league": leagues.get(r.get("league_id"), "")} for r in rows],
+                "note": "" if rows else f"no team on file matching {q}"}
+
+    if name == "team_corner_record":
+        tid = str(args.get("team_id") or "")
+        team = await db.teams.find_one({"team_id": tid}, {"_id": 0})
+        if not team:
+            return {"note": "no such team id — call find_team first"}
+        venue = str(args.get("venue") or "overall")
+        src = _src(team)
+        games = (src if venue == "overall"
+                 else verified.venue_games(src, is_home=(venue == "home")))
+        league = await db.leagues.find_one({"league_id": team.get("league_id")},
+                                          {"_id": 0}) or {}
+        return assistant.shape_team_record(
+            team.get("name", ""), int(args.get("line") or 0), venue, games,
+            league_avg=league.get("avg_corners"), team_id=tid,
+            pick=str(args.get("counting") or "won"))
+
+    if name == "value_board":
+        within = max(1, min(int(args.get("within_days") or 1), 7))
+        rows = await _assistant_checked_board(within, daily_card.MIN_EV)
+        raw = args.get("min_odds")
+        floor = float(raw) if isinstance(raw, (int, float)) else None
+        if floor:
+            rows = [r for r in rows if (daily_card.rung_price(r) or 0) >= floor]
+        label = "today" if within == 1 else f"the next {within} days"
+        # THE ORDER IS THE CALLER'S TO ASK FOR, not the model's to apply. An unknown value
+        # falls back to the site's ranking rather than erroring: the worst case is then a
+        # board in its default order, which is the order the reader would have got anyway.
+        order = str(args.get("sort") or "board")
+        if order not in assistant.BOARD_ORDERS:
+            order = "board"
+        return assistant.shape_value_board(rows, day_label=label, sort=order)
+
+    if name == "fixture_corner_lines":
+        fid = str(args.get("fixture_id") or "")
+        fx = await db.fixtures.find_one({"fixture_id": fid}, {"_id": 0})
+        if not fx:
+            return {"note": "no such fixture id — call value_board or team_fixtures first"}
+        # Taken off the checked board rather than re-priced: get_fixture_model takes
+        # seconds per fixture on this container, and a bot that stalls is not a feature.
+        #
+        # THE WINDOW IS THE FIXTURE'S OWN, not a flat seven days. A game tomorrow needs a
+        # two-day board; asking for seven to answer about tomorrow is paying for five days
+        # of other people's fixtures on the slowest call this app makes.
+        ko = _iso_to_dt(fx.get("date"))
+        days = 1
+        if ko:
+            days = max(1, min((ko - datetime.now(timezone.utc)).days + 1, 7))
+        # No EV floor, because a REFUSED line is part of the answer — see shape_fixture_lines.
+        rungs = [r for r in await _assistant_checked_board(days, -100.0)
+                 if r.get("fixture_id") == fid]
+        if not rungs:
+            return {"note": f"no priced corner lines stored for {fid} right now",
+                    "link": f"{assistant.SITE}/fixture/{fid}"}
+        league = await db.leagues.find_one({"league_id": fx.get("league_id")},
+                                          {"_id": 0}) or {}
+        return assistant.shape_fixture_lines(
+            fx.get("home_name", ""), fx.get("away_name", ""),
+            league.get("name", ""), fx.get("date"), rungs, fixture_id=fid)
+
+    if name == "team_fixtures":
+        tid = str(args.get("team_id") or "")
+        team = await db.teams.find_one({"team_id": tid}, {"_id": 0})
+        if not team:
+            return {"note": "no such team id — call find_team first"}
+        now = datetime.now(timezone.utc)
+        rows = await db.fixtures.find(
+            {"$or": [{"home_team_id": tid}, {"away_team_id": tid}]},
+            {"_id": 0}).to_list(500)
+        upcoming = _upcoming_for_team(rows, tid, now, now + timedelta(days=TEAM_PAGE_DAYS))
+        return assistant.shape_fixtures(team.get("name", ""), upcoming)
+
+    # An unknown name is the model inventing a tool. Said back as an error rather than
+    # raised, so the loop can correct itself instead of the request dying.
+    return {"error": f"no tool named {name}"}
+
+
+@api_router.post("/assistant")
+async def ask_assistant(req: AskReq, user: dict = Depends(require_member)):
+    """Ask a question about corners and get it answered from this site's own numbers.
+
+    MEMBERS ONLY, AND CAPPED PER MEMBER PER MONTH. Every answer costs real money and the
+    cost is driven by the reader, not by us, so the cap is the promise that the feature
+    cannot outrun a subscription. It is checked BEFORE the call and charged after, from
+    the response's own usage block — an estimate would drift, because a tool loop re-sends
+    its history each turn and bills several times the tokens the question contains.
+    """
+    question = (req.question or "").strip()
+    if not 2 <= len(question) <= 500:
+        raise HTTPException(status_code=400, detail="Ask a question between 2 and 500 characters.")
+    client = _llm()
+    if client is None:
+        raise HTTPException(status_code=503, detail="Assistant not configured (set ANTHROPIC_API_KEY)")
+
+    uid = user["user_id"]
+    spent = await _assistant_spent(uid)
+    if spent["usd"] >= assistant.MONTHLY_CAP_USD:
+        raise HTTPException(
+            status_code=402,
+            detail=f"You have used this month's assistant allowance "
+                   f"({spent['questions']} questions). It resets on the 1st.")
+
+    # The client's history is trimmed and rebuilt from text only: a client that could
+    # post arbitrary assistant turns could put words in the model's mouth, and one that
+    # could post arbitrary tool results could put false numbers in an answer.
+    messages: List[dict] = []
+    for m in (req.history or [])[-6:]:
+        role = m.get("role")
+        text = str(m.get("content") or "")[:2000]
+        if role in ("user", "assistant") and text:
+            messages.append({"role": role, "content": text})
+    if messages and messages[-1]["role"] == "user":
+        messages.pop()
+    messages.append({"role": "user", "content": question})
+
+    tools = [{**t, "strict": True} for t in assistant.TOOLS]
+    cost, tokens, used = 0.0, {"input_tokens": 0, "output_tokens": 0}, []
+
+    for _turn in range(ASSISTANT_MAX_TURNS):
+        try:
+            resp = await client.beta.messages.create(
+                model=ASSISTANT_MODEL,
+                max_tokens=1500,
+                # Low effort on purpose: the reasoning this needs is "which tool", and
+                # paying for more would not make a counted record any more true.
+                output_config={"effort": "low"},
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
+                system=assistant.SYSTEM,
+                tools=tools,
+                messages=messages,
+            )
+        except anthropic.RateLimitError:
+            raise HTTPException(status_code=429, detail="Assistant busy — try again shortly.")
+        except (anthropic.APIStatusError, anthropic.APIConnectionError) as e:
+            logger.error("assistant LLM error: %s", e)
+            raise HTTPException(status_code=502, detail="Could not answer that right now")
+
+        cost += assistant.usd_cost(resp.usage, ASSISTANT_MODEL)
+        tokens["input_tokens"] += getattr(resp.usage, "input_tokens", 0) or 0
+        tokens["output_tokens"] += getattr(resp.usage, "output_tokens", 0) or 0
+
+        if resp.stop_reason == "refusal":
+            await _assistant_charge(uid, cost, tokens)
+            raise HTTPException(status_code=502, detail="Could not answer that one.")
+
+        if resp.stop_reason != "tool_use":
+            text = "".join(b.text for b in resp.content if b.type == "text").strip()
+            await _assistant_charge(uid, cost, tokens)
+            if not text:
+                raise HTTPException(status_code=502, detail="Could not answer that right now")
+            left = assistant.MONTHLY_CAP_USD - (spent["usd"] + cost)
+            return {"answer": text, "tools_used": used,
+                    "cost_usd": round(cost, 5),
+                    "allowance_left_pct": max(0, round(left / assistant.MONTHLY_CAP_USD * 100)),
+                    "truncated": resp.stop_reason == "max_tokens"}
+
+        # A single question that has already cost this much is pathological; stop it here
+        # rather than let the monthly cap report it after the fact.
+        if cost >= ASSISTANT_MAX_USD_PER_ASK:
+            await _assistant_charge(uid, cost, tokens)
+            raise HTTPException(status_code=400,
+                                detail="That question needed more digging than one answer allows "
+                                       "— try asking about one team or one game.")
+
+        messages.append({"role": "assistant", "content": resp.content})
+        results = []
+        for block in resp.content:
+            if block.type != "tool_use":
+                continue
+            if block.name not in assistant.TOOL_NAMES:
+                results.append({"type": "tool_result", "tool_use_id": block.id,
+                                "content": _json.dumps({"error": "no such tool"}),
+                                "is_error": True})
+                continue
+            used.append(block.name)
+            try:
+                payload = await _assistant_tool(block.name, dict(block.input or {}))
+                is_err = False
+            except Exception as e:  # a broken tool must not kill the turn
+                logger.exception("assistant tool %s failed", block.name)
+                payload, is_err = {"error": f"{block.name} failed"}, True
+            results.append({"type": "tool_result", "tool_use_id": block.id,
+                            "content": _json.dumps(payload, default=str), "is_error": is_err})
+        # All results in ONE user message: splitting them teaches the model to stop
+        # making parallel calls.
+        messages.append({"role": "user", "content": results})
+
+    await _assistant_charge(uid, cost, tokens)
+    raise HTTPException(status_code=400,
+                        detail="Could not settle that one — try asking about one team or one game.")
+
+
+@api_router.get("/assistant/allowance")
+async def assistant_allowance(user: dict = Depends(require_member)):
+    """What is left this month, so the UI can say so before a member hits the wall."""
+    spent = await _assistant_spent(user["user_id"])
+    left = max(0.0, assistant.MONTHLY_CAP_USD - spent["usd"])
+    return {"questions_asked": spent["questions"],
+            "allowance_left_pct": round(left / assistant.MONTHLY_CAP_USD * 100),
+            "exhausted": left <= 0,
+            "configured": _llm() is not None}
+
+
 def model_lambda(model: str, team_for: float, opp_against: float,
                  team_shots: float = 0.0, league_shots: float = 0.0, team_fh: float = 0.5,
                  team_blocked: float = 0.0, league_blocked: float = 0.0,
@@ -4475,6 +5583,10 @@ TOOL_SCRIPTS = {"backfill_shots": "backfill_shots.py", "measure_features": "meas
                 # Whether game_state's verdict (chase spot / avoid) picks better spots,
                 # replayed walk-forward through the same function the value board calls.
                 "measure_chase_filter": "measure_chase_filter.py",
+                # Whether "strong side away in a UEFA tie" beats the same strength gap
+                # measured in domestic football, for the away side's UNDER.
+                "measure_euro_away": "measure_euro_away.py",
+                "measure_suppression": "measure_suppression.py",
                 "measure_verified_window": "measure_verified_window.py",
                 "measure_mismatch_board": "measure_mismatch_board.py",
                 "night_results": "night_results.py",
@@ -4521,6 +5633,12 @@ TOOL_COOLDOWN = {"backfill_shots": 600, "measure_features": 120,
                  # One pass over fixture_stats with a 40-game history per team; the
                  # answer only moves when the sync adds finished games.
                  "measure_chase_filter": 120,
+                 # Same shape again, and the UEFA bucket only grows on a European
+                 # matchweek, so there is even less reason to re-run it often.
+                 "measure_euro_away": 120,
+                 # Same shape again: one pass over fixture_stats with a venue history
+                 # per team, and the answer only moves when the sync adds finished games.
+                 "measure_suppression": 120,
                  # Same shape as chase_filter: one pass over fixture_stats with a 20-game
                  # venue history per team, and the answer only moves when the sync adds
                  # finished games.
@@ -4586,6 +5704,19 @@ MEASURE_MODES = {
     # walk-forward with a random control; until it separates, the board shows the label
     # and does not sort on it.
     "chase_filter": ("measure_chase_filter", [], False),
+    # IS THE AWAY UNDER A EUROPEAN ANGLE OR AN AWAY-FAVOURITE ANGLE. chase_filter above
+    # already found that a side 0.4+ goals a game better has its corners overrated by
+    # 4.6-4.9 points, in domestic football. So a "strong side away in a UEFA tie" filter
+    # has to beat the same bucket measured domestically before the competition has earned
+    # a place in the rule, and this scores both on one population so they compare.
+    "euro_away": ("measure_euro_away", [], False),
+    # DO TWO TIGHT DEFENCES SUPPRESS THE TOTAL, OR IS IT THE STRENGTH GAP. The fixture
+    # page prints a note when both sides concede below 0.85 of their league at the venue
+    # they are about to play. "Both defences tight" and "one side is much better" travel
+    # together -- Benfica v Braga was both -- and chase_filter already measured the second
+    # at 4.6-4.9 points. So every bucket here is also cut by the gap band, and the note
+    # only earns its place if a both-tight mismatch beats an ordinary mismatch.
+    "suppression": ("measure_suppression", [], False),
     # SHOULD THE VERIFIED CARD READ 10 VENUE GAMES OR 20. `_src` hands it `real_matches`
     # (20 games, so ~10 a venue) while the fixture page's own panels read `history_matches`
     # (40, so ~20), and the two flip verdicts on real rows. Walk-forward, both windows
@@ -6327,21 +7458,79 @@ async def _odds_and_books_for(fixture_id: str):
     return ({k: v["price"] for k, v in merged.items()},
             feed_book_names((feed or {}).get("books"),
                             {k: v["source"] for k, v in merged.items()}),
-            {k: v["feed_price"] for k, v in merged.items() if v.get("feed_better")})
+            {k: v["feed_price"] for k, v in merged.items() if v.get("feed_better")},
+            # HOW FAR EACH FETCHED PRICE HAS DRIFTED SINCE IT OPENED. "opening" and not
+            # "previous" here, which is the opposite of the value board's choice and
+            # deliberately so: this document is read whole and unsliced, so the full move
+            # is available, and a reader who has opened one fixture wants the week's drift
+            # rather than the last hour's. See the projection note in _merged_prices for
+            # why the board cannot ask the same question.
+            odds_feed.drifts(feed or {}, since="opening"))
 
 
 def _merge_one(manual: Optional[dict], feed: Optional[dict]) -> Dict[str, dict]:
     """One fixture's two documents -> per-key prices, each labelled with its source.
 
     The staleness rule lives here rather than in merge_prices because it is about the
-    DOCUMENT's clock, not the price: a fetched number older than a sync cycle has had team
-    news happen underneath it, while a hand-typed one is left alone at any age because
-    somebody chose to put it there and nothing here knows better."""
+    DOCUMENT's clock, not the price: a number older than a sync cycle has had team news
+    happen underneath it.
+
+    IT APPLIES TO BOTH DOCUMENTS NOW. This used to read "a hand-typed one is left alone at
+    any age because somebody chose to put it there and nothing here knows better", and
+    that reasoning does not survive its own first sentence: team news happens underneath a
+    typed price exactly as it does underneath a fetched one, and the typing was a choice
+    made against the market as it stood that day, not this one.
+
+    Jong AZ v FC OSS was priced by hand on 27 November and still setting the ladder on 7
+    December — ten days, through a round of fixtures, with the typed numbers sitting above
+    every live quote. odds_feed.allowed_age_hours already scales the tolerance with the
+    distance to kick-off, which is the rule this wants: three hours before kick-off it
+    allows twelve hours and refuses that price, while the four fixtures priced by hand
+    earlier the same day are three to seven hours old and stand.
+
+    So there is one clock rule and both documents are held to it. Aged out, the typed odds
+    fall back to the feed rather than to nothing, which is the whole reason the feed is
+    fetched for fixtures that already have a price.
+    """
     feed_odds = (feed or {}).get("odds") or {}
-    if feed_odds and _feed_is_stale((feed or {}).get("fetched_at"),
-                                    (feed or {}).get("kickoff")):
+    # The kick-off is carried on the feed document, so a fixture with no feed has no
+    # distance to measure against and both halves fall back to the twelve-hour floor —
+    # deliberately the conservative end, as allowed_age_hours says of an unknown distance.
+    kickoff = (feed or {}).get("kickoff") or (manual or {}).get("kickoff")
+    if feed_odds and _feed_is_stale((feed or {}).get("fetched_at"), kickoff):
         feed_odds = {}
-    return odds_feed.merge_prices((manual or {}).get("odds"), feed_odds)
+    manual_odds = (manual or {}).get("odds") or {}
+    if manual_odds and _typed_is_stale((manual or {}).get("updated_at"), kickoff):
+        manual_odds = {}
+    return odds_feed.merge_prices(manual_odds, feed_odds)
+
+
+def _typed_is_stale(updated_at, kickoff=None) -> bool:
+    """True when a HAND-TYPED price is old enough that team news has happened under it.
+
+    THE SAME CLOCK RULE AS THE FEED, WITH ONE ASYMMETRY: no timestamp is not stale here,
+    where for a fetched price it is.
+
+    That is not a softening, it is the difference between the two stores. odds_feed writes
+    `fetched_at` on every write, so a feed document without one is malformed and refusing
+    it costs nothing. db.odds predates `updated_at` entirely — the test suite still calls
+    those documents "a price from before timestamps existed" — so treating a missing clock
+    as stale deletes every price typed before the field was added.
+
+    Which is what the first version of this did, and two tests caught it: the value board
+    went to zero rows. They were right to. That board's stated invariant is "six prices
+    in, six rows out — whatever is wrong with them", because it returns everything it
+    looked at labelled with WHY, so a screen can explain an absence instead of a fixture
+    silently not being there.
+
+    And nothing is lost by the narrower rule. The case this exists for — Jong AZ, typed on
+    27 November and read on 7 December — has a timestamp. A price that can be shown to be
+    too old is refused; one whose age cannot be known is left to the reader, as it always
+    was.
+    """
+    if not updated_at:
+        return False
+    return _feed_is_stale(updated_at, kickoff)
 
 
 def _feed_is_stale(fetched_at, kickoff=None) -> bool:
@@ -7158,9 +8347,9 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
     if not fx:
         raise HTTPException(status_code=404, detail="Fixture not found")
     _mark("fixture")
-    odds, books, better = await _odds_and_books_for(fixture_id)
+    odds, books, better, drift = await _odds_and_books_for(fixture_id)
     _mark("odds")
-    model = await get_fixture_model(fx, odds, books, better)
+    model = await get_fixture_model(fx, odds, books, better, drift)
     _mark("model")
     home = await db.teams.find_one({"team_id": fx["home_team_id"]}, {"_id": 0})
     away = await db.teams.find_one({"team_id": fx["away_team_id"]}, {"_id": 0})
@@ -7269,11 +8458,20 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
     #
     # `_src` reads real_matches then matches, so those two arrays' `corners_for` is the
     # whole requirement. Nothing else in this block touches `lg_teams`.
+    # `shots_for` RIDES ALONG ON THE SAME QUERY. The suppression note needs a shots
+    # baseline for the same reason it needs a corners one: "11.6 shots" means nothing
+    # without the league it was taken in. Two more fields on a projection this block
+    # already makes, so it costs no extra round trip.
     lg_teams = await db.teams.find({"league_id": {"$in": sorted(set(side_lids.values()))}},
                                    {"_id": 0, "real_matches.corners_for": 1,
-                                    "matches.corners_for": 1}).to_list(200)
-    lg_vals = [m["corners_for"] for t in lg_teams for m in _src(t)]
+                                    "real_matches.shots_for": 1,
+                                    "matches.corners_for": 1,
+                                    "matches.shots_for": 1}).to_list(200)
+    lg_src = [m for t in lg_teams for m in _src(t)]
+    lg_vals = [m["corners_for"] for m in lg_src if m.get("corners_for") is not None]
     lg_avg = (sum(lg_vals) / len(lg_vals)) if lg_vals else 0.0
+    lg_shots = [m["shots_for"] for m in lg_src if m.get("shots_for") is not None]
+    lg_shot_avg = (sum(lg_shots) / len(lg_shots)) if lg_shots else 0.0
     _mark("league_avg")
 
     # THE COMPETITION'S OWN GAMES, on a cup tie.
@@ -7387,6 +8585,10 @@ async def fixture_detail(fixture_id: str, token: Optional[str] = None,
             "fixture": fx,
             "model": model if full else _blur_model(model),
             "league_avg_corners": round(lg_avg, 2),
+            # THE SHOTS TWIN, for the suppression note. Zero means the league's games
+            # carry no shot data, which the note reads as "cannot measure" rather than
+            # as a league where nobody shoots.
+            "league_avg_shots": round(lg_shot_avg, 2),
             # WHAT IS ALREADY RUNNING INTO THIS GAME. Rides along on the fixture payload
             # rather than a second endpoint: the page has to load this anyway to show it,
             # and a separate call would just be a second thing to keep in step.
@@ -7574,6 +8776,98 @@ def _similar_target(subject: dict, opponent: dict, *, is_home: bool, before: str
                    and len(subj_prior) >= similar_games.MIN_SUBJECT_PRIOR
                    and len(opp_prior) >= similar_games.MIN_OPPONENT_PRIOR),
     }
+
+
+# WHERE THIS FIXTURE ALREADY RANKS, so the top of the page can say so.
+#
+# Reported: a fixture page is long, and a reader has to scroll past eight sections before
+# finding out this game is second on the projected-corners board. Everything needed to
+# say that at the top is already prebuilt -- these are the same boards the site serves
+# elsewhere, read rather than recomputed, so a badge can never disagree with the board it
+# sends the reader to.
+#
+# ITS OWN ENDPOINT, NOT A FIELD ON THE FIXTURE PAYLOAD. That payload is the slowest thing
+# on the site and the complaint here is about the experience, not the data: hanging four
+# more reads off it would make the page the reader is already waiting for slower in order
+# to tell them it was worth waiting for. Fetched alongside instead, so the badges appear
+# when they are ready and nothing else is held up.
+PLACEMENT_TTL_SECONDS = 600
+
+#: The boards worth a badge, and what each is called where the reader lands.
+#: `screen` is the prebuilt payload; `href` is the page that payload belongs to.
+#:
+#: EVERY HREF IS A ROUTE THAT EXISTS, checked against App.js rather than assumed from the
+#: board's name. Three of these boards live in tabs on /scanner, which has no addressable
+#: tab, so the link lands on the right page rather than the right tab -- a real page one
+#: tap short beats a 404 that makes the badge look broken.
+PLACEMENT_BOARDS = (
+    {"screen": "fixture_board", "board": "projected",
+     "label": "projected corners", "href": "/scanner"},
+    {"screen": "perfect_7d_4of5", "board": "perfect",
+     "label": "perfect games", "href": "/scanner"},
+    {"screen": "streaks_overall", "board": "streak",
+     "label": "streaks", "href": "/streaks"},
+    {"screen": "mismatches", "board": "mismatch",
+     "label": "mismatches", "href": "/quick-scan"},
+)
+
+_placement_cache: Tuple[float, Dict[str, list]] = (0.0, {})
+_placement_lock: Optional[asyncio.Lock] = None
+
+
+async def _placement_index() -> Dict[str, list]:
+    """Fixture id -> its placements, built once per TTL from the cached boards.
+
+    MEMOISED ACROSS FIXTURES RATHER THAN READ PER REQUEST. The four boards are a few
+    hundred rows each; reading them on every fixture page would put that work on the
+    request path for an answer that is identical for every reader until the next
+    rebuild. One pass fills in every fixture at once.
+
+    A screen that has never been built is skipped, not waited for. `_screen` only blocks
+    on a screen with no stored payload at all, and blocking a side panel behind a full
+    board build is the exact shape of the outage that `_screen`'s own note describes.
+    """
+    global _placement_cache, _placement_lock
+    if _placement_lock is None:
+        _placement_lock = asyncio.Lock()
+    async with _placement_lock:
+        built_at, index = _placement_cache
+        if index and (time.time() - built_at) < PLACEMENT_TTL_SECONDS:
+            return index
+        boards = []
+        for spec in PLACEMENT_BOARDS:
+            try:
+                rows = await _screen(spec["screen"])
+            except Exception as e:
+                logger.warning("placement board %s unavailable: %s", spec["screen"], e)
+                continue
+            boards.append({**spec, "rows": rows})
+        out: Dict[str, list] = {}
+        for b in boards:
+            flat = placements_lib.flatten_days(b["rows"])
+            for fid, hit in placements_lib.rank_board(
+                    flat, b["board"], b["label"], b["href"]).items():
+                out.setdefault(fid, []).append(hit)
+        for fid in out:
+            out[fid].sort(key=lambda p: (p["rank"], p["board"]))
+        _placement_cache = (time.time(), out)
+        return out
+
+
+@api_router.get("/fixtures/{fixture_id}/placements")
+async def fixture_placements(fixture_id: str, user: dict = Depends(get_current_user)):
+    """Which boards this fixture is near the top of, best placement first.
+
+    An empty list is the normal answer for most fixtures and is not an error: a badge on
+    every game would be a badge on none.
+    """
+    try:
+        index = await _placement_index()
+    except Exception as e:
+        # A side panel must never take the fixture page down with it.
+        logger.warning("placements unavailable: %s", e)
+        return {"placements": []}
+    return {"placements": index.get(str(fixture_id), [])}
 
 
 @api_router.get("/similar/{fixture_id}")
@@ -7771,7 +9065,45 @@ async def scanner(league_id: Optional[str] = None, market: Optional[str] = None,
 # Every row the board can carry, in the order they are shown. "ok" first, then every
 # way a price can fail to become a bet — each one visible, none of them silent.
 VALUE_STATUS_ORDER = ["ok", "below_floor", "no_market", "outside_window", "kicked_off",
-                      "no_teams", "no_fixture"]
+                      "no_teams", "not_modelled", "no_fixture"]
+
+#: HOW MANY FIXTURES ONE REQUEST WILL BUILD A MODEL FOR.
+#:
+#: The board's cost is the model, and `limit` does not bound it: the cap is applied to
+#: `rows` on the last line of the endpoint, after every model has been built. So a request
+#: for 40 rows over a seven-day window pays for every priced fixture in seven days, and
+#: the page's own first load — days "all", floor -100 — is exactly that request. Measured
+#: 18 December: 182 fixtures priced inside three days, ~35 rungs each, and /api/verified
+#: over the same shape of work took 96.8 seconds. Seven days is more than twice that, on
+#: a tenth of a CPU, which the gateway answers with a 502.
+#:
+#: 160 WAS NOT A CAP, IT WAS THE WHOLE BOARD, and pairing it with a 45-second client
+#: timeout turned "slow" into "never". Measured against production on 19 December,
+#: /api/verified — the same per-fixture modelling — answered in 66.2s over one day, 92.4s
+#: over three and 95.0s over seven. The page's own first load is the seven-day one, and
+#: 160 models of it cannot finish inside any timeout a reader will sit through. The board
+#: reported "timed out" on every single load.
+#:
+#: SO THE CAP IS SIZED BY WHAT FITS, and the page asks for 40 rows anyway. 60 leaves room
+#: for the rows that are shaped but never make the shortlist, and lands inside the 120s
+#: the client now allows with the free tier's cold start to spare.
+VALUE_MODEL_CAP = 60
+
+#: THE BOARD THE PAGE OPENS ON, BUILT IN ADVANCE.
+#:
+#: Capping the work was not enough and was never going to be. Asked what the board showed
+#: after a minute, the answer was "spinner, no message" — which is the honest state of a
+#: request that takes longer than anybody will sit through, whether or not it eventually
+#: answers. A board worth reading has to be there when the tab opens.
+#:
+#: These are the exact parameters the Value tab sends on first paint: boardParams("all",
+#: "-100") -> within_days 30, min_ev -100, no day, no league. Nothing else is served from
+#: the cache, because everything else changes the ANSWER rather than the presentation:
+#: `day` and `league_id` drop fixtures before they are modelled, and `min_ev` decides
+#: which rung of a ladder becomes the row's `best`, so a board built at one floor cannot
+#: be re-read at another without the whole ladder. Those fall through to the live path,
+#: which the cap now bounds — and a single day is genuinely quick there, because the day
+#: filter runs before any model is built.
 
 # How many price documents the board reads, newest first, and how many dead ones it will
 # show before folding the rest into a count. purge_orphan_odds should keep the dead ones
@@ -7860,9 +9192,12 @@ async def _merged_prices(manual_docs: Dict[str, dict]) -> Dict[str, dict]:
     which is not the same question as "where did the price on the market I am about to
     back come from". A fixture can now hold both kinds at once.
 
-    A STALE FETCHED PRICE IS DROPPED, NOT SHOWN. An edge measured against a price that was
-    available yesterday is not an edge; a hand-typed price is left alone because a person
-    chose to put it there and nothing here knows better.
+    A STALE PRICE IS DROPPED, NOT SHOWN, WHOEVER PUT IT THERE. An edge measured against a
+    price that was available yesterday is not an edge. This used to add "a hand-typed
+    price is left alone because a person chose to put it there and nothing here knows
+    better", which was wrong in the way that matters: the choice was made against the
+    market of the day it was typed. _merge_one carries the reasoning and the case that
+    disproved it.
     """
     # ONLY THE WINDOW IN WHICH A PRICE CAN STILL BE VALID, and this is lossless rather
     # than a trim. allowed_age_hours caps at PRICE_MAX_AGE_HOURS, so price_is_stale
@@ -7877,7 +9212,20 @@ async def _merged_prices(manual_docs: Dict[str, dict]) -> Dict[str, dict]:
     # page felt worse after the odds arrived rather than better.
     cutoff = (datetime.now(timezone.utc)
               - timedelta(hours=odds_feed.PRICE_MAX_AGE_HOURS)).isoformat()
-    feed_docs = await db.odds_feed.find({"fetched_at": {"$gte": cutoff}}, {"_id": 0}) \
+    # `history` IS SLICED IN THE QUERY, AND THE CALL SITE BELOW DEPENDS ON THE NUMBER.
+    #
+    # A price document keeps odds_feed.PRICE_HISTORY snapshots so drift can be measured.
+    # Reading all eight for every fixture on a board that returns forty rows is the same
+    # mistake the paragraph above is about, one field along, so only the two that answer
+    # "has this moved since it was last asked" come back: the snapshot that produced the
+    # current prices and the one before it.
+    #
+    # THAT MAKES `since="opening"` UNANSWERABLE FROM THESE DOCUMENTS — sliced to two, the
+    # oldest entry is the PREVIOUS price, not the opening one, and `drifts` cannot tell it
+    # was handed a truncated list. The board therefore asks for "previous" only; the
+    # fixture page reads one document unsliced and can ask for either.
+    feed_docs = await db.odds_feed.find({"fetched_at": {"$gte": cutoff}},
+                                        {"_id": 0, "history": {"$slice": -2}}) \
         .sort("fetched_at", -1).to_list(ODDS_SCAN)
     # ONE STALENESS RULE, in _feed_is_stale, shared with _odds_for and _odds_for_many.
     # It was written out twice and that is how the Value page and the fixture page end up
@@ -7890,7 +9238,16 @@ async def _merged_prices(manual_docs: Dict[str, dict]) -> Dict[str, dict]:
     out: Dict[str, dict] = {}
     for fid in set(manual_docs) | set(feed):
         m, f = manual_docs.get(fid) or {}, feed.get(fid) or {}
-        merged = odds_feed.merge_prices(m.get("odds"), f.get("odds"))
+        # THROUGH _merge_one, NOT merge_prices DIRECTLY, so the typed-price clock rule
+        # applies to the boards and not only to the fixture page. This called
+        # merge_prices itself, which is how a hand-typed price ten days old went on
+        # setting the value board's ladder while the fixture page was being fixed. The
+        # note above says it in general terms — "written out twice and that is how the
+        # Value page and the fixture page end up disagreeing about whether a price still
+        # counts" — and this was the second copy.
+        #
+        # The feed half is already filtered above; re-testing it here is idempotent.
+        merged = _merge_one(m, f)
         if not merged:
             continue
         sources = {k: v["source"] for k, v in merged.items()}
@@ -7919,6 +9276,12 @@ async def _merged_prices(manual_docs: Dict[str, dict]) -> Dict[str, dict]:
             # row can say so without the board switching off somebody's own choice.
             "feed_better": {k: v["feed_price"] for k, v in merged.items()
                             if v.get("feed_better")},
+            # WHICH WAY EACH FETCHED PRICE HAS MOVED since the last time it was asked.
+            # "previous" and not "opening" because these documents are sliced to two
+            # snapshots in the query above — see the note there. Empty for every document
+            # written before the history existed, and empty for a hand-typed price, which
+            # has no earlier version to compare against.
+            "feed_drift": odds_feed.drifts(f, since="previous") if f else {},
             "updated_at": m.get("updated_at") or f.get("fetched_at"),
             # The row-level flag keeps meaning what every caller already reads it as — a
             # human typed something on this fixture — and only says "api" when none did.
@@ -7939,6 +9302,9 @@ VALUE_STATUS_NOTE = {
     "kicked_off": "Already kicked off — kept as a record of what you priced, not a bet.",
     "no_teams": "The teams on this fixture are missing from the database, so it cannot "
                 "be modelled yet. It should return after the next sync.",
+    "not_modelled": "Priced, but this board goes as far as the next "
+                    f"{VALUE_MODEL_CAP} kick-offs. Pick its day above and it is "
+                    "priced in full — one day is a fraction of the work.",
     # Replaced per row by _orphan_note — the two causes need opposite messages.
     "no_fixture": "No fixture matches this price any more.",
 }
@@ -7977,7 +9343,13 @@ def _game_state_for(best: Optional[dict], home: dict, away: dict, league: dict,
     try:
         return game_state.side_verdict(_src(us), _src(them),
                                        (league or {}).get("avg_shots") or REF_SHOTS,
-                                       opp_win)
+                                       opp_win,
+                                       # Corners per side per game in this competition,
+                                       # so `opponent_corners` rates a defence against
+                                       # its own division rather than a flat number —
+                                       # six conceded is leaky in a 4.8 league and
+                                       # ordinary in a 6.3 one.
+                                       league_corners=(league or {}).get("avg_corners"))
     except Exception as e:                       # a label must never take the board down
         logger.warning(f"game_state verdict failed: {e}")
         return None
@@ -8051,16 +9423,30 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
             if ev is None or book is None or ev < min_ev:
                 continue
             group = m.get("group")
-            if group in ("home", "away"):
-                subject = "team" if group == "home" else "opponent"
+            # THE UNDER IS THE SAME CLAIM FROM THE OTHER END, so it is checked against
+            # the same two populations with the comparison flipped — see record_at.
+            # `both` is still skipped: nothing can grade "both sides reached N", so there
+            # is no record to check it against and no way to settle it afterwards.
+            base = group[:-6] if (group or "").endswith("_under") else group
+            direction = "under" if (group or "").endswith("_under") else "over"
+            if base in ("home", "away"):
+                subject = "team" if base == "home" else "opponent"
                 a, b = (hg, ag)
-            elif group == "total":
+            elif base == "total":
                 subject, a, b = "match", hg, ag
             else:
-                continue            # unders and both-teams rungs are not this card's job
+                continue            # both-teams rungs are not this card's job
             row = verified.check(
-                {"subject": subject, "line": math.ceil(m["line"]) if m.get("line") else None,
-                 "label": f"{math.ceil(m['line'])}+" if m.get("line") else m.get("label"),
+                # THE LINE IS THE SAME INTEGER FOR BOTH DIRECTIONS and only the wording
+                # changes: the over at 5 is "5+", the under beside it is "under 5", and
+                # between them they cover every result exactly once. Printing an under as
+                # "5+" is the bug that put the opposite bet in a channel message, so the
+                # label is built from the direction rather than assumed.
+                {"subject": subject, "direction": direction,
+                 "line": math.ceil(m["line"]) if m.get("line") else None,
+                 "label": (f"under {math.ceil(m['line'])}" if direction == "under"
+                           else f"{math.ceil(m['line'])}+") if m.get("line")
+                          else m.get("label"),
                  "price": book, "book_name": m.get("book_name"),
                  # Whether this number came from the feed or was typed here. The card
                  # shows "yours" rather than an empty slot, because "nobody quoted this"
@@ -8073,8 +9459,11 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
                  "prob": m.get("prob"), "fair_odds": m.get("fair_odds"),
                  "market_key": m.get("key")},
                 a, b)
-            side = (fx["home_name"] if group == "home"
-                    else fx["away_name"] if group == "away" else "the match")
+            # NAMED FROM `base`, so an under is still about the side whose corners settle
+            # it. Reading `group` here would have called every under "the match", which
+            # is how `total_under_7` once went out labelled "Match total 7+".
+            side = (fx["home_name"] if base == "home"
+                    else fx["away_name"] if base == "away" else "the match")
             row.update({
                 "fixture_id": fx["fixture_id"], "kickoff": fx.get("date"),
                 "home_name": fx["home_name"], "away_name": fx["away_name"],
@@ -8090,7 +9479,7 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
                 # The column that explains the losses nobody sees coming — and which
                 # points the OTHER WAY on a match rung, where one side going clear makes
                 # the other chase.
-                "blowout": verified.blowout(hg if group != "away" else ag),
+                "blowout": verified.blowout(hg if base != "away" else ag),
             })
             out.append(row)
 
@@ -8388,6 +9777,54 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
     `note` instead of disappearing. The board can still be empty — but only when you have
     genuinely entered nothing, which is a state the empty message can then state plainly.
     """
+    # THE FIRST PAINT IS SERVED FROM A PREBUILT BOARD. See VALUE_SCREEN.
+    #
+    # ONLY AN EXACT MATCH. Every parameter below changes the ANSWER rather than the
+    # presentation of it: `day` and `league_id` drop fixtures before they are modelled,
+    # `min_ev` decides which rung of a ladder becomes a row's `best`, and `explain` and
+    # `ladder` return a different shape entirely. Serving a near-match would hand back a
+    # plausible board for a question nobody asked, which is the one failure this endpoint
+    # was rewritten to make impossible.
+    #
+    # `limit` is the exception and is applied below: it is a slice of a finished list, so
+    # one board answers every limit up to the one it was built at.
+    _preset = (not explain and not ladder
+               and (not league_id or league_id == "all")
+               and float(min_ev) == VALUE_SCREEN_FLOOR)
+    # `within_days` is only part of the match when no day is asked for: the live path's day
+    # branch is an `elif`, so a request carrying a day ignores the horizon entirely — and
+    # the page sends no `within_days` at all with one, which would otherwise read as the
+    # server's default 7 and never match.
+    _exact = _preset and not day and within_days == VALUE_SCREEN_DAYS
+    _day_hit = _preset and bool(day)
+    if _cache_ok() and _day_hit and not await _screen_exists(VALUE_SCREEN):
+        # A DAY MUST NEVER BLOCK ON A BUILD IT DOES NOT NEED. `_screen` blocks when a
+        # screen has never been built, and this screen's build is the whole 30-day board —
+        # far more work than the live path does for one day, which models only that day's
+        # fixtures. So a day checks first and falls through rather than queueing behind a
+        # build it would be faster without. The first paint still blocks, because there
+        # the build and the answer are the same work.
+        _day_hit = False
+    if _cache_ok() and (_exact or _day_hit):
+        cached = await _screen(VALUE_SCREEN)
+        if cached and day:
+            cached = _value_board_for_day(cached, day)
+        if cached:
+            if response is not None:
+                # WHEN THESE PRICES WERE READ, because a board served from cache is the
+                # one screen here where age is not cosmetic: an edge is measured against a
+                # price, and a price from this morning is a different claim from a price
+                # from a minute ago. _data_version carries the odds clock, so a fetch
+                # marks this stale and _screen refreshes it behind the next reader.
+                doc = await db.screens.find_one({"_id": VALUE_SCREEN}, {"built_at": 1})
+                if doc and doc.get("built_at"):
+                    response.headers["X-Value-Built-At"] = str(doc["built_at"])
+                response.headers["X-Value-Ok"] = str(
+                    sum(1 for r in cached if r.get("status") == "ok"))
+                response.headers["X-Value-Trimmed"] = str(
+                    sum(1 for r in cached if r.get("status") == "not_modelled"))
+            return cached[:max(1, min(limit, 100))]
+
     # NEWEST FIRST, and this is not a nicety. Read in natural order the collection hands
     # back its oldest documents, which for a year were dead seed data — so the prices
     # typed in today sat past the cap and were never read. Sorting by when the price was
@@ -8460,6 +9897,13 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
             if better:
                 # Said, never acted on: a price somebody chose stands.
                 out["feed_price"] = better
+            # WHICH WAY THIS PRICE HAS GONE, where there is an earlier one to compare to.
+            # Absent, not "flat", on a market with no history: the board already draws
+            # that distinction for the preview headers and the CLV column, and collapsing
+            # it here would put a confident "unchanged" on a price first seen an hour ago.
+            moved = (doc.get("feed_drift") or {}).get(m["key"])
+            if moved:
+                out["drift"] = moved
         # HOW BIG IS TOO BIG. Computed here rather than in the browser because the bot's
         # card, the spreadsheet and this board all read these rows, and three readers each
         # holding their own opinion about which edges to believe is how the same row ends
@@ -8475,7 +9919,25 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
         return out
 
     rows = []
-    for fid, doc in priced.items():
+    # SOONEST KICK-OFF FIRST, WHICH IS WHAT MAKES THE CAP DEFENSIBLE.
+    #
+    # `priced` arrives in the order the prices were FETCHED, newest first, which has
+    # nothing to do with when the games are played — a ladder pulled an hour ago for a
+    # fixture six days out sits ahead of tonight's. Capped in that order the board keeps an
+    # arbitrary 60 of the 172 priced games and silently omits games kicking off in two
+    # hours, which is the one thing a reader cannot afford it to do.
+    #
+    # Ordered by kick-off, the cap means "the next 60 games you have a price for", which is
+    # a sentence the `not_modelled` note can honestly stand behind. A fixture with no
+    # document sorts last and costs nothing: it becomes a `no_fixture` row before the cap
+    # is ever reached.
+    def _kick(fid: str):
+        fx = fixtures.get(fid)
+        return str((fx or {}).get("date") or "9999")
+
+    modelled = 0                    # models built this request; see VALUE_MODEL_CAP
+    for fid in sorted(priced, key=_kick):
+        doc = priced[fid]
         row = {"fixture_id": fid,
                "priced_at": doc.get("updated_at"),      # None on rows entered before stamping
                # WHERE THE PRICE CAME FROM, carried so a caller can refuse to act on one the
@@ -8545,6 +10007,16 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
         if not home or not away:
             rows.append({**row, "status": "no_teams"})
             continue
+
+        # THE CEILING SITS HERE, FOR THE SAME REASON THE WINDOW FILTER DOES: a row past it
+        # costs one dict instead of one model. Above, the window already decides WHICH
+        # fixtures deserve a model; this decides HOW MANY, which is the half that `limit`
+        # was never able to bound — see VALUE_MODEL_CAP. Nothing is hidden: the fixture
+        # keeps its name, its league and its price count and says why it has no edge yet.
+        if modelled >= VALUE_MODEL_CAP:
+            rows.append({**row, "status": "not_modelled"})
+            continue
+        modelled += 1
 
         model = fixture_model_from(home, away, lg, doc["odds"])
         row["confidence"] = model["confidence"]
@@ -8617,23 +10089,7 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
         # in the wrong post. That function's own note has the reasoning.
         rows.append({**row, "status": "ok" if clearing else "below_floor"})
 
-    order = {s: i for i, s in enumerate(VALUE_STATUS_ORDER)}
-    # CREDIBILITY BEFORE SIZE, and this is the fix rather than a nicety. Ranking by EV
-    # alone ranks by how far the model disagrees with the market, so the head of the board
-    # was the model's worst errors — a screen whose first rows are the ones least worth
-    # backing, under a footnote saying as much. The believable edges now come first, each
-    # band still ordered by size within itself, and nothing is dropped: a +300% row is
-    # still on the board, at the bottom, saying why it is there.
-    rows.sort(key=lambda r: (order.get(r["status"], 99),
-                             CREDIBILITY_ORDER.get(
-                                 (r["best"] or {}).get("credibility"), 0),
-                             -(r["best"]["ev"] if r["best"] else 0),
-                             r.get("date") or ""))
-    counts = {}
-    for r in rows:
-        r["note"] = (_orphan_note(r["priced_at"]) if r["status"] == "no_fixture"
-                     else VALUE_STATUS_NOTE.get(r["status"], ""))
-        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    rows, counts = _value_finish(rows)
 
     # Orphans are already last in the sort, so this only ever trims the tail.
     kept, shown, hidden = [], 0, 0
@@ -8659,6 +10115,11 @@ async def value_board(within_days: Optional[int] = 7, min_ev: float = 0.0,
                 "now": now.isoformat(), "within_days": within_days, "min_ev": min_ev}
     if response is not None:
         response.headers["X-Value-Ok"] = str(counts.get("ok", 0))
+        # HOW MANY PRICES THIS REQUEST DID NOT REACH. On a header rather than in the body
+        # for the reason the preview flags are: the board returns a bare list and half a
+        # dozen components destructure it. Zero is still sent, so a reader can tell "the
+        # board is complete" from "an older backend that never counted".
+        response.headers["X-Value-Trimmed"] = str(counts.get("not_modelled", 0))
     return rows[:max(1, min(limit, 100))]      # members only — nothing is held back here
 
 
@@ -8767,6 +10228,31 @@ async def _next_fixtures(q):
                            "league_id": fx["league_id"],
                            "cross_league": bool(fx.get("cross_league"))}
     return nf
+
+
+def teams_playing(home_ids, away_ids) -> set:
+    """Every team id that appears in an upcoming fixture, from two id lists.
+
+    Split out from the query so the rule itself can be tested without a database.
+    """
+    return {t for t in list(home_ids or []) + list(away_ids or []) if t}
+
+
+async def _teams_playing() -> set:
+    """Teams with an upcoming fixture in ANY competition.
+
+    DELIBERATELY NOT SCOPED TO THE BOARD'S LEAGUE, which is the whole reason this is not
+    just `set(next_fx)`. `_next_fixtures` takes the caller's query, so on a single-league
+    board it can only see that league's games — and a Norwegian side whose domestic
+    season has ended can still have a European tie, which is exactly the game a run is
+    evidence for. Asking the unfiltered collection means that tie keeps the team on the
+    board, and a side with genuinely nothing to play is the only one dropped.
+
+    `distinct` rather than a capped find: this answers a yes/no question about every
+    team, so a truncation would read as "no fixture" and quietly delete rows.
+    """
+    return teams_playing(await db.fixtures.distinct("home_team_id"),
+                         await db.fixtures.distinct("away_team_id"))
 
 
 # ----------------------------- Streak model -----------------------------
@@ -9707,6 +11193,7 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
                   within_days: Optional[int] = None, direction: str = "over",
                   subject: str = "team", max_line: Optional[int] = None,
                   min_streak: int = MIN_STREAK_LEN,
+                  playing_only: bool = True,
                   response: Response = None,
                   user: dict = Depends(get_current_user)):
     """Teams that keep landing the same side of a corner line over recent REAL games —
@@ -9727,12 +11214,26 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
     # walk, the records and the projections are identical, and `within_days` is applied
     # at the very end as a filter on each row's next fixture (see _rows_within_days,
     # which is that block moved and nothing else). So the cached board answers it.
-    if (_cache_ok() and league_id in (None, "all") and side in STREAK_SCREENS
-            and window == 5
-            and min_hits == 5 and threshold is None and min_line == 3
-            and direction == "over" and subject == "team"
-            and max_line is None and min_streak == MIN_STREAK_LEN):
-        rows = await _screen(STREAK_SCREENS[side])
+    # EVERY PRESET AND BOTH CACHED METRICS, where this used to admit 5/5 team corners
+    # alone. The floor still has to match what the board was built with, which follows
+    # the subject — see _screen_streaks_for.
+    _want_floor = 9 if subject in ("shots", "shots_conceded") else 3
+    _screen_name = (_streak_screen_name(side, window, min_hits, subject)
+                    if (league_id in (None, "all") and threshold is None
+                        and min_line == _want_floor and direction == "over"
+                        and max_line is None and min_streak == MIN_STREAK_LEN)
+                    else None)
+    if _cache_ok() and _screen_name:
+        rows = await _screen(_screen_name)
+        # THE SAME RULE THE WALK APPLIES, on the path that serves most readers.
+        #
+        # These boards are prebuilt, so a rebuild picks the rule up by itself — but not
+        # until the next one, and this branch answers the page's default. Dropping a row
+        # whose stored `next_fixture` is null closes that window immediately, and it
+        # cannot disagree with the walk: the screens are built across every league, so a
+        # side with only a European tie carries that tie in the field and stays.
+        if playing_only:
+            rows = [r for r in rows or [] if r.get("next_fixture")]
         if within_days is not None:
             rows = _rows_within_days(rows, within_days)
         return _preview(rows, user, response)
@@ -9767,7 +11268,18 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
     # the Champions League as having produced no qualifying streak at all.
     #
     # Nothing else used `fixtures`, so there is no second query and nothing to keep.
-    next_fx = await _next_fixtures(q)
+    # EVERY COMPETITION, NOT THIS BOARD'S LEAGUE, and that is a fix rather than a
+    # widening. Scoped to `q`, a single-league board could only see domestic games, so a
+    # side whose league has finished but who have a European tie read as having nothing
+    # to play — and with the gate below that would have deleted them. The all-league
+    # board, which is the page's default and every cached screen, has always passed an
+    # empty query here, so this makes the narrow board agree with the wide one.
+    next_fx = await _next_fixtures({})
+    # WHO STILL HAS A GAME. Two index-covered id lists; the walk below drops anybody
+    # missing from them. Asked separately rather than taken from `next_fx` because this
+    # is a yes/no question about every team, and _next_fixtures is capped — a truncation
+    # there would read as "no fixture" and quietly delete rows.
+    playing = await _teams_playing() if playing_only else None
     # odds entered for the relevant upcoming fixtures (for live edge %)
     fx_ids = list({v["fixture_id"] for v in next_fx.values()})
     # BOTH PRICE STORES, merged per market with a hand-typed price winning. Reading only
@@ -9854,6 +11366,20 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
         last_games = [{"value": streak_value(m, subject), "opponent": m["opponent"],
                        "home": m["home"]} for m in reversed(last)]
         nf = next_fx.get(t["team_id"])
+        # A SIDE WITH NOTHING LEFT TO PLAY IS NOT A BET, however long its run.
+        #
+        # This gate used to sit inside `within_days`, so the board's own default — the
+        # timeframe chip on "All", which sends no window at all — kept every team whose
+        # season had finished. On 16 December that was 20 of 233 rows: fifteen MLS sides
+        # and five from the Eliteserien, all showing a live-looking run with no fixture
+        # to take it into. A run nobody can back is not a result on a board whose job is
+        # finding bets.
+        #
+        # `playing` is asked of EVERY competition, not this board's league, so a side
+        # whose domestic season has ended but who have a European tie still appear — and
+        # that tie is the game the run is evidence for. See `_teams_playing`.
+        if playing is not None and t["team_id"] not in playing:
+            continue
         if within_days is not None:
             if not nf:
                 continue
@@ -10233,6 +11759,11 @@ async def perfect_games(within_days: int = 7, limit: int = 20, min_hits: int = 4
     many of the opponent's last ten it must have conceded the streak's line in — the
     default of five means it has to have happened at least half the time.
 
+    THE PAGE'S OWN FILTERS ARE PREBUILT — see PERFECT_PRESETS. Only `within_days` and
+    `min_hits` are on the page, so the six boards cover every request it can make; a
+    caller that changes `side`, `window` or `min_opp_leak` falls through to the live path,
+    which is the 235-second one.
+
     A COUNT RATHER THAN THE AVERAGE, because `opp_conceded` already carried the average
     and an average hides the shape: a side conceding 9, 9, 1, 1 averages the same as one
     conceding 5 every week, and only the second is a fixture worth backing.
@@ -10241,6 +11772,17 @@ async def perfect_games(within_days: int = 7, limit: int = 20, min_hits: int = 4
     waved through. This board's whole claim is that several things agree, so a leg that
     could not be checked is not a leg.
     """
+    # THE PREBUILT BOARD ANSWERS THE PAGE. `limit` is applied at the very end of this
+    # function and nowhere in the computation, so a board built at the cap of 100 serves
+    # any limit below it — the same reasoning that lets one streak board answer every
+    # `within_days`. The three arguments the page cannot change are checked against the
+    # values the screens were built with rather than assumed.
+    _screen_name = (_perfect_screen_name(within_days, min_hits)
+                    if (side == "overall" and window == 5 and min_opp_leak == 5)
+                    else None)
+    if _cache_ok() and _screen_name:
+        rows = await _screen(_screen_name)
+        return _preview(rows[:max(1, min(limit, 100))], user, response)
     within = max(1, min(within_days, 60))
     runs = await streaks(league_id="all", side=side, window=window, min_hits=min_hits,
                          threshold=None, min_line=3, within_days=within, direction="over",
@@ -12174,11 +13716,44 @@ async def projections(days: int = 7, league_id: Optional[str] = None,
     # has enforced this ceiling since it was written; this endpoint reaches the same
     # function and never did. Found when the Projected page gained 21- and 28-day options.
     days = max(1, min(int(days), BOARD_MAX_DAYS))
+    key = {"total": "lambda_total", "edge": "corner_edge",
+           "home": "lambda_home", "away": "lambda_away"}[sort]
+
+    # THE PREBUILT WINDOW ANSWERS THE PAGE, AND ANSWERS ALL FOUR OF ITS SORTS.
+    #
+    # `_fixture_projections(7)` did not complete in 280 seconds on 18 December — see
+    # PROJECTION_PRESETS. The scan depends on the WINDOW alone, and every sort key is
+    # already a field on every row below, so a board built at sort="total" is re-sorted
+    # here rather than rebuilt. `min_games` filters the same rows for the same reason: it
+    # reads `home_games` and `away_games`, which the board carries.
+    #
+    # ONLY FOR THE WHOLE BOARD. The screens are built with league_id=None, so a request
+    # narrowing to one league must fall through to the live path — serving it from the
+    # cache would silently answer a different question. Same guard as perfect_games makes
+    # on the three arguments its own page cannot change.
+    _screen_name = (_projection_screen_name(days)
+                    if (not league_id or league_id == "all") else None)
+    cached = await _screen(_screen_name) if (_cache_ok() and _screen_name) else None
+    if cached and cached.get("rows"):
+        keep = [r for r in cached["rows"]
+                if min(r.get("home_games") or 0,
+                       r.get("away_games") or 0) >= max(0, int(min_games))]
+        keep.sort(key=lambda r: (r.get(key) or 0, r.get("lambda_total") or 0), reverse=True)
+        # RE-RANKED, NEVER REUSED. `rank` means "position in THIS ranking", so carrying the
+        # cached board's numbers across a different sort would label the busiest game by
+        # edge with its position by raw total — a wrong number that looks entirely normal.
+        out = [{**r, "rank": i + 1}
+               for i, r in enumerate(keep[:max(1, min(int(limit), PROJECTION_MAX_ROWS))])]
+        if response is not None:
+            response.headers["X-Total-Rows"] = str(len(keep))
+        return {"sort": sort, "within_days": days,
+                "scanned": cached.get("scanned", len(cached["rows"])),
+                "returned": len(out), "total": len(keep),
+                "rows": _preview(out, user, response)}
+
     rows = await _fixture_projections(days, league_id)
     keep = [r for r in rows.values()
             if min(r["home_games"], r["away_games"]) >= max(0, int(min_games))]
-    key = {"total": "lambda_total", "edge": "corner_edge",
-           "home": "lambda_home", "away": "lambda_away"}[sort]
     keep.sort(key=lambda r: (r.get(key) or 0, r.get("lambda_total") or 0), reverse=True)
 
     out = []
@@ -13389,6 +14964,18 @@ class CombinedSnapshotBody(BaseModel):
     days: int = 7
 
 
+def _priced_entries(entries) -> int:
+    """How many frozen claims carry a price — the test a re-freeze has to beat.
+
+    BOTH KEYS, because snapshot_entries deliberately writes the same number twice:
+    `book_odds` is what this board has always written and `price` is the name settlement
+    looks for. Counting only one of them would misjudge which of two freezes is the
+    better record, which is the single comparison this function exists to make.
+    """
+    return sum(1 for e in (entries or [])
+               if isinstance(e.get("price") or e.get("book_odds"), (int, float)))
+
+
 @api_router.post("/combined/snapshot")
 async def snapshot_combined(body: CombinedSnapshotBody, token: Optional[str] = None,
                             user: dict = Depends(get_current_user)):
@@ -13399,13 +14986,34 @@ async def snapshot_combined(body: CombinedSnapshotBody, token: Optional[str] = N
     say what it had shown. Written down now or not knowable.
 
     One entry per line (5+ and 6+), with the boards that agreed and the price as it stood.
-    Idempotent per tag and stale-refusing, for the reasons on snapshot_streaks.
+    Stale-refusing, for the reasons on snapshot_streaks.
+
+    IT RE-FREEZES WHEN THAT WOULD PRICE MORE CLAIMS, and this is the fix for a board that
+    could not be judged at all. 182 of 226 settled claims between 10 Nov and 8 Dec carried
+    no price, and the pattern was all-or-nothing by day: Saturday 6 December froze 22
+    claims and not one of them had a price, while 7 December priced most of its own.
+
+    The cause is upstream of this file. This endpoint was idempotent on a tag that is just
+    the date, so the first freeze of a day was the only one — and the freeze runs inside
+    sync.yml, whose schedule GitHub does not keep. Its runs over 5-8 December landed at
+    00:40, 16:02, 00:48 and 20:23 UTC, nothing like the 07:00 and 19:00 the cron asks for.
+    The odds fetch is dropped the same way: odds.yml's own note measured "22 scheduled
+    runs, not 120 — the hourly cron is actually firing about every 4.6 hours". A freeze at
+    00:40 captures a board whose prices have not been fetched yet, and the day's record
+    was then sealed with nothing to measure.
+
+    So a later run may replace an earlier one, but ONLY when the new board prices strictly
+    more of its claims. Monotone on purpose: a re-freeze can only ever add prices, never
+    remove them, so a run that happens to catch a thin board cannot overwrite a good one.
+
+    That is consistent with how the record is read rather than a new idea —
+    one_claim_per_fixture already takes the NEWEST freeze holding a claim, "the claim as
+    it last stood before kick-off". This lets that rule see a second freeze on days when
+    the first was too early to have a price.
     """
     _check_tools_token(token)
     tag = body.tag or datetime.now(timezone.utc).date().isoformat()
     existing = await db.combined_snapshots.find_one({"_id": tag}, {"_id": 0})
-    if existing:
-        return {"status": "exists", "tag": tag, "entries": len(existing.get("entries") or [])}
 
     now_ = datetime.now(timezone.utc)
     newest = await db.leagues.find({"data_source": "real"}, {"_id": 0, "synced_at": 1}) \
@@ -13422,10 +15030,36 @@ async def snapshot_combined(body: CombinedSnapshotBody, token: Optional[str] = N
 
     rows = await _combined_rows(within_days=max(1, min(body.days, 14)), user={})
     entries = combined.snapshot_entries(rows)
-    await db.combined_snapshots.insert_one(
-        {"_id": tag, "tag": tag, "created_at": now_.isoformat(), "days": body.days,
-         "rows": len(rows), "entries": entries})
-    return {"status": "created", "tag": tag, "rows": len(rows), "entries": len(entries)}
+    doc = {"_id": tag, "tag": tag, "created_at": now_.isoformat(), "days": body.days,
+           "rows": len(rows), "entries": entries}
+    if existing is None:
+        await db.combined_snapshots.insert_one(doc)
+        return {"status": "created", "tag": tag, "rows": len(rows),
+                "entries": len(entries), "priced": _priced_entries(entries)}
+
+    was, now_priced = _priced_entries(existing.get("entries")), _priced_entries(entries)
+    if now_priced <= was:
+        # Nothing to gain. Said with both counts rather than a bare "exists", because
+        # "already frozen" and "already frozen WITH prices" are the difference between a
+        # day that can be graded and one that cannot, and the workflow log is where
+        # anybody would notice the second kind.
+        return {"status": "exists", "tag": tag,
+                "entries": len(existing.get("entries") or []),
+                "priced": was, "would_be_priced": now_priced}
+    # The earlier freeze is kept, so replacing a day's snapshot never destroys what was on
+    # screen at the time. It is evidence, and a fix for a coverage problem must not be the
+    # thing that loses it.
+    #
+    # IN ITS OWN COLLECTION, not beside the live one under a suffixed id. one_claim_per_fixture
+    # reads every combined snapshot and sorts on the tag, taking the newest — and "~" sorts
+    # ABOVE every digit, so an archived "2026-12-06~00:40" would have outranked
+    # "2026-12-06" and handed the history read the very snapshot this replaced.
+    await db.combined_snapshots_archive.update_one(
+        {"_id": f"{tag}@{(existing.get('created_at') or '')[11:16]}"},
+        {"$setOnInsert": {**existing, "superseded_by": tag}}, upsert=True)
+    await db.combined_snapshots.replace_one({"_id": tag}, doc)
+    return {"status": "repriced", "tag": tag, "rows": len(rows),
+            "entries": len(entries), "priced": now_priced, "was_priced": was}
 
 
 @api_router.get("/combined/snapshot/{tag}/results")
@@ -16582,7 +18216,11 @@ app.add_middleware(
     # header is unreadable to it unless it is named here. Without this the preview
     # boards still trim correctly but cannot say how many rows are being held back,
     # which is the half that does the persuading.
-    expose_headers=["X-Total-Rows", "X-Preview"],
+    # X-Value-Trimmed rides here for the same reason the other two do: a header the
+    # browser cannot read is a header that does not exist. Without it the board would be
+    # trimmed silently and look complete, which is the failure this whole endpoint is
+    # written against. X-Value-Ok is deliberately NOT exposed — nothing reads it.
+    expose_headers=["X-Total-Rows", "X-Preview", "X-Value-Trimmed", "X-Value-Built-At"],
 )
 
 

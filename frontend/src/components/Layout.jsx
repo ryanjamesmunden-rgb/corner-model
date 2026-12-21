@@ -19,6 +19,7 @@ import ChannelBanner from "@/components/ChannelBanner";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
+import LeagueLink from "@/components/LeagueLink";
 
 export default function Layout({ children }) {
   const location = useLocation();
@@ -193,11 +194,20 @@ export default function Layout({ children }) {
                     className="w-full sm:w-[220px] bg-[#121212] border border-border rounded-md
                                font-mono-data text-xs h-11 sm:h-9 flex items-center px-3
                                text-muted-foreground">
+                    {/* STILL NOT A SELECTOR — it is a LINK now. The reasoning above holds:
+                        changing the browsing preference from a single-fixture page moved
+                        every other board silently. But the label named a competition and
+                        went nowhere, which on a header reads as dead furniture, so the
+                        name now opens that league's own page instead of changing state. */}
                     {(() => {
                       const l = leagues.find((x) => x.league_id === viewedLeague);
                       // The id rather than a blank while the league list is still loading:
                       // an empty strip reads as a broken header.
-                      return l ? `${l.name} · ${l.country}` : viewedLeague;
+                      return (
+                        <LeagueLink leagueId={viewedLeague}
+                          name={l ? `${l.name} · ${l.country}` : viewedLeague}
+                          testId="league-viewing-link" />
+                      );
                     })()}
                   </div>
                 ) : (

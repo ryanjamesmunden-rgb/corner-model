@@ -203,12 +203,23 @@ POST_MAX_ODDS = 4.00
 
 #: THE ONLY GROUPS A POST MAY NAME, and the rule is the ledger's, not the writer's.
 #:
-#: build_markets also emits `home_under` / `away_under` / `total_under` and `both`. None of
-#: those can be written down: server.parse_market_key recognises only home/away/total with
-#: a direction, so `both_over_4` fails it outright, and server.value_pick_market then
-#: refuses every key whose direction is not "over" — deliberately, because
-#: settlement.resolve_market's team_corners branch forces "over" and would grade a team
-#: under as its own opposite.
+#: build_markets also emits `home_under` / `away_under` / `total_under` and `both`.
+#:
+#: `both` still cannot be written down at all: server.parse_market_key does not recognise
+#: it and nothing grades "both sides reached N".
+#:
+#: THE UNDERS CAN BE GRADED NOW, and their exclusion here is a CHOICE rather than a
+#: necessity — which is worth saying plainly, because the reason recorded below is no
+#: longer the whole reason. settlement.resolve_market honours a team claim's direction,
+#: value_pick_market freezes unders, and verified.record_at strike-rate tests them, so an
+#: under is as settleable as the over beside it.
+#:
+#: They stay off the bar for two reasons. The first is that `_value_line` still renders
+#: every rung as "N+", so posting an under without changing that wording reintroduces
+#: exactly the bug this list was created to stop — the message naming the opposite bet.
+#: The second is that what goes out to subscribers is not a decision this file should
+#: make on its own. Adding "home_under", "away_under" and "total_under" here is the whole
+#: change once the wording is fixed and somebody has decided to send them.
 #:
 #: So a post built from one of those groups is a claim that can never settle. It goes out,
 #: and then it is simply absent from the results board for ever — the ledger silently

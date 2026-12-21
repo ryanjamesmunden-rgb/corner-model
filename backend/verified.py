@@ -78,6 +78,12 @@ def normalise(m: dict) -> dict:
     if total is None and out["won"] is not None and out["conceded"] is not None:
         total = out["won"] + out["conceded"]
     out["total"] = total
+    # THE OPPONENT'S NAME RIDES ALONG, unnumbered. Nothing in this module reads it, but
+    # this is the single door every game comes through — the reason given above — and a
+    # caller that wants to SHOW the games rather than count them had no other way to get
+    # it, leaving it to re-filter the raw documents and re-derive the corner fields,
+    # which is how two versions of one record end up on a page disagreeing.
+    out["opponent"] = m.get("opponent") or ""
     return out
 
 
@@ -96,17 +102,32 @@ def venue_games(matches: List[dict], is_home: bool) -> List[dict]:
             if bool(m.get("home")) is bool(is_home)]
 
 
-def record_at(games: List[dict], line, key: str = "won") -> Optional[Dict]:
-    """How often these games reached `line` on `key`, or None when there are too few."""
+def record_at(games: List[dict], line, key: str = "won",
+              direction: str = "over") -> Optional[Dict]:
+    """How often these games settled `line` on `key`, or None when there are too few.
+
+    DIRECTION, BECAUSE AN UNDER IS A CLAIM TOO. This counted `v >= ln` and nothing else,
+    which made the whole record check an overs-only instrument: build_markets has priced
+    `home_under`, `away_under` and `total_under` on every fixture since the ladder was
+    widened, and not one of them could be strike-rate tested. On one board 180 under
+    rungs cleared the EV floor with no way to ask how often either side had actually done
+    it.
+
+    The line is the same integer either way and only the comparison flips. An over at 5
+    is `v >= 5`; the under beside it is `v < 5`, so the two are exact complements and
+    their percentages sum to 100 on the same games. That is the property worth having:
+    a reader can see both halves of a market and know the pair is consistent.
+    """
     ln = _num(line)
     if ln is None:
         return None
+    hit = (lambda v: v < ln) if direction == "under" else (lambda v: v >= ln)
     vals = [_num(m.get(key)) for m in (games or [])]
     vals = [v for v in vals if v is not None]
     if len(vals) < MIN_GAMES:
-        return {"hits": sum(1 for v in vals if v >= ln), "games": len(vals),
+        return {"hits": sum(1 for v in vals if hit(v)), "games": len(vals),
                 "pct": None, "thin": True}
-    hits = sum(1 for v in vals if v >= ln)
+    hits = sum(1 for v in vals if hit(v))
     return {"hits": hits, "games": len(vals),
             "pct": round(hits / len(vals) * 100, 1), "thin": False}
 
@@ -143,6 +164,36 @@ def blowout(games: List[dict]) -> Optional[Dict]:
             "other_games": len(rest)}
 
 
+# THE TOP-STAKE FLOOR. A margin is a comparison against the price, and the price is not a
+# fixed yardstick: break-even falls as the price lengthens, so the same +30pp margin means a
+# 78% record at 2.05 and a 24% record at 6.00. Measured over one board's 109 rungs, price
+# against the weaker end's record came out at r = -0.76 while price against margin was only
+# r = -0.26 — i.e. ranking on margin alone quietly ranks on price, and the top of the list
+# fills with long prices whose records are poor. Blackpool 6+ @2.85 topped a board at
+# +31.6pp on a 67% weaker end and got 3 corners. An absolute floor is what the margin cannot
+# express: the record has to be good in its own right, not merely better than a long price
+# needs.
+MIN_RECORD_WEAK = 70.0
+MIN_RECORD_BOTH = 60.0
+
+
+def stake_tier(weak: Optional[float], strong: Optional[float],
+               margin: Optional[float]) -> str:
+    """"top", "standard" or "none" — which stake this rung's evidence can carry.
+
+    "top" needs the margin AND both absolute floors. "none" means it should not be backed
+    at any stake. An unknown record is "none", never "standard": a rung nobody has enough
+    games to judge is not a smaller version of a good bet.
+    """
+    if margin is None or weak is None or strong is None:
+        return "none"
+    if margin < 0:
+        return "none"
+    if weak >= MIN_RECORD_WEAK and min(weak, strong) >= MIN_RECORD_BOTH:
+        return "top"
+    return "standard"
+
+
 def check(rung: dict, team_games: List[dict], opp_games: List[dict]) -> dict:
     """One priced rung, graded against both ends of it.
 
@@ -155,22 +206,29 @@ def check(rung: dict, team_games: List[dict], opp_games: List[dict]) -> dict:
     the only two populations that bear on it.
     """
     subject = rung.get("subject")
+    # OVER UNLESS THE RUNG SAYS OTHERWISE, so every caller that predates unders keeps the
+    # behaviour it had.
+    direction = (rung.get("direction") or "over").lower()
     line, price = rung.get("line"), _num(rung.get("price") or rung.get("book_odds"))
     be = break_even(price)
     if subject == "match":
-        a = record_at(team_games, line, "total")
-        b = record_at(opp_games, line, "total")
+        a = record_at(team_games, line, "total", direction)
+        b = record_at(opp_games, line, "total", direction)
         labels = ("home totals", "away totals")
     elif subject == "opponent":
         # The bet is on the OTHER side's corners: their record for, this side's record
         # of conceding them.
-        a = record_at(opp_games, line, "won")
-        b = record_at(team_games, line, "conceded")
+        a = record_at(opp_games, line, "won", direction)
+        b = record_at(team_games, line, "conceded", direction)
         labels = ("their record", "conceded")
     else:
-        a = record_at(team_games, line, "won")
-        b = record_at(opp_games, line, "conceded")
+        a = record_at(team_games, line, "won", direction)
+        b = record_at(opp_games, line, "conceded", direction)
         labels = ("own record", "opponent concedes")
+    # BOTH ENDS STILL HAVE TO CLEAR, AND ON AN UNDER THEY MEAN THE OPPOSITE THING: the
+    # attacking side's record of NOT reaching the line, and the defence's record of not
+    # conceding it. The labels are unchanged because they name the population, not the
+    # direction — "own record" reads correctly either way once the line says "under".
 
     pcts = [x["pct"] for x in (a, b) if x and x["pct"] is not None]
     # THE WEAKER END IS THE VERDICT. A rung whose attacking side clears comfortably and
@@ -178,11 +236,18 @@ def check(rung: dict, team_games: List[dict], opp_games: List[dict]) -> dict:
     # hole is usually what settles it.
     margin = (round(min(pcts) - be, 1) if pcts and be is not None and len(pcts) == 2
               else None)
+    weak = min(pcts) if len(pcts) == 2 else None
+    strong = max(pcts) if len(pcts) == 2 else None
     return {
         **rung,
         "break_even": be,
         "sides": [{"label": labels[0], **(a or {})}, {"label": labels[1], **(b or {})}],
         "margin": margin,
+        # The two record ends as numbers, so a caller ranking or staking does not have to
+        # re-derive them from `sides` and risk reading the stronger end as the verdict.
+        "weak_pct": weak,
+        "strong_pct": strong,
+        "stake_tier": stake_tier(weak, strong, margin),
         # `None` is not a fail. A rung nobody has enough games to judge is unknown, and
         # printing it as a rejection would quietly bury every smaller league.
         "passes": (None if margin is None else margin >= 0),
@@ -195,8 +260,16 @@ def rank(checked: List[dict]) -> List[dict]:
 
     Sorted on the MARGIN over the price rather than on EV, which is the whole point —
     the board already sorts by EV and that is what put a 21% record at the top of it.
+
+    AND WITHIN THE PASSES, THE ABSOLUTE FLOOR COMES BEFORE THE MARGIN. Sorting on margin
+    alone is a second version of the same mistake: because break-even falls as the price
+    lengthens, the biggest margins collect at the long end of every ladder. So a rung that
+    clears `stake_tier` "top" outranks one that merely passes, and margin only breaks ties
+    inside each tier.
     """
+    order = {"top": 0, "standard": 1, "none": 2}
     def key(c):
         tier = 0 if c.get("passes") else (1 if c.get("passes") is None else 2)
-        return (tier, -(c.get("margin") if c.get("margin") is not None else -999))
+        stake = order.get(c.get("stake_tier") or "none", 2)
+        return (tier, stake, -(c.get("margin") if c.get("margin") is not None else -999))
     return sorted(checked, key=key)

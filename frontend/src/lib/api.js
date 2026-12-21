@@ -59,12 +59,32 @@ axios.interceptors.response.use(undefined, async (err) => {
   const cfg = err?.config;
   const status = err?.response?.status;
   const method = String(cfg?.method || "get").toLowerCase();
-  const waking = status === undefined || status === 502 || status === 503 || status === 504;
+  // A TIMEOUT IS NOT A SLEEPING BACKEND, and retrying one makes everything worse.
+  //
+  // A timeout arrives with no response, so `status === undefined` swept it in here with
+  // the cold starts — and the two want opposite treatment. A 502 from a waking instance
+  // is answered in a second once it is up, which is what the ladder below is for. A
+  // timeout means the request was being SERVED and did not finish in time, which on this
+  // endpoint means an uncached streak scan: four more attempts cannot make that scan
+  // faster, they multiply the wait by five (45s became up to 245s the moment a timeout
+  // was added) and they put five copies of the slowest query in the repo onto an instance
+  // that is already falling over. Measured 12 December: one failure already costs five
+  // requests and 21s before the reader is told anything.
+  const timedOut = err?.code === "ECONNABORTED" || err?.code === "ETIMEDOUT"
+                   || /timeout/i.test(err?.message || "");
+  const waking = !timedOut
+    && (status === undefined || status === 502 || status === 503 || status === 504);
   if (!cfg || method !== "get" || !String(cfg.url || "").startsWith(API) || !waking) {
     throw err;
   }
   cfg.__wakeTries = (cfg.__wakeTries || 0) + 1;
-  if (cfg.__wakeTries > WAKE_RETRIES) throw err;
+  // A PER-REQUEST BUDGET, because the ladder is right for a cold start and wrong for a
+  // request the backend is choking on. Four retries of /api/streaks costs four cheap
+  // reads of a cache; four retries of /value-board costs four more full rebuilds of the
+  // board that just failed to build once. A caller that knows its request is expensive
+  // sets `__wakeBudget` and keeps only the attempts that a waking instance needs.
+  const budget = Number.isFinite(cfg.__wakeBudget) ? cfg.__wakeBudget : WAKE_RETRIES;
+  if (cfg.__wakeTries > budget) throw err;
   await sleep(WAKE_BACKOFF_MS[cfg.__wakeTries - 1] ?? 10000);
   // `axios.request(cfg)`, NOT `axios(cfg)`, AND THE DIFFERENCE IS ONLY VISIBLE IN A TEST.
   // They are the same call — the axios instance IS its bound `request` — but the callable
@@ -94,6 +114,17 @@ const withPreview = (r) => {
     const total = Number(r.headers?.["x-total-rows"]);
     body.preview = r.headers?.["x-preview"] === "true";
     body.total = Number.isFinite(total) ? total : undefined;
+    // How many priced fixtures the request did not reach. Absent on every endpoint but
+    // the value board, and `undefined` rather than 0 there too on an older backend — the
+    // board shows the warning only on a number it was actually given.
+    const trimmed = Number(r.headers?.["x-value-trimmed"]);
+    body.trimmed = Number.isFinite(trimmed) ? trimmed : undefined;
+    // WHEN A PREBUILT BOARD'S PRICES WERE READ. Present only when the value board was
+    // served from its screen; absent on a live build, which is current by definition.
+    // Age is not cosmetic here — an edge is a claim about a price, and a price from this
+    // morning is a different claim from a price from a minute ago.
+    const built = r.headers?.["x-value-built-at"];
+    body.builtAt = typeof built === "string" && built ? built : undefined;
   }
   return body;
 };
@@ -138,6 +169,23 @@ export const api = {
   favourites: () => axios.get(`${API}/favourites`).then((r) => r.data),
   addFavourite: (fixtureId) => axios.post(`${API}/favourites/${fixtureId}`).then((r) => r.data),
   removeFavourite: (fixtureId) => axios.delete(`${API}/favourites/${fixtureId}`).then((r) => r.data),
+  // One side on its own page: venue splits, last games, and what is coming up. No prices
+  // — a price belongs to a fixture and a bookmaker, not to a team — so no gate either.
+  team: (teamId, withinDays) =>
+    axios.get(`${API}/team/${teamId}`, { params: { within_days: withinDays } })
+      .then((r) => r.data),
+  // One competition on its own page: its corner level, its sides ranked, and what is next.
+  // NOT /leagues/{id}/fixtures, which prices every game through the model and takes
+  // seconds a fixture — this answers from stored documents, so it opens.
+  league: (leagueId, withinDays) =>
+    axios.get(`${API}/league/${leagueId}`, { params: { within_days: withinDays } })
+      .then((r) => r.data),
+  // Ask a question and get it answered from this site's own numbers. Members only and
+  // capped per member per month, so a 402 here means the allowance, not the plan — the
+  // page has to tell those apart or a member reads "subscribe" while already subscribed.
+  ask: (question, history = []) =>
+    axios.post(`${API}/assistant`, { question, history }).then((r) => r.data),
+  askAllowance: () => axios.get(`${API}/assistant/allowance`).then((r) => r.data),
   // Followed TEAMS, separate from starred fixtures: a fixture star is spent once the
   // game kicks off, a team follow is meant to outlive seasons.
   favouriteTeams: (withinDays = 30) =>
@@ -212,12 +260,51 @@ export const api = {
   similar: (id, params) => axios.get(`${API}/similar/${id}`, { params }).then((r) => r.data),
   setOdds: (id, odds) => axios.post(`${API}/fixtures/${id}/odds`, { odds }).then((r) => r.data),
   scanner: (params) => axios.get(`${API}/scanner`, { params }).then((r) => r.data),
-  valueBoard: (params) => axios.get(`${API}/value-board`, { params }).then(withPreview),
+  // THE BOARD HAD NO TIMEOUT AND NO RETRY BUDGET, which is the whole of "it never loads".
+  //
+  // Measured 18 December against production. /value-board builds a FULL MODEL for every
+  // priced fixture inside the window before it sorts or applies `limit` — the cap is the
+  // last line of the endpoint, so asking for 40 rows still pays for every fixture. The
+  // page's own defaults are `days: "all"` and `floor: "-100"`, which send no day and no
+  // floor, so the FIRST LOAD is the most expensive request the endpoint can be given.
+  // /api/verified over the same shape of work took 96.8s for three days; this is seven.
+  //
+  // With no `timeout` axios waits for ever, so a reader sat on the spinner rather than on
+  // valueError's "the board timed out" — a message that exists, is correct, and could
+  // never fire. And when the gateway did give up with a 502, the wake interceptor read it
+  // as a cold start and retried FOUR MORE TIMES: five copies of the heaviest query in the
+  // repo, queued onto the one worker that was already failing to answer the first.
+  //
+  // `__wakeBudget: 1` keeps the retry that a genuine cold start needs and drops the three
+  // that only deepen the hole. The number is per request, so nothing else changes.
+  //
+  // 120s, NOT 45. A 45-second timeout against a board that takes 90 is not a safeguard,
+  // it is a guarantee of failure, and that is what it became: measured against production
+  // on 19 December, the same per-fixture modelling answered in 66.2s over one day and
+  // 95.0s over seven, and the page's own first load is the seven-day one. Every single
+  // load reported "the board timed out" — the fix for the hang had replaced it with a
+  // board that could never answer at all. VALUE_MODEL_CAP is what brings the work inside
+  // this; the number here is the free tier's cold start on top of it.
+  valueBoard: (params) =>
+    axios.get(`${API}/value-board`, { params, timeout: 120000, __wakeBudget: 1 })
+      .then(withPreview),
   // WHICH BOOKMAKER IS WORTH AN ACCOUNT, over every price currently on file.
   // Its own call rather than part of the board payload: the board is fetched on
   // every filter change and this answer does not move between them.
   bookTable: (params) => axios.get(`${API}/books/table`, { params }).then((r) => r.data),
-  streaks: (params) => axios.get(`${API}/streaks`, { params }).then(withPreview),
+  // A TIMEOUT, BECAUSE WITHOUT ONE A HANG IS INDISTINGUISHABLE FROM SLOWNESS. axios
+  // waits for ever by default, so a scan that never finishes never reaches a `.catch`
+  // and the table sits on "Scanning…" until the reader gives up and calls the page
+  // broken. That is what it is: /api/streaks serves exactly one prebuilt board — 5/5,
+  // over, team corners, every league — and any other filter runs a live walk of every
+  // team document. Measured on 12 December: the cached board 12.7s cold, and the shots
+  // scan still had not sent a byte at 200s.
+  //
+  // 45s is chosen to clear the slowest LEGITIMATE answer and nothing beyond it. The
+  // number belongs here rather than on the axios default: the fixture page honestly
+  // takes 8s on this instance, and a global cap tight enough to help here would break it.
+  streaks: (params) => axios.get(`${API}/streaks`, { params, timeout: 45000 })
+    .then(withPreview),
   matchups: (id, side) => axios.get(`${API}/leagues/${id}/matchups`, { params: { side } }).then((r) => r.data),
   cornerTable: (id) => axios.get(`${API}/leagues/${id}/corner-table`).then((r) => r.data),
   trends: (params) => axios.get(`${API}/trends`, { params }).then(withPreview),
@@ -228,10 +315,23 @@ export const api = {
   deleteBet: (id) => axios.delete(`${API}/bets/${id}`).then((r) => r.data),
   betsWeek: (days) => axios.get(`${API}/bets/week`, { params: { days } }).then((r) => r.data),
   chaseBoard: (params) => axios.get(`${API}/chase-board`, { params }).then(withPreview),
+  // The boards this fixture is near the top of. Its own call rather than a field on the
+  // fixture payload: that payload is the slowest request on the site, and this is a
+  // decoration for it. 20s because a badge is never worth holding a page open for.
+  placements: (id) =>
+    axios.get(`${API}/fixtures/${id}/placements`, { timeout: 20000 }).then((r) => r.data),
   fixtureBoard: (params) => axios.get(`${API}/fixture-board`, { params }).then((r) => r.data),
   // Every upcoming game ranked by projected corners — including the ones the fixture
   // board drops, which is the whole point. See the note on /api/projections.
-  projections: (params) => axios.get(`${API}/projections`, { params }).then(withPreview),
+  // 45s and one wake, for the same reason perfectGames has them: /api/fixture-board,
+  // which runs the identical _fixture_projections scan, did not answer in 280 seconds
+  // on a cold worker. With no timeout axios waits forever, so the page sat on
+  // "Projecting every fixture…" with no error to show — which is exactly what
+  // "projected corners isn't loading" looked like from the outside. The window presets
+  // are prebuilt now (PROJECTION_PRESETS), so this only runs long while one rebuilds.
+  projections: (params) =>
+    axios.get(`${API}/projections`, { params, timeout: 45000, __wakeBudget: 1 })
+      .then(withPreview),
   // How the board above has actually done. Same gate as the board itself — the record is
   // the board's claim to be worth reading, and the board is not public.
   projectionRecord: (params) => axios.get(`${API}/projections/record`, { params }).then((r) => r.data),
@@ -241,7 +341,12 @@ export const api = {
   // piece of evidence worth showing someone who has given nothing yet.
   calibration: (params) => axios.get(`${API}/calibration`, { params }).then((r) => r.data),
   topCornerTeams: (params) => axios.get(`${API}/top-corner-teams`, { params }).then((r) => r.data),
-  perfectGames: (params) => axios.get(`${API}/perfect-games`, { params }).then(withPreview),
+  // 45s, matching streaks. WITHOUT A TIMEOUT THERE IS NO ERROR TO SHOW: axios waits
+  // forever by default, so a slow board left the page on its loading row indefinitely —
+  // which is what "Perfect games isn't loading" looked like from the outside. The board
+  // is prebuilt now (see PERFECT_PRESETS), so this only fires while a screen rebuilds.
+  perfectGames: (params) =>
+    axios.get(`${API}/perfect-games`, { params, timeout: 45000 }).then(withPreview),
   // Quick Scan + Streaks + Perfect Games merged per team and fixture, priced at 5+/6+.
   combined: (params) => axios.get(`${API}/combined`, { params }).then(withPreview),
   // Every priced +EV rung ahead, graded against both sides' own venue records.

@@ -1,0 +1,270 @@
+# The day's EV card: built from the real generator, printed to paste, and logged.
+#
+# WHY A WORKFLOW RATHER THAN A SCRIPT RUN BY HAND. The card has always been generated
+# off-site and pasted into the channel, which means the only record of what went out was
+# the pasted message. db.picks held the model's unattended selections and nothing the
+# channel had actually sent, so every monthly figure on /join has been typed in from a
+# hand tally — and a day nobody tallies is a day of results that no longer exists. The
+# card of 18 December cannot be graded at all.
+#
+# So the post and the ledger are produced by ONE run of ONE generator here. The text
+# printed below is what goes in the channel, and the rungs logged are the rungs in that
+# text, because daily_card.pick_bodies is built from the same `games` object render_day
+# renders. Nothing can go out unlogged and nothing can be logged that did not go out.
+#
+# IT PRINTS, IT DOES NOT POST. The channel message is still pasted by hand — this does
+# not hold the Telegram credentials and is not a sending path. `log` defaults to false so
+# the card can be read before anything is written to the record.
+#
+# THE SLICE UNION, AND WHAT IT COSTS. /api/verified returns at most VERIFIED_CAP (60)
+# rows per call, so the board is fetched at several EV floors and unioned. That is what
+# generating this by hand has always done, and it is PARTIAL: on a busy Saturday the
+# union has reached 39 of 56 fixtures. A fixture missing from the union is missing from
+# the card and therefore from the ledger, which understates the denominator rather than
+# flattering the record — but it is a real limit, not a rounding. The fix is a cap
+# argument on that endpoint; until then this prints how many fixtures it saw so the gap
+# is visible rather than silent.
+name: EV card
+
+# 09:37 UTC DAILY, AND THE SCHEDULED RUN LOGS. A manual run still defaults to printing
+# only; the cron is the thing that makes a month of results exist without anybody
+# remembering to ask for it.
+#
+# WHAT THE SCHEDULED RECORD IS A RECORD OF, stated here because it is the difference
+# between evidence and a story. It grades EVERY day the rules ran, not the days somebody
+# chose to post — so a day that looked bad cannot be left out of the denominator, which
+# is the one way a hand-kept record flatters itself. That makes it a record of the RULES,
+# and the channel's posts are a subset of it. It is the stronger claim of the two and the
+# one worth charging against; it is not a log of what was sent.
+on:
+  schedule:
+    - cron: "37 9 * * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "How far ahead to look (blank = 1, today only)"
+        required: false
+        default: ""
+      log:
+        description: "Write the card's rungs to the ledger (false = print only)"
+        required: false
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+      channel:
+        description: "Which channel this card is for, for splitting the record"
+        required: false
+        default: "ev"
+        type: string
+
+concurrency:
+  group: corner-ev-card
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  card:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # The free instance sleeps and the first request pays the cold start. Paying it
+      # here means the board fetches below are not the ones that time out.
+      - name: Wake the backend
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null --max-time 90 -w '%{http_code}' "$BACKEND/api/health" || true)
+            echo "wake $i: $code"
+            [ "$code" = "200" ] && break
+          done
+
+      - name: Fetch the board
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+          DAYS: ${{ inputs.days }}
+        run: |
+          set -u
+          days="${DAYS:-1}"; days="${days:-1}"
+          mkdir -p board
+          # Several floors, because one call is capped at 60 rows. include_fails=true so
+          # the record floor is applied by daily_card and not twice, in two places.
+          for ev in -100 0 5 10 20 35 60; do
+            curl -s --max-time 280 -o "board/$ev.json" -w "min_ev=$ev http %{http_code} %{time_total}s\n" \
+              "$BACKEND/api/verified?within_days=$days&min_ev=$ev&include_fails=true" || true
+          done
+
+      - name: Build the card
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -u
+          python3 - <<'PY' | tee card.out
+          import collections, glob, json, os, sys
+          sys.path.insert(0, "backend")
+          import daily_card
+
+          rows, seen = [], set()
+          for f in sorted(glob.glob("board/*.json")):
+              try:
+                  d = json.load(open(f))
+              except Exception:
+                  continue
+              for r in (d.get("rows") or []):
+                  k = (r.get("fixture_id"), r.get("market_key"))
+                  if k not in seen:
+                      seen.add(k)
+                      rows.append(r)
+
+          # The board arrives as flat rungs; the generator wants a ladder per fixture.
+          by_fx = collections.defaultdict(list)
+          for r in rows:
+              by_fx[r.get("fixture_id")].append(r)
+          board = [{**v[0], "ladder": v} for v in by_fx.values()]
+
+          print(f"::notice::union {len(rows)} rungs across {len(board)} fixtures")
+          out = {"channel": os.environ.get("CHANNEL") or "ev", "days": []}
+          for key, games in daily_card.select(board):
+              bodies = daily_card.pick_bodies(key, games)
+              post = daily_card.render_day(key, games)
+              # The invariant the whole design rests on. If these ever disagree the card
+              # must not be logged, because one of them is not the card.
+              assert post.count("\U0001F6A9") == len(bodies), \
+                  f"{key}: post prints {post.count(chr(0x1F6A9))} rungs, ledger has {len(bodies)}"
+              out["days"].append({"day": key, "post": post, "picks": bodies,
+                                  "games": len(games)})
+          json.dump(out, open("card.json", "w"))
+
+          for d in out["days"]:
+              print(f"\n===== {d['day']} — {d['games']} games, {len(d['picks'])} rungs =====\n")
+              print(d["post"])
+          if not out["days"]:
+              print("\nNo qualifying games.")
+          PY
+
+      - name: Print it where it can be pasted
+        run: |
+          {
+            echo "## EV card"
+            echo
+            echo '```'
+            cat card.out
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Log the rungs to the ledger
+        if: ${{ inputs.log == 'true' || github.event_name == 'schedule' }}
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+          TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
+        run: |
+          set -u
+          if [ -z "${TOOLS_TOKEN:-}" ]; then
+            echo "::error::TOOLS_TOKEN is not set, so nothing can be logged."
+            exit 1
+          fi
+          python3 - <<'PY' > bodies.txt
+          import json
+          c = json.load(open("card.json"))
+          for d in c["days"]:
+              print(json.dumps({"day": d["day"], "channel": c["channel"], "picks": d["picks"]}))
+          PY
+          : > logged.txt
+          while IFS= read -r body; do
+            [ -n "$body" ] || continue
+            code=$(curl -s --max-time 120 -o resp.json -w '%{http_code}' \
+              -X POST -H 'Content-Type: application/json' \
+              --data-binary @- "$BACKEND/api/picks/card?token=$TOOLS_TOKEN" <<< "$body")
+            echo "HTTP $code" >> logged.txt
+            cat resp.json >> logged.txt; echo >> logged.txt
+          done < bodies.txt
+          {
+            echo "### Logged"
+            echo '```'
+            cat logged.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # A non-2xx here means the day went out unlogged, which is the exact failure
+          # this workflow exists to prevent, so it fails the run rather than passing
+          # quietly with a note nobody reads.
+          grep -q 'HTTP 4\|HTTP 5' logged.txt && { echo "::error::a day failed to log"; exit 1; } || true
+
+      # YESTERDAY'S CARD, GRADED. Settlement is idempotent and only touches fixtures that
+      # have finished, so running it here grades the previous card rather than this one.
+      # The backend settles hourly on its own, but only while it is awake — the free
+      # instance sleeps, and that is exactly how 18 December ended up ungradeable. This
+      # run has just woken it, so this is the ping that makes the schedule reliable
+      # rather than a second settlement path.
+      - name: Settle what has finished
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+        run: |
+          set -u
+          code=$(curl -s --max-time 280 -o settle.json -w '%{http_code}' \
+            -X POST "$BACKEND/api/settle" || true)
+          echo "HTTP $code"
+          python3 - "$code" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          print("### Settlement\n")
+          try:
+              d = json.load(open("settle.json"))
+          except Exception:
+              print(f"⚠️ HTTP {sys.argv[1]} — nothing settled this run"); raise SystemExit(0)
+          print(f"- considered **{d.get('considered', 0)}**, settled **{d.get('settled', 0)}**, "
+                f"voided **{d.get('voided', 0)}**, still pending **{d.get('unsettled', 0)}**")
+          for s in (d.get("details") or [])[:10]:
+              print(f"  - {s.get('pick')} — {s.get('reason')}")
+          PY
+
+      # THE RUNNING NUMBER, PRINTED EVERY DAY SO IT IS NEVER RECONSTRUCTED LATER. Read
+      # from ?channel=, which is the card's own ledger and not the curated VIP board:
+      # blending a dozen chosen picks a week into twenty-odd angles a day would publish an
+      # ROI describing neither.
+      - name: Print the running record
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+          CHANNEL: ${{ inputs.channel || 'ev' }}
+        run: |
+          set -u
+          code=$(curl -s --max-time 280 -o record.json -w '%{http_code}' \
+            "$BACKEND/api/picks?channel=${CHANNEL:-ev}&limit=5000" || true)
+          echo "HTTP $code"
+          python3 - "$code" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import collections, json, sys
+          print("\n### Card record to date\n")
+          try:
+              d = json.load(open("record.json"))
+          except Exception:
+              print(f"⚠️ HTTP {sys.argv[1]} — record not readable this run"); raise SystemExit(0)
+          rec, picks = d.get("record") or {}, d.get("picks") or []
+          # DENOMINATORS, NEVER A BARE PERCENTAGE. A rate without the count behind it is
+          # the thing that makes 26 bets read like a season.
+          print(f"- **{rec.get('staked', 0)}** settled and priced · "
+                f"**{rec.get('profit', 0):+.2f}u** · ROI **{rec.get('roi', 0):+.1f}%** · "
+                f"strike **{rec.get('win_rate', 0):.1f}%**")
+          print(f"- {rec.get('total', len(picks))} logged in all, "
+                f"{sum(1 for p in picks if p.get('status') == 'pending')} still pending")
+          if rec.get("unpriced"):
+              print(f"- ⚠️ {rec['unpriced']} settled with no price — those cannot enter the P/L")
+          by_day = collections.defaultdict(lambda: [0, 0.0])
+          for p in picks:
+              if p.get("profit") is None:
+                  continue
+              row = by_day[p.get("date") or "?"]
+              row[0] += 1
+              row[1] += p["profit"]
+          if by_day:
+              print("\n| day | settled | P/L |\n| --- | ---: | ---: |")
+              for day in sorted(by_day)[-30:]:
+                  n, pl = by_day[day]
+                  print(f"| {day} | {n} | {pl:+.2f}u |")
+          print("\n_Every day the rules ran, graded. Not a log of what was posted._")
+          PY

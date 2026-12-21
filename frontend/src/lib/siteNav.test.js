@@ -8,6 +8,7 @@ import {
 const ROUTES = [
   "/", "/dashboard", "/scanner", "/quick-scan", "/combined", "/verified", "/streaks",
   "/saved", "/form", "/my-teams", "/calendar", "/week-card", "/review", "/bets",
+  "/ask",
   "/results", "/evidence", "/projections", "/account",
 ];
 
@@ -119,4 +120,20 @@ describe("the menus are readable", () => {
     // the whole point: three plus More, not sixteen
     expect(PRIMARY.length).toBeLessThanOrEqual(3);
   });
+});
+
+
+it("every icon a nav entry names is actually registered", () => {
+  // NavMenu falls back to Globe for an unknown name, so a typo or a new entry whose icon
+  // nobody imported renders as a globe and nothing fails. Read the registry from source
+  // rather than importing NavMenu, which pulls in react-router.
+  const fs = require("fs");
+  const path = require("path");
+  const src = fs.readFileSync(
+    path.join(__dirname, "..", "components", "NavMenu.jsx"), "utf8");
+  const block = src.match(/const ICONS = \{([^}]+)\}/)[1];
+  const registered = new Set(block.split(",").map((s) => s.trim()).filter(Boolean));
+  for (const item of [...PRIMARY, ...TOOLS, ...YOURS]) {
+    expect(registered.has(item.icon)).toBe(true);
+  }
 });

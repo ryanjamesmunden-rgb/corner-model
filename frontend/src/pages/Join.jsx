@@ -121,6 +121,10 @@ export default function Join() {
   const navigate = useNavigate();
   const { user, member, renderButton, clientId } = useAuth();
   const signInSlot = useRef(null);
+  // The step's outer box, not the Google slot: scrolling to the slot alone puts the
+  // heading that explains it off the top of the screen, which is the thing the reader
+  // needed to see in the first place.
+  const signInStep = useRef(null);
   // Derived rather than stored: it depends on the config, the account and membership,
   // and any of the three can arrive after the first render.
   // stripeReady matters: without it the page falls back to a bare Payment Link,
@@ -176,7 +180,29 @@ export default function Join() {
   }, []);
 
   // Google's button draws into a node rather than returning one — same as SignIn.
-  useEffect(() => { if (!user) renderButton(signInSlot.current); }, [user, renderButton, clientId, intent]);
+  //
+  // `labelled` BECAUSE THIS IS THE CHECKOUT, NOT THE HEADER. The shared default collapses
+  // to a bare G under 640px, which is right for a narrow header and wrong here: on a
+  // phone this was an unlabelled circle under a paragraph, and it is the last thing
+  // standing between somebody who has decided to pay and paying. See AuthContext.
+  useEffect(() => { if (!user) renderButton(signInSlot.current, { labelled: true }); },
+            [user, renderButton, clientId, intent]);
+
+  // PRESSING SUBSCRIBE HAS TO GO SOMEWHERE. The sign-in step is rendered under BOTH plan
+  // cards so the chosen plan stays on screen — deliberate, and on a phone it also puts the
+  // step below the fold. So the press produced no visible change, and the second half of
+  // the same feedback was "make it so when you hit one of the subscribe buttons it takes
+  // you to the next". It already did; nothing said so.
+  //
+  // Guarded on `signInStep` rather than `intent` alone because the block renders only
+  // when stripeReady, and scrolling to a node that is not there is a silent no-op that
+  // looks identical to the bug.
+  useEffect(() => {
+    if (user || !intent || !signInStep.current) return;
+    try {
+      signInStep.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    } catch { /* older browsers: the block is still on the page, just not scrolled to */ }
+  }, [user, intent]);
 
   // ARE THEY ALREADY IN THE QUEUE? Asked only when the answer could change the page: a
   // signed-in non-member, looking at a week whose trials have gone. Everybody else would
@@ -481,6 +507,14 @@ export default function Join() {
               rather than left for the reader to multiply. */}
           {stripeReady && !member && (
             <div className="mt-4 space-y-3" data-testid="join-plans">
+              {/* ONLY WHILE SIGNED OUT, because a signed-in reader has one step, not two:
+                  their button goes straight to Stripe. Numbering a single step would
+                  invent a sign-in they have already done. */}
+              {!user && (
+                <p className="text-sm font-semibold" data-testid="join-plan-step">
+                  Step 1 of 2 — choose your plan
+                </p>
+              )}
               {plans.map((p) => {
                 const weekly = p === "weekly";
                 const po = offerFor(p);
@@ -570,13 +604,34 @@ export default function Join() {
               pressed card is outlined. Presented as one action: press, sign in, arrive at
               payment. The account is a step in buying, not a hurdle in front of it. */}
           {!user && stripeReady && intent && (
-            <div className="mt-4" data-testid="join-signin">
-              <p className="text-sm text-muted-foreground mb-3">
-                One step first — sign in, and you'll go straight to payment for the{" "}
-                {intent === "weekly" ? "weekly" : "monthly"} plan. It's how you'll manage
-                or cancel afterwards.
+            <div ref={signInStep}
+                 className="mt-4 rounded-md border border-primary/40 bg-primary/5 p-4"
+                 data-testid="join-signin">
+              {/* NUMBERED AND NAMED, because the previous version said "sign in" and then
+                  showed a circular Google logo, leaving the reader to connect the two.
+                  The feedback was exact: "Nothing there says to click that button".
+                  Saying "Continue with Google" above a button that says Continue with
+                  Google removes the inference entirely. */}
+              <p className="text-sm font-semibold" data-testid="join-signin-step">
+                Step 2 of 2 — continue with Google
               </p>
-              <div className="flex justify-center" ref={signInSlot} />
+              <p className="mt-1 text-sm text-muted-foreground">
+                Tap the button below to create your account, then you'll go straight to
+                payment for the {intent === "weekly" ? "weekly" : "monthly"} plan. It's
+                how you'll manage or cancel afterwards.
+              </p>
+              {/* NOT `justify-center`: a centred icon reads as a logo. Stretched, the
+                  button occupies the same column as the Subscribe button that was just
+                  pressed, which is what makes it look like the next step rather than
+                  decoration under a paragraph. */}
+              <div className="mt-3 [&>div]:w-full [&_iframe]:!w-full" ref={signInSlot} />
+              {/* THE ONE CASE WHERE THERE IS NOTHING TO TAP. renderButton swallows a
+                  blocked GSI script — "the sign-in button simply does not appear" — which
+                  on this screen is indistinguishable from the bug just fixed. Said plainly
+                  rather than leaving an empty box under an instruction to press a button. */}
+              <noscript className="mt-2 block text-xs text-muted-foreground">
+                Google sign-in needs JavaScript enabled.
+              </noscript>
             </div>
           )}
           {member ? (

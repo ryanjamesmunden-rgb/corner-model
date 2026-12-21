@@ -36,6 +36,8 @@ on:
           - state_bias      # where the model is wrong, by half-time game state
           - chase_predictor # can that bias be predicted BEFORE kick-off (free)
           - chase_filter    # does the value board's chase-spot / avoid label pick better spots (free)
+          - euro_away       # is the away side's UNDER a European angle or just an away-favourite one (free)
+          - suppression     # do two tight defences suppress the total, or is it the strength gap (free)
           - verified_window # should Verified read 10 venue games or 20 (free)
           - goal_scores     # SPENDS CREDITS — fill half-time scores, needed by state_bias
           - chase_board     # does the chase board's ranking find underrated spots
@@ -61,6 +63,7 @@ on:
           - league_probe    # SPENDS CREDITS (~6/league) — does a league carry corner data
           - corner_halves   # SPENDS CREDITS (4 calls) — are corners obtainable split by half
           - corner_odds     # SPENDS CREDITS (~1/fixture) — can corner PRICES be fetched
+          - goal_events     # SPENDS CREDITS (~1/fixture) — scorers, goal minutes, reds, minutes trailing
       country:
         description: "Country for `country_leagues` only, e.g. World, Norway. Ignored otherwise"
         required: false
@@ -71,6 +74,16 @@ on:
         required: false
         type: string
         default: ""
+      league:
+        description: "For `goal_events`: one league key (eng-l1), or `all`. Blank = all"
+        required: false
+        type: string
+        default: ""
+      limit:
+        description: "For `goal_events`: max fixtures fetched PER LEAGUE, 1-500. Each is one API call"
+        required: false
+        type: string
+        default: "120"
       file_issue:
         description: "Keep the result as a GitHub issue"
         required: false
@@ -117,6 +130,22 @@ jobs:
           goal_scores)
             URL="$BACKEND/api/tools/backfill-goal-scores?token=$TOOLS_TOKEN"
             SCRIPT="backfill_goals" ;;
+          goal_events)
+            # SCORERS, GOAL MINUTES, RED CARDS AND MINUTES SPENT TRAILING. The script has
+            # existed since October and had never been run: a live fixture came back with
+            # 40/40 games carrying first-half goals and 0/40 carrying first_goal_min,
+            # minutes_trailing or scorers. Everything downstream that wanted to know WHEN
+            # a game turned has been reading a half-time boolean instead.
+            #
+            # SPENDS CREDITS: one /fixtures/events call per fixture not yet done, capped
+            # by `limit` PER LEAGUE. It is resumable — a fixture carrying events_at is
+            # skipped — so this is meant to be run repeatedly at a limit the day's
+            # allowance can absorb, not once at 500 across 37 leagues. Pace it, and leave
+            # room for sync.yml and odds.yml, which need the same allowance.
+            L='${{ inputs.league }}'; N='${{ inputs.limit }}'
+            URL="$BACKEND/api/tools/backfill-goals?token=$TOOLS_TOKEN&limit=${N:-120}"
+            [ -n "$L" ] && URL="$URL&league_id=$L"
+            SCRIPT="backfill_goal_events" ;;
           corner_halves)
             # CAN THE PROVIDER GIVE US CORNERS SPLIT BY HALF. Everything the site says
             # about halves is currently a full-match number wearing a half's label — see
@@ -200,6 +229,8 @@ jobs:
               chase_board) SCRIPT="measure_chase_board" ;;
               chase_predictor) SCRIPT="measure_chase_predictor" ;;
               chase_filter) SCRIPT="measure_chase_filter" ;;
+              euro_away)    SCRIPT="measure_euro_away" ;;
+              suppression)  SCRIPT="measure_suppression" ;;
               verified_window) SCRIPT="measure_verified_window" ;;
               calibration) SCRIPT="measure_calibration" ;;
               calibration_table) SCRIPT="calibration_report" ;;

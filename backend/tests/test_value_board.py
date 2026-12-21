@@ -45,16 +45,45 @@ class FakeCursor:
 def _project(doc, proj):
     """A document as Mongo would return it under `proj`.
 
-    Only the two shapes this codebase uses: `{"_id": 0}` and friends, which drop the
-    named fields, and `{"_id": 0, "a": 1, "b": 1}`, which keeps only the named ones.
+    The three shapes this codebase uses:
+
+      `{"_id": 0}` and friends            drop the named fields
+      `{"_id": 0, "a": 1, "b": 1}`        keep only the named ones
+      `{"history": {"$slice": -2}}`       the WHOLE document, with that array trimmed
+
+    THE THIRD ONE IS WHY THIS COMMENT IS LONGER THAN THE FUNCTION. `$slice` is neither an
+    inclusion nor an exclusion in Mongo — it trims an array and leaves the projection's
+    include/exclude decision entirely to the OTHER keys. A fake that treats
+    `{"$slice": -2}` as a truthy inclusion returns a document holding nothing but
+    `history`, so the board's prices vanish and six tests in this file fail against code
+    that is correct. It fails loudly, which is the good case; the bad case is the mirror
+    image — a projection that really does drop a field the model reads, passing here
+    because the fake was generous. That is the bug the paragraph in `find` is about.
     """
     if not proj:
         return dict(doc)
-    keep = {k for k, v in proj.items() if v and k != "_id"}
+    # Pull the $slice directives out first: they are instructions about an array's
+    # CONTENTS, not about which fields come back.
+    slices = {k: v["$slice"] for k, v in proj.items()
+              if isinstance(v, dict) and "$slice" in v}
+    flags = {k: v for k, v in proj.items() if k not in slices}
+
+    def sliced(d):
+        out = dict(d)
+        for key, n in slices.items():
+            arr = out.get(key)
+            if isinstance(arr, list):
+                out[key] = arr[n:] if n < 0 else arr[:n]
+        return out
+
+    keep = {k for k, v in flags.items() if v and k != "_id"}
     if keep:
-        return {k: v for k, v in doc.items() if k in keep}
-    drop = {k for k, v in proj.items() if not v}
-    return {k: v for k, v in doc.items() if k not in drop}
+        # An inclusion projection returns the named fields AND any field named by a
+        # $slice, which is itself an inclusion when nothing else includes anything.
+        keep |= set(slices)
+        return {k: v for k, v in sliced(doc).items() if k in keep}
+    drop = {k for k, v in flags.items() if not v}
+    return {k: v for k, v in sliced(doc).items() if k not in drop}
 
 
 class FakeCollection:
@@ -74,6 +103,15 @@ class FakeCollection:
         self.last_projection = proj
         return FakeCursor([_project(d, proj) for d in self._match(q)])
 
+    async def find_one(self, q=None, proj=None):
+        """Mongo's own: the first match, or None. The board reads db.screens this way to
+        find the prebuilt payload and its build time, and a fake without it raised
+        AttributeError from inside _screen — which reads as a fault in the day filter."""
+        self.calls.append((dict(q or {}), dict(proj or {})))
+        for d in self._match(q):
+            return _project(d, proj)
+        return None
+
     async def delete_many(self, q):
         doomed = list(self._match(q))
         self._docs[:] = [d for d in self._docs if d not in doomed]
@@ -81,9 +119,16 @@ class FakeCollection:
 
     def _match(self, q):
         docs = list(self._docs)
-        ids = ((q or {}).get(self._key) or {}).get("$in") if q else None
-        if ids is not None:
-            docs = [d for d in docs if d[self._key] in ids]
+        want = (q or {}).get(self._key) if q else None
+        # A SCALAR ON THE KEY IS AN EQUALITY, which Mongo has always allowed and this fake
+        # did not: it assumed every key query was {"$in": [...]} and called .get on it, so
+        # find_one({"_id": "value_board"}) raised AttributeError on a string.
+        if isinstance(want, dict):
+            ids = want.get("$in")
+            if ids is not None:
+                docs = [d for d in docs if d[self._key] in ids]
+        elif want is not None:
+            docs = [d for d in docs if d.get(self._key) == want]
         # RANGE FILTERS ARE APPLIED, because the value board now asks the price store for
         # only the window in which a price can still be valid. A fake that ignored
         # `$gte` would hand back the whole collection and the scoping would be untested —
@@ -111,6 +156,13 @@ class FakeDB:
         self.fixtures = FakeCollection(fixtures, "fixture_id")
         self.teams = FakeCollection(teams, "team_id")
         self.leagues = FakeCollection(leagues, "league_id")
+        # EMPTY ON PURPOSE, so these tests keep asking what the LIVE path does. A day
+        # request now reaches the prebuilt board first (see _value_board_for_day), and a
+        # fake with no `screens` at all raised AttributeError rather than falling through
+        # — which read as "the day filter broke" when the day filter was fine. No document
+        # means no cached payload, which is exactly the state these tests want: the board
+        # computed from the prices in front of it.
+        self.screens = FakeCollection([], "_id")
 
 
 NOW = datetime.now(timezone.utc)
@@ -845,3 +897,131 @@ def test_nothing_older_than_the_ceiling_is_ever_usable(monkeypatch):
         for kick in (-10, 0, 1, 12, 48, 120, 1000):
             assert odds_feed.price_is_stale(iso(-age), iso(kick)) is True, \
                 f"age {age}h with kickoff in {kick}h was accepted"
+
+
+# --- a typed price is not a licence to invent an edge -------------------------------
+#
+# JONG AZ v FC OSS, typed 27 November and still setting the ladder on 7 December. Sixteen
+# of its twenty-four rungs sat above every live quote, the worst at 4.50 against an
+# available 3.30, and the board published +83.2% EV on it. Two other rungs' entire edge
+# was the typed figure: priced at the real market they were -4.7% and -9.5%.
+#
+# Both halves are needed. Capping alone leaves a ten-day-old price setting rungs the feed
+# does not quote; ageing alone leaves a fresh typed price above the market unchallenged.
+
+class TestATypedPriceNeverBeatsTheMarket:
+    def test_a_typed_price_above_every_quote_is_capped_to_the_quote(self):
+        merged = odds_feed.merge_prices({"total_over_13.5": 4.50},
+                                        {"total_over_13.5": 3.30})
+        row = merged["total_over_13.5"]
+        assert row["price"] == 3.30
+        assert row["typed_price"] == 4.50
+        assert row["above_market"] is True
+
+    def test_the_capped_price_is_attributed_to_the_feed_so_the_book_can_be_named(self):
+        # feed_book_names only names a book when the source is the feed's, and gives the
+        # reason: attributing a typed number to a book that never quoted it is a false
+        # provenance. A capped price IS that book's number, so it carries their label.
+        merged = odds_feed.merge_prices({"total_over_13.5": 4.50},
+                                        {"total_over_13.5": 3.30})
+        assert merged["total_over_13.5"]["source"] == odds_feed.SOURCE
+        named = server.feed_book_names({"total_over_13.5": "1xBet"},
+                                       {"total_over_13.5": merged["total_over_13.5"]["source"]})
+        assert named == {"total_over_13.5": "1xBet"}
+
+    def test_a_typed_price_at_or_below_the_market_still_wins(self):
+        # The original rule, and it stays: the human saw the market and took a view.
+        merged = odds_feed.merge_prices({"total_over_9.5": 1.80}, {"total_over_9.5": 1.95})
+        row = merged["total_over_9.5"]
+        assert row["price"] == 1.80 and row["source"] == "manual"
+        assert row["feed_better"] is True and row["feed_price"] == 1.95
+        assert "above_market" not in row
+
+    def test_a_rung_the_feed_does_not_quote_is_left_exactly_as_typed(self):
+        merged = odds_feed.merge_prices({"home_over_8.5": 9.00}, {"total_over_9.5": 1.95})
+        assert merged["home_over_8.5"] == {"price": 9.00, "source": "manual"}
+
+
+class TestATypedPriceAgesLikeAnyOther:
+    def test_a_ten_day_old_typed_price_is_dropped_near_kick_off(self):
+        # Three hours out, allowed_age_hours gives twelve; the price is 240 hours old.
+        stale = {"fixture_id": "f", "odds": {"total_over_9.5": 4.50},
+                 "updated_at": iso(-240)}
+        assert server._merge_one(stale, {"kickoff": iso(3)}) == {}
+
+    def test_but_a_price_typed_this_morning_stands(self):
+        fresh = {"fixture_id": "f", "odds": {"total_over_9.5": 4.50},
+                 "updated_at": iso(-7)}
+        merged = server._merge_one(fresh, {"kickoff": iso(3)})
+        assert merged["total_over_9.5"]["price"] == 4.50
+
+    def test_an_aged_out_typed_price_falls_back_to_the_feed_not_to_nothing(self):
+        stale = {"fixture_id": "f", "odds": {"total_over_9.5": 4.50},
+                 "updated_at": iso(-240)}
+        feed = {"kickoff": iso(3), "fetched_at": iso(-1),
+                "odds": {"total_over_9.5": 3.30}}
+        merged = server._merge_one(stale, feed)
+        assert merged["total_over_9.5"]["price"] == 3.30
+        assert merged["total_over_9.5"]["source"] == odds_feed.SOURCE
+
+    def test_a_price_from_before_timestamps_existed_is_not_treated_as_stale(self):
+        # THE REGRESSION THE FIRST ATTEMPT CAUSED. db.odds predates `updated_at`, so
+        # reading a missing clock as "stale" deleted every legacy typed price and took the
+        # value board to zero rows. A price that cannot be aged is left to the reader.
+        legacy = {"fixture_id": "f", "odds": {"total_over_9.5": 1.80}}
+        merged = server._merge_one(legacy, {"kickoff": iso(3)})
+        assert merged["total_over_9.5"]["price"] == 1.80
+
+
+# --------------------------------------------------------------------------------------
+# THE FAKE'S OWN PROJECTION, tested — because it is the one piece of this file that can be
+# wrong in BOTH directions and only one of them is noisy.
+#
+# Too strict and six real tests fail against correct code: that happened, when `$slice`
+# arrived and was read as a truthy inclusion, so the price document came back holding
+# nothing but `history` and every price on the board disappeared.
+#
+# Too generous and nothing fails at all — a projection that really does drop a field the
+# model reads passes every test here and breaks only in production. `find` carries a
+# comment saying exactly that happened once before.
+# --------------------------------------------------------------------------------------
+
+def test_slice_trims_the_array_and_keeps_the_rest_of_the_document():
+    """$slice is NEITHER an inclusion NOR an exclusion. It is the whole document, with
+    one array trimmed — which is what the value board depends on to keep the prices it
+    came for while reading only two history snapshots."""
+    doc = {"_id": 1, "fixture_id": "x", "odds": {"a": 2.0},
+           "history": [{"at": "t0"}, {"at": "t1"}, {"at": "t2"}]}
+    got = _project(doc, {"_id": 0, "history": {"$slice": -2}})
+    assert got["odds"] == {"a": 2.0}, "the prices must survive a history slice"
+    assert got["fixture_id"] == "x"
+    assert "_id" not in got
+    assert got["history"] == [{"at": "t1"}, {"at": "t2"}]
+
+
+def test_slice_takes_the_newest_entries_not_the_oldest():
+    """A positive slice would keep the OLDEST snapshots — frozen, while the live price
+    drifts away from them — and every drift on the board would be measured against the
+    wrong end of the array. Nothing downstream could detect that."""
+    doc = {"history": [1, 2, 3, 4, 5]}
+    assert _project(doc, {"history": {"$slice": -2}})["history"] == [4, 5]
+
+
+def test_a_history_shorter_than_the_slice_comes_back_whole():
+    """A fixture fetched once. The slice must not invent entries or drop the one there."""
+    doc = {"odds": {"a": 2.0}, "history": [{"at": "t0"}]}
+    assert _project(doc, {"_id": 0, "history": {"$slice": -2}})["history"] == [{"at": "t0"}]
+
+
+def test_a_document_with_no_history_is_untouched_by_the_slice():
+    """Every price document written before the history existed."""
+    got = _project({"_id": 1, "odds": {"a": 2.0}}, {"_id": 0, "history": {"$slice": -2}})
+    assert got == {"odds": {"a": 2.0}}
+
+
+def test_the_two_older_shapes_still_behave():
+    """The regression guard on the rewrite itself."""
+    doc = {"_id": 1, "a": 1, "b": 2}
+    assert _project(doc, {"_id": 0}) == {"a": 1, "b": 2}
+    assert _project(doc, {"_id": 0, "a": 1}) == {"a": 1}
+    assert _project(doc, None) == doc

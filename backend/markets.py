@@ -141,16 +141,37 @@ def build_extra_markets(lambdas: Dict[str, float], odds: Dict[str, float],
                         tier_for_ev: Callable[[float], str],
                         team_lines: Iterable[float], total_lines: Iterable[float],
                         pairs: Optional[Iterable[Tuple[int, int]]] = None,
-                        both_lines: Iterable[float] = BOTH_LINES) -> List[dict]:
+                        both_lines: Iterable[float] = BOTH_LINES,
+                        books: Optional[Dict[str, str]] = None,
+                        better: Optional[Dict[str, float]] = None,
+                        drift: Optional[Dict[str, dict]] = None) -> List[dict]:
     """The unders and the both-teams lines, shaped exactly like build_markets' rows.
 
     Shaped identically on purpose: every screen, the spreadsheet, the bot card and the
     value board's credibility check all read `{key, group, label, line, prob, fair_odds,
     book_odds, ev, tier}`, and a market that arrives in a different shape is a market each
     of them has to learn about separately.
+
+    `books` AND `better` ARE WHY "IDENTICALLY" WAS NOT TRUE. The rows carried a price and
+    no provenance, because this function was never given either map — so EVERY under on
+    the site reported `book_name: None` and `typed: False`, whatever its price actually
+    was. Two consequences, both found by posting:
+
+      * an under could not go on a card, because there was no bookmaker to name beside it
+        and nothing to check the number against. On 14 December that cut 48 of 88 live
+        rungs, and they held the largest edges on the board.
+      * `typed` was false on every one, so the hand-typed-price warning COULD NOT FIRE on
+        an under. That is the warning that exists because a stale typed price cost 1.69u
+        on the Jong AZ night, and on this half of the board it was decorative.
+
+    Both maps are keyed the same way the over path keys them, so an under reads its own
+    key out of them and the two halves finally agree.
     """
     rows: List[dict] = []
     pair_rows = list(pairs or [])
+    books = books or {}
+    better = better or {}
+    drift = drift or {}
 
     def add(key, group, group_label, line, label, p, extra=None):
         book = odds.get(key)
@@ -158,6 +179,17 @@ def build_extra_markets(lambdas: Dict[str, float], odds: Dict[str, float],
         row = {"key": key, "group": group, "group_label": group_label, "line": line,
                "label": label, "prob": round(p * 100, 1), "fair_odds": fair_odds(p),
                "book_odds": book, "ev": ev,
+               # EXACTLY THE OVER PATH'S THREE LINES. A price with no book named is a
+               # price nobody can go and get; `typed` is a quoted price missing from the
+               # feed's own book map, which is what a hand-typed one looks like.
+               "book_name": books.get(key) if book else None,
+               "typed": bool(book) and key not in books,
+               "feed_price": better.get(key),
+               # The unders move too, and a ladder where only the overs carry an arrow
+               # reads as "the unders have held" rather than "nobody looked". Same map,
+               # same keys — build_extra_markets was already the file where `books` and
+               # `better` had to be threaded through for exactly this reason.
+               "drift": drift.get(key),
                "tier": tier_for_ev(ev) if ev is not None else None}
         if extra:
             row.update(extra)

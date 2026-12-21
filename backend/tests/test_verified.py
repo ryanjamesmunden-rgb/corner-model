@@ -221,3 +221,119 @@ class TestItReadsTheShapeTHE_DATABASE_ACTUALLY_STORES:
         out = verified.check({"subject": "team", "line": 6, "price": 1.80}, home, away)
         assert out["passes"] is True
         assert out["thin"] is False
+
+
+class TestAnUnderIsACheckableClaimToo:
+    """The record check in the claim's own direction.
+
+    WHAT THIS UNBLOCKS. record_at counted `v >= line` and nothing else, which made the
+    whole instrument overs-only. build_markets has priced `home_under`, `away_under` and
+    `total_under` on every fixture since the ladder was widened, and not one of them
+    could be strike-rate tested: on one board 180 under rungs cleared the EV floor with
+    no way to ask how often either side had actually done it. The EV was never the
+    missing piece — the evidence was.
+    """
+
+    # Long enough to clear MIN_GAMES, so `pct` is reported rather than withheld as thin.
+    RUN = [2, 3, 4, 7, 9, 1, 6, 4, 5, 2]         # six under 5, four at 5 or more
+
+    def test_an_under_counts_the_games_that_stayed_below_the_line(self):
+        r = verified.record_at(games(self.RUN), 5, "won", "under")
+        assert (r["hits"], r["games"]) == (6, 10)
+        assert r["pct"] == 60.0
+
+    def test_over_is_still_the_default_for_every_caller_that_predates_this(self):
+        r = verified.record_at(games(self.RUN), 5, "won")
+        assert (r["hits"], r["games"]) == (4, 10)
+
+    def test_the_two_directions_are_exact_complements(self):
+        # The property worth having: a reader seeing both halves of a market can tell
+        # the pair is consistent, because they sum to the games played.
+        gs = games([1, 4, 5, 5, 6, 11])
+        for line in (3, 5, 6, 12):
+            over = verified.record_at(gs, line, "won", "over")
+            under = verified.record_at(gs, line, "won", "under")
+            assert over["hits"] + under["hits"] == over["games"] == under["games"]
+            assert round(over["pct"] + under["pct"], 1) == 100.0
+
+    def test_a_thin_record_is_still_thin_in_either_direction(self):
+        # Too few games to judge is a property of the sample, not of the direction.
+        gs = games([2, 9])
+        for d in ("over", "under"):
+            assert verified.record_at(gs, 5, "won", d)["thin"] is True
+            assert verified.record_at(gs, 5, "won", d)["pct"] is None
+
+    def test_check_grades_an_under_against_both_ends(self):
+        # A side that rarely reaches 5, meeting a defence that rarely concedes 5.
+        team = games([1, 2, 2, 3, 4, 4, 6], conceded=2)
+        opp = games([1, 1, 2, 3, 3, 4, 8], conceded=2)
+        row = verified.check({"subject": "team", "direction": "under", "line": 5,
+                              "price": 1.80}, team, opp)
+        assert row["break_even"] == 55.6
+        # Six of seven stayed under 5; the opponent conceded under 5 in all seven.
+        assert [s["hits"] for s in row["sides"]] == [6, 7]
+        assert row["passes"] is True
+
+    def test_and_the_over_on_the_same_games_fails_where_the_under_passes(self):
+        team = games([1, 2, 2, 3, 4, 4, 6], conceded=2)
+        opp = games([1, 1, 2, 3, 3, 4, 8], conceded=2)
+        rung = {"subject": "team", "line": 5, "price": 1.80}
+        assert verified.check({**rung, "direction": "under"}, team, opp)["passes"] is True
+        assert verified.check({**rung, "direction": "over"}, team, opp)["passes"] is False
+
+
+class TestTheTopStakeFloor:
+    """Written after Blackpool 6+ @2.85 topped a board at +31.6pp and got 3 corners.
+
+    The margin is measured against break-even, and break-even falls as the price
+    lengthens, so margin alone ranks partly on price. Over one board's 109 rungs the
+    correlation of price with the weaker end's record was r = -0.76 while price with
+    margin was only r = -0.26. The absolute floor is what the margin cannot say.
+    """
+
+    def test_blackpool_clears_the_margin_and_still_is_not_a_top_stake(self):
+        # 7/10 own, 6/9 opponent concedes, @2.85 needs 35.1%. Margin +31.6pp.
+        assert verified.stake_tier(66.7, 70.0, 31.6) == "standard"
+
+    def test_start_and_basel_keep_it(self):
+        # Start 5+ @2.05: 10/11 own, 7/9 opponent. Basel 4+ @1.73: 8/10 both ends.
+        assert verified.stake_tier(77.8, 90.9, 29.0) == "top"
+        assert verified.stake_tier(80.0, 80.0, 22.2) == "top"
+
+    def test_a_lopsided_pair_is_not_a_top_stake_however_good_one_end_is(self):
+        # 100% at one end cannot carry a 50% end: the hole is what settles it.
+        assert verified.stake_tier(50.0, 100.0, 20.0) == "standard"
+
+    def test_the_weak_floor_is_inclusive_at_seventy(self):
+        assert verified.stake_tier(70.0, 70.0, 5.0) == "top"
+        assert verified.stake_tier(69.9, 90.0, 5.0) == "standard"
+
+    def test_both_ends_must_also_clear_sixty(self):
+        # Weak end fine, other end below 60 -> not top. (min() of the two is the test,
+        # so this is the case where the "weaker" end by record is still above 60.)
+        assert verified.stake_tier(59.9, 59.9, 10.0) == "standard"
+
+    def test_a_failing_margin_is_no_stake_at_all_even_with_a_great_record(self):
+        # 90% record against a price needing 95% is not a small bet, it is not a bet.
+        assert verified.stake_tier(90.0, 95.0, -5.0) == "none"
+
+    def test_an_unknown_record_is_no_stake_rather_than_a_smaller_one(self):
+        assert verified.stake_tier(None, None, None) == "none"
+        assert verified.stake_tier(80.0, None, 20.0) == "none"
+
+    def test_check_attaches_the_tier_and_both_ends(self):
+        team = games([7, 8, 6, 9, 7, 8, 6, 7, 9, 8], conceded=6)
+        opp = games([3, 3, 3, 3, 3, 3, 3, 3, 3, 3], conceded=7, home=False)
+        row = verified.check({"subject": "team", "line": 6, "price": 1.80}, team, opp)
+        assert row["weak_pct"] == 100.0 and row["strong_pct"] == 100.0
+        assert row["stake_tier"] == "top"
+
+    def test_rank_puts_a_top_stake_above_a_bigger_margin_that_is_not_one(self):
+        blackpool = {"passes": True, "margin": 31.6, "stake_tier": "standard"}
+        start = {"passes": True, "margin": 29.0, "stake_tier": "top"}
+        assert verified.rank([blackpool, start]) == [start, blackpool]
+
+    def test_and_margin_still_orders_within_a_tier(self):
+        a = {"passes": True, "margin": 29.0, "stake_tier": "top"}
+        b = {"passes": True, "margin": 22.2, "stake_tier": "top"}
+        assert verified.rank([b, a]) == [a, b]

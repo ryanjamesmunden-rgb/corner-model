@@ -94,9 +94,24 @@ export const evPercent = (price, prob) => {
   return roundTo(roundTo(b * p, 6) - 100, 1);
 };
 
-/** The side of the fixture a market group belongs to. */
-export const teamFor = (group, homeName = "", awayName = "") =>
-  (group === "home" ? homeName : group === "away" ? awayName : "");
+/** The side of the fixture a market group belongs to. "home_under" is still the home side. */
+export const teamFor = (group, homeName = "", awayName = "") => {
+  const side = String(group || "").replace(/_under$/, "");
+  return side === "home" ? homeName : side === "away" ? awayName : "";
+};
+
+/** Is this a team-corner UNDER group — "home_under" or "away_under"? */
+export const isUnder = (group) => /^(home|away)_under$/.test(String(group || ""));
+
+/**
+ * The sides a game's post can be built from: each team's overs, then each team's unders.
+ *
+ * UNDERS WERE ADDED ON 22 DECEMBER, when the only value on the board was on unders and
+ * Copy the day had nothing to copy. They go out in the channel's own wording, "under 3
+ * Felgueiras" meaning two corners or fewer, the same as the posts typed by hand. They
+ * compete with the overs for the one side each game gets, on the same best-edge rule.
+ */
+export const POST_SIDES = ["home", "away", "home_under", "away_under"];
 
 /**
  * One rung, as the post prints it.
@@ -111,7 +126,9 @@ export const rungLines = (r = {}) => {
   const prob = num(r.prob);
   if (plus === null || price === null) return [];
   const ev = r.ev === undefined ? evPercent(price, prob) : num(r.ev);
-  const out = [`🚩 ${plus}+ ${r.team} [${price.toFixed(2)}]`];
+  // "under 2.5" goes out as "under 3" (fewer than three), the same off-by-one as 5+.
+  const said = r.under ? `under ${plus} ${r.team}` : `${plus}+ ${r.team}`;
+  const out = [`🚩 ${said} [${price.toFixed(2)}]`];
   const bits = [];
   if (fair !== null) bits.push(`Model: ${fair.toFixed(2)}`);
   if (prob !== null) bits.push(`(${Math.round(prob)}%)`);
@@ -132,6 +149,9 @@ export const angleRungs = (row = {}, { group = "home", minEv = ANGLE_MIN_EV,
   const home = row.home_name || "";
   const away = row.away_name || "";
   const team = teamFor(group, home, away);
+  // Unders are not capped by line: the 6+ ceiling is about the model's long over tail,
+  // and an under's price, not its number, is what says how likely it is.
+  const under = isUnder(group);
   const all = [row.best, ...(row.alternatives || []), ...(row.ladder || [])];
   const seen = new Set();
   const rows = [];
@@ -145,14 +165,15 @@ export const angleRungs = (row = {}, { group = "home", minEv = ANGLE_MIN_EV,
     const ev = evPercent(price, prob);
     if (ev === null || ev < minEv) continue;
     const plus = plusOf(m.line);
-    if (minPlus !== null && (plus === null || plus < minPlus)) continue;
-    if (maxPlus !== null && (plus === null || plus > maxPlus)) continue;
+    if (!under && minPlus !== null && (plus === null || plus < minPlus)) continue;
+    if (!under && maxPlus !== null && (plus === null || plus > maxPlus)) continue;
     seen.add(key);
     const quotes = m.quotes || [];
     rows.push({
       key,
       team,
       group,
+      under,
       line: num(m.line),
       plus: plusOf(m.line),
       price,
@@ -168,7 +189,8 @@ export const angleRungs = (row = {}, { group = "home", minEv = ANGLE_MIN_EV,
       quotes,
     });
   }
-  rows.sort((a, b) => (a.line ?? 0) - (b.line ?? 0));
+  // Shortest price first either way: the lowest over line, but the HIGHEST under line.
+  rows.sort((a, b) => (under ? -1 : 1) * ((a.line ?? 0) - (b.line ?? 0)));
   return rows;
 };
 
@@ -322,7 +344,7 @@ export const telegramDay = (rows = [], { site = "", heading = "",
   const blocks = (rows || [])
     .filter((row) => row && row.best?.credibility !== "implausible")
     .map((row) => {
-      const sides = ["home", "away"]
+      const sides = POST_SIDES
         .map((group) => ({ group, rungs: angleRungs(row, { ...opts, group }) }))
         .filter((s) => s.rungs.length)
         // THE BETTER SIDE WINS, measured on its best rung. Two sides of one game are two

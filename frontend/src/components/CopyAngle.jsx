@@ -3,7 +3,7 @@ import { Copy, Check, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { copyOrDownload } from "@/lib/exportCopy";
 import { api } from "@/lib/api";
-import { telegramAngle } from "@/lib/anglePost";
+import { telegramAngle, POST_SIDES, teamFor, isUnder } from "@/lib/anglePost";
 
 // THE POST, READY TO PASTE, BESIDE THE ROW IT IS ABOUT.
 //
@@ -58,17 +58,19 @@ export default function CopyAngle({ row, site = "thecornermodel.com", className 
       const markets = d?.model?.markets || [];
       // The row supplies the names, league and kick-off; the fetch supplies the ladder.
       const full = { ...row, ladder: markets };
-      sides = ["home", "away"]
+      sides = POST_SIDES
         .map((group) => ({
           group,
-          team: group === "home" ? row.home_name : row.away_name,
+          team: `${teamFor(group, row.home_name, row.away_name)}${isUnder(group) ? " unders" : ""}`,
           text: telegramAngle(full, { group, site }),
         }))
         .filter((s) => s.text);
       // ONE SIDE PER POST. A fixture where both teams clear the floor is two separate
       // arguments about two different corner distributions, and one post carrying five
       // picks is priced by the ledger at -4.4% over 112u against +13.0% for one or two.
-      pick = sides.find((s) => s.group !== last) || sides[0] || null;
+      // Tapping again moves on to the next side with an angle, round all four.
+      const from = sides.findIndex((s) => s.group === last);
+      pick = sides[(from + 1) % sides.length] || null;
       if (!pick) throw nothing;
       return pick.text;
     };
@@ -79,7 +81,7 @@ export default function CopyAngle({ row, site = "thecornermodel.com", className 
       setDone(true);
       setTimeout(() => setDone(false), 1500);
 
-      const other = sides.find((s) => s.group !== pick.group);
+      const other = sides.length > 1 ? sides[(sides.indexOf(pick) + 1) % sides.length] : null;
       // SAID AS WHAT HAPPENED. If the browser would not give up the clipboard at all the
       // post was saved as a file instead, and "copied" would send someone to paste nothing.
       toast.success(how === "download"
@@ -92,7 +94,7 @@ export default function CopyAngle({ row, site = "thecornermodel.com", className 
         // SAID, NOT SHRUGGED AT. A button that does nothing is the bug this page has
         // already had once; "there is no angle here" is a real answer.
         toast.message("No EV+ corner angle on this game", {
-          description: "Nothing on either side clears the floor at 6+ or shorter.",
+          description: "No over up to 6+ and no under on either side clears the floor.",
         });
         return;
       }

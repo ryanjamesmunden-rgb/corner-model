@@ -26,6 +26,7 @@ os.environ.setdefault("DB_NAME", "test_corner_model")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bot_cards  # noqa: E402
+import daily_card  # noqa: E402
 import server  # noqa: E402
 import settlement  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
@@ -529,3 +530,49 @@ class TestNothingIsPostedThatCannotBeGraded:
         assert subjects == {"Crawley Town", "Match total"}
         # The under's line must appear nowhere: 8+ was what it used to be published as.
         assert all(r["line"] != 8 for r in rows)
+
+
+class TestACardRungSettlesAsTheCardPrintedIt:
+    """The card prints "N+" and the ledger stores a handle. These have to mean the same
+    bet, and they are produced by different modules — daily_card.plus_line for the post,
+    server.value_pick_market for the row — so nothing but a test crossing both would catch
+    one of them being half a corner out. A card rung that settles a line low turns losers
+    into winners on a published record.
+    """
+
+    def _logged(self, market_key, home="Göztepe", away="Trabzonspor"):
+        """What the endpoint stores for a rung, and what the card prints for it."""
+        line = float(market_key.rsplit("_", 1)[-1])
+        printed = daily_card.plus_line({"line": line})
+        return server.value_pick_market(market_key, home, away), printed
+
+    def test_a_team_rung_lands_at_the_number_on_the_card(self):
+        m, printed = self._logged("home_over_4.5")
+        assert printed == 5                       # the post reads "5+ Göztepe"
+        assert settlement.grade_pick(m, 5, 0)[0] == settlement.WON
+        assert settlement.grade_pick(m, 4, 0)[0] == settlement.LOST
+
+    def test_a_match_total_lands_at_the_number_on_the_card(self):
+        m, printed = self._logged("total_over_9.5")
+        assert printed == 10                      # the post reads "10+ Match total"
+        # The two sides summed, and the line is a half so it cannot push.
+        assert settlement.grade_pick(m, 6, 4)[0] == settlement.WON
+        assert settlement.grade_pick(m, 5, 4)[0] == settlement.LOST
+
+    def test_every_group_the_card_posts_grades_at_its_printed_number(self):
+        for key in ("home_over_3.5", "home_over_6.5", "away_over_4.5",
+                    "total_over_8.5", "total_over_11.5"):
+            m, printed = self._logged(key)
+            assert m is not None, key
+            # Split the printed total between the sides so a team rung and a total rung
+            # are each given exactly `printed` of what they are graded on.
+            at = settlement.grade_pick(m, printed, 0)[0]
+            below = settlement.grade_pick(m, printed - 1, 0)[0]
+            assert (at, below) == (settlement.WON, settlement.LOST), key
+
+    def test_the_cards_price_band_is_read_from_daily_card_not_restated(self):
+        # The endpoint refuses a rung outside the card's own band, so if the ceiling moves
+        # the ledger follows it. Stated here because a hard-coded 2.50 in server.py would
+        # silently keep logging rungs the card had stopped printing.
+        assert daily_card.MIN_ODDS == 1.60
+        assert daily_card.MAX_ODDS == 2.50

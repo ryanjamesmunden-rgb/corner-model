@@ -39,9 +39,13 @@ def rung(group, line, price, ev, prob, fair=None, key=None, record=None):
             "fair_odds": fair if fair is not None else round(100.0 / prob, 2)}
 
 
-def fixture(fid, home, away, league, country, kickoff, rungs):
+def fixture(fid, home, away, league, country, kickoff, rungs, league_id=None):
+    """`league_id` defaults to the fixture id's own league prefix, which is how the real
+    rows are keyed ('tur-sl-1584481' belongs to 'tur-sl'). Only the ledger reads it —
+    nothing printed does — so a test that needs it says so and the rest ignore it."""
     return {"fixture_id": fid, "home_name": home, "away_name": away,
             "league_name": league, "country": country, "kickoff": kickoff,
+            "league_id": league_id if league_id is not None else str(fid).rsplit("-", 1)[0],
             "ladder": rungs, "status": "ok"}
 
 
@@ -150,10 +154,19 @@ class TestTenGamesADay:
 
 
 class TestHowItReads:
+    # Both blocks are real, from the post this layout was specified from. Göztepe's second
+    # rung (6+ at 3.00) and Odense's third (6+ at 2.75) are both outside the 2.50 ceiling
+    # now, so they are kept in the data deliberately: the fixtures prove the ceiling trims
+    # a real ladder rather than only a contrived one.
     ROWS = [fixture("tur-sl-1584481", "Göztepe", "Trabzonspor", "Süper Lig", "Turkey",
                     "2026-11-30T16:00:00+00:00",
-                    [rung("home", 4.5, 2.10, 11.1, 53.0, 1.89, key="home_over_4.5"),
-                     rung("home", 5.5, 3.00, 14.9, 38.0, 2.61, key="home_over_5.5")])]
+                    [rung("home", 4.5, 2.10, 11.1, 53.0, 1.89, key="goz_home_over_4.5"),
+                     rung("home", 5.5, 3.00, 14.9, 38.0, 2.61, key="goz_home_over_5.5")]),
+            fixture("den-sl-1549066", "Odense", "FC Nordsjaelland", "Superliga", "Denmark",
+                    "2026-11-30T18:00:00+00:00",
+                    [rung("home", 3.5, 1.62, 13.6, 70.0, 1.43, key="ode_home_over_3.5"),
+                     rung("home", 4.5, 2.10, 15.5, 55.0, 1.82, key="ode_home_over_4.5"),
+                     rung("home", 5.5, 2.75, 11.4, 41.0, 2.47, key="ode_home_over_5.5")])]
 
     def test_the_pre_game_post_carries_no_marks(self):
         text = daily_card.render(self.ROWS)[0][1]
@@ -171,17 +184,27 @@ class TestHowItReads:
         assert "🚩 5+ Göztepe [2.10]" in text
         assert "📊 Model: 1.89 (53%) EV: +11.1%" in text
 
+    def test_the_ceiling_trims_a_real_ladder_rather_than_the_whole_block(self):
+        text = daily_card.render(self.ROWS)[0][1]
+        assert "🚩 5+ Göztepe [2.10]" in text        # inside the ceiling
+        assert "[3.00]" not in text                  # Göztepe 6+, cut
+        assert "🚩 4+ Odense [1.62]" in text
+        assert "🚩 5+ Odense [2.10]" in text
+        assert "[2.75]" not in text                  # Odense 6+, cut
+        # Both fixtures survive; it is the long rungs that go, not the games.
+        assert "🏟️ Göztepe v Trabzonspor" in text and "🏟️ Odense v FC Nordsjaelland" in text
+
     def test_the_recap_is_the_same_post_with_the_result_stamped_on(self):
         pre = daily_card.render(self.ROWS)[0][1]
-        post = daily_card.render(self.ROWS, results={"home_over_4.5": "win",
-                                                     "home_over_5.5": "loss"})[0][1]
+        post = daily_card.render(self.ROWS, results={"goz_home_over_4.5": "win",
+                                                     "ode_home_over_3.5": "loss"})[0][1]
         assert "🚩 5+ Göztepe [2.10] ✅" in post
-        assert "🚩 6+ Göztepe [3.00] ❌" in post
+        assert "🚩 4+ Odense [1.62] ❌" in post
         # Identical but for the marks — the point of one renderer rather than two.
         assert post.replace(" ✅", "").replace(" ❌", "") == pre
 
     def test_a_game_still_to_settle_is_marked_not_blanked(self):
-        post = daily_card.render(self.ROWS, results={"home_over_4.5": "pending"})[0][1]
+        post = daily_card.render(self.ROWS, results={"goz_home_over_4.5": "pending"})[0][1]
         assert "🚩 5+ Göztepe [2.10] ⏳" in post
 
     def test_a_match_total_is_named_as_one(self):
@@ -229,9 +252,37 @@ class TestTheCeilingOnPrice:
         # Hibernian 8+ at 9.00 showed +129.6% on the board this was built against.
         assert not daily_card.qualifies(rung("home", 7.5, 9.00, 129.6, 26.0, 3.92))
 
-    def test_the_example_s_own_longest_price_still_qualifies(self):
-        # Famalicao 6+ at 6.90 was in the specified post, so the ceiling must not cut it.
-        assert daily_card.qualifies(rung("away", 5.5, 6.90, 48.3, 22.0, 4.65))
+    def test_the_example_s_own_longest_price_is_refused_now(self):
+        """Famalicao 6+ at 6.90 WAS in the specified post, and the ceiling cuts it.
+
+        This test asserted the opposite while the ceiling was 7.00, on the reasoning that
+        the card should not exclude what was being posted by hand. The card of 19 December
+        was then graded in full — 56 rungs, every corner count checked — and nothing priced
+        at 5.00 or longer landed: 0 from 12. The hand-posted long rungs are the losses, so
+        "it was being posted" stopped being a reason to keep printing it.
+        """
+        assert not daily_card.qualifies(rung("away", 5.5, 6.90, 48.3, 22.0, 4.65))
+
+    def test_the_bands_that_made_money_still_qualify(self):
+        # 1.60-1.99 went 8/12 (+13.8%) and 2.00-2.49 went 9/14 (+41.4%) on that card.
+        assert daily_card.qualifies(rung("home", 4.5, 1.83, 12.0, 61.0))
+        assert daily_card.qualifies(rung("away", 4.5, 2.10, 14.0, 54.0))
+
+    def test_the_band_that_lost_half_its_stake_does_not(self):
+        # 2.50-3.49 went 2/11 for -53.4%. 2.50 itself is the inclusive boundary; 2.51 is not.
+        assert daily_card.qualifies(rung("home", 5.5, 2.50, 20.0, 48.0))
+        assert not daily_card.qualifies(rung("home", 5.5, 2.51, 20.0, 48.0))
+
+    def test_the_ceiling_does_the_work_of_a_probability_floor(self):
+        """Every rung inside the ceiling was already above 55%, which is why there is no
+        second rule. The long prices ARE the low probabilities — on the graded card the
+        two filters selected the identical 26 rungs — so a `prob` floor would add a rule
+        that refuses nothing the price does not already refuse."""
+        # A rung cannot clear 5% EV at a short price without a high probability: at 2.50
+        # the break-even alone is 40%, and +5% EV needs 42%.
+        inside = rung("home", 5.5, daily_card.MAX_ODDS, daily_card.MIN_EV, 42.0)
+        assert daily_card.qualifies(inside)
+        assert daily_card.margin(inside) > 0
 
     def test_the_boundary_is_inclusive(self):
         assert daily_card.qualifies(rung("home", 5.5, daily_card.MAX_ODDS, 20.0, 20.0))
@@ -307,8 +358,21 @@ class TestTheRecordFloor:
         blackpool = rung("away", 5.5, 2.85, 62.0, 44.0,
                          record=[{"hits": 7, "games": 10}, {"hits": 6, "games": 9}])
         assert not daily_card.qualifies(blackpool)
-        # and it is the RECORD that stopped it, not the price or the edge
-        assert daily_card.qualifies(blackpool, require_record=False)
+        # TWO RULES STOP IT NOW, and this test used to assert that only the record did.
+        # The 2.50 ceiling arrived later and 2.85 is outside it, so the price refuses this
+        # rung before the record is consulted. Both are stated rather than one, because a
+        # test that still claimed "the price allows it" would be asserting something false.
+        assert not daily_card.qualifies(blackpool, require_record=False)
+        assert blackpool["book_odds"] > daily_card.MAX_ODDS
+
+    def test_the_record_floor_still_bites_inside_the_ceiling(self):
+        """The record rule is not made redundant by the price rule, so it needs a case the
+        price allows. Same records as Blackpool — weaker end 67%, under the 70 floor — at a
+        price the card would otherwise print."""
+        thin = rung("away", 4.5, 2.10, 20.0, 57.0,
+                    record=[{"hits": 7, "games": 10}, {"hits": 6, "games": 9}])
+        assert not daily_card.qualifies(thin)
+        assert daily_card.qualifies(thin, require_record=False)   # price and edge are fine
 
     def test_the_two_that_should_have_led_still_do(self):
         basel = rung("away", 3.5, 1.73, 7.8, 66.0,
@@ -388,3 +452,116 @@ def test_a_verified_shaped_row_qualifies():
            "sides": [{"hits": 7, "games": 10}, {"hits": 8, "games": 9}]}
     assert daily_card.rung_price(row) == 2.10
     assert daily_card.qualifies(row) is True
+
+
+class TestTheLedgerRowsMatchThePost:
+    """pick_bodies exists so a posted card can be settled later, and the only thing that
+    makes it trustworthy is that it is built from the same object the post is rendered
+    from. These tests assert that correspondence rather than the field names."""
+
+    ROWS = [fixture("tur-sl-1584481", "Göztepe", "Trabzonspor", "Süper Lig", "Turkey",
+                    "2026-11-30T16:00:00+00:00",
+                    [{"group": "home", "line": 4.5, "price": 2.10, "ev": 11.1,
+                      "prob": 53.0, "fair_odds": 1.89, "market_key": "home_over_4.5",
+                      "sides": sides()},
+                     {"group": "total", "line": 9.5, "price": 1.91, "ev": 29.2,
+                      "prob": 68.0, "fair_odds": 1.48, "market_key": "total_over_9.5",
+                      "sides": sides()},
+                     # Outside the ceiling: must appear in neither the post nor the ledger.
+                     {"group": "home", "line": 5.5, "price": 3.00, "ev": 14.9,
+                      "prob": 38.0, "fair_odds": 2.61, "market_key": "home_over_5.5",
+                      "sides": sides()}])]
+
+    def _day(self):
+        key, games = daily_card.select(self.ROWS)[0]
+        return key, games
+
+    def test_every_printed_rung_is_logged_and_nothing_else_is(self):
+        key, games = self._day()
+        bodies = daily_card.pick_bodies(key, games)
+        post = daily_card.render_day(key, games)
+        # One row per rung the post prints, in the same order.
+        assert [b["market_key"] for b in bodies] == ["home_over_4.5", "total_over_9.5"]
+        assert post.count("🚩") == len(bodies)
+        for b in bodies:
+            assert f"[{b['price']:.2f}]" in post
+
+    def test_the_logged_line_is_the_line_the_post_printed(self):
+        """A stored 4.5 is posted as 5+. Logging `line` straight would record a different
+        bet from the one the channel read, and nothing would notice until it settled."""
+        key, games = self._day()
+        bodies = daily_card.pick_bodies(key, games)
+        assert [b["plus"] for b in bodies] == [5, 10]
+        post = daily_card.render_day(key, games)
+        assert "🚩 5+ Göztepe [2.10]" in post
+        assert "🚩 10+ Match total [1.91]" in post
+
+    def test_a_long_rung_reaches_neither(self):
+        key, games = self._day()
+        assert "home_over_5.5" not in [b["market_key"]
+                                       for b in daily_card.pick_bodies(key, games)]
+        assert "[3.00]" not in daily_card.render_day(key, games)
+
+    def test_a_row_carries_what_the_ledger_needs_to_grade_it(self):
+        key, games = self._day()
+        first = daily_card.pick_bodies(key, games)[0]
+        # league_id is the one the endpoint checks against MANAGED_LEAGUE_IDS, and it is
+        # not printed anywhere — so nothing but a test would catch it going missing.
+        assert first["league_id"] == "tur-sl"
+        assert first["fixture_id"] == "tur-sl-1584481"
+        assert first["home"] == "Göztepe" and first["away"] == "Trabzonspor"
+        assert first["day"] == key == "2026-11-30"
+        assert first["subject"] == "Göztepe"
+
+    def test_a_total_is_logged_as_a_total_not_as_a_team(self):
+        key, games = self._day()
+        total = [b for b in daily_card.pick_bodies(key, games)
+                 if b["market_key"].startswith("total")][0]
+        assert total["group"] == "total"
+        assert total["subject"] == "Match total"
+
+    def test_a_rung_with_no_price_is_left_out_rather_than_logged_at_zero(self):
+        games = [{"fixture_id": "x", "league_id": "tur-sl", "home": "A", "away": "B",
+                  "kickoff": "2026-11-30T16:00:00+00:00",
+                  "rungs": [{"group": "home", "line": 4.5, "market_key": "home_over_4.5"}]}]
+        assert daily_card.pick_bodies("2026-11-30", games) == []
+
+
+def test_the_printed_line_and_the_logged_line_come_from_one_function():
+    # Whole lines pass through; half lines round up, which is the "X+" the card prints.
+    assert daily_card.plus_line({"line": 4.5}) == 5
+    assert daily_card.plus_line({"line": 9.5}) == 10
+    assert daily_card.plus_line({"line": 6}) == 6
+    assert daily_card.plus_line({}) == 0
+
+
+class TestTheFlagComesOffTheLeagueId:
+    """Every flag on a real card was ⚽ while every test passed, because the fixtures set
+    `country` and a /api/verified row does not — the board carries league_id and
+    league_name and no country at all. These use the board's own shape."""
+
+    BOARD_ROW = {"fixture_id": "eng-pl-1557520", "home_name": "Brighton",
+                 "away_name": "Ipswich", "league_name": "Premier League",
+                 "league_id": "eng-pl", "kickoff": "2026-12-20T14:00:00+00:00",
+                 "ladder": [{"group": "away", "line": 2.5, "price": 1.64, "ev": 16.4,
+                             "prob": 71.0, "fair_odds": 1.41,
+                             "market_key": "away_over_2.5", "sides": sides()}]}
+
+    def test_a_board_row_with_no_country_still_gets_its_flag(self):
+        text = daily_card.render([dict(self.BOARD_ROW)])[0][1]
+        assert "🏴󠁧󠁢󠁥󠁮󠁧󠁿 Premier League @ 2:00pm" in text
+        assert "⚽" not in text
+
+    def test_a_cup_resolves_through_the_same_metadata(self):
+        row = dict(self.BOARD_ROW, fixture_id="uel-1636221", league_id="uel",
+                   league_name="Europa League")
+        assert "🇪🇺 Europa League" in daily_card.render([row])[0][1]
+
+    def test_the_rows_own_country_still_wins_where_it_has_one(self):
+        assert daily_card.country_of({"country": "Narnia", "league_id": "eng-pl"}) == "Narnia"
+
+    def test_an_unknown_league_falls_back_rather_than_raising(self):
+        assert daily_card.country_of({"league_id": "not-a-league"}) == ""
+        assert daily_card.country_of({}) == ""
+        row = dict(self.BOARD_ROW, league_id="not-a-league", league_name="Some Cup")
+        assert "⚽ Some Cup" in daily_card.render([row])[0][1]

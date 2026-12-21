@@ -324,6 +324,32 @@ def clock(iso: Optional[str]) -> str:
     return f"{(dt.hour % 12) or 12}:{dt.minute:02d}{'am' if dt.hour < 12 else 'pm'}"
 
 
+def country_of(row: dict) -> str:
+    """The country FLAGS is keyed on, from the row's own field or its league id.
+
+    EVERY FLAG WAS ⚽ AND THE CARD STILL LOOKED FINE IN TESTS. This read `row["country"]`
+    alone, which the test fixtures set and a real `/api/verified` row does not: the board
+    carries `league_id` and `league_name` and no country at all. So the generator printed
+    "⚽ Premier League" for all ten games while every test passed, because the fixtures
+    supplied the one field the board omits.
+
+    Resolved from the league id against the same metadata the rest of the app uses, so a
+    league added there needs nothing here. Falls back to the row's own value first, which
+    keeps the fixtures and any caller that does carry a country working unchanged.
+    """
+    country = (row.get("country") or "").strip()
+    if country:
+        return country
+    league_id = row.get("league_id") or ""
+    if not league_id:
+        return ""
+    try:
+        from leagues_meta import COMPETITION_META
+    except ImportError:                                 # pragma: no cover - standalone use
+        return ""
+    return (COMPETITION_META.get(league_id) or {}).get("country") or ""
+
+
 def plus_line(rung: dict) -> int:
     """The line as the card PRINTS it: "over 4.5" is posted, and logged, as 5+.
 
@@ -427,11 +453,12 @@ def select(rows: List[dict], max_games: int = MAX_GAMES_PER_DAY) -> List[Tuple[s
             "home": row.get("home_name") or row.get("home") or "?",
             "away": row.get("away_name") or row.get("away") or "?",
             "league": row.get("league_name") or row.get("league") or "",
-            # CARRIED FOR THE LEDGER, NOT FOR THE POST. Nothing printed uses it; the
-            # ledger cannot accept a pick without it, because settlement grades only the
-            # competitions the model syncs and checks this against MANAGED_LEAGUE_IDS.
+            # CARRIED FOR THE LEDGER AND FOR THE FLAG. The ledger cannot accept a pick
+            # without it — settlement grades only the competitions the model syncs, and
+            # the endpoint checks this against MANAGED_LEAGUE_IDS — and `country` is
+            # derived from it, see below.
             "league_id": row.get("league_id") or "",
-            "country": row.get("country") or "",
+            "country": country_of(row),
             "kickoff": ko,
             "rungs": rungs,
             # The fixture's claim on a place in the ten: its single best rung. A game with

@@ -533,3 +533,35 @@ def test_the_printed_line_and_the_logged_line_come_from_one_function():
     assert daily_card.plus_line({"line": 9.5}) == 10
     assert daily_card.plus_line({"line": 6}) == 6
     assert daily_card.plus_line({}) == 0
+
+
+class TestTheFlagComesOffTheLeagueId:
+    """Every flag on a real card was ⚽ while every test passed, because the fixtures set
+    `country` and a /api/verified row does not — the board carries league_id and
+    league_name and no country at all. These use the board's own shape."""
+
+    BOARD_ROW = {"fixture_id": "eng-pl-1557520", "home_name": "Brighton",
+                 "away_name": "Ipswich", "league_name": "Premier League",
+                 "league_id": "eng-pl", "kickoff": "2026-12-20T14:00:00+00:00",
+                 "ladder": [{"group": "away", "line": 2.5, "price": 1.64, "ev": 16.4,
+                             "prob": 71.0, "fair_odds": 1.41,
+                             "market_key": "away_over_2.5", "sides": sides()}]}
+
+    def test_a_board_row_with_no_country_still_gets_its_flag(self):
+        text = daily_card.render([dict(self.BOARD_ROW)])[0][1]
+        assert "🏴󠁧󠁢󠁥󠁮󠁧󠁿 Premier League @ 2:00pm" in text
+        assert "⚽" not in text
+
+    def test_a_cup_resolves_through_the_same_metadata(self):
+        row = dict(self.BOARD_ROW, fixture_id="uel-1636221", league_id="uel",
+                   league_name="Europa League")
+        assert "🇪🇺 Europa League" in daily_card.render([row])[0][1]
+
+    def test_the_rows_own_country_still_wins_where_it_has_one(self):
+        assert daily_card.country_of({"country": "Narnia", "league_id": "eng-pl"}) == "Narnia"
+
+    def test_an_unknown_league_falls_back_rather_than_raising(self):
+        assert daily_card.country_of({"league_id": "not-a-league"}) == ""
+        assert daily_card.country_of({}) == ""
+        row = dict(self.BOARD_ROW, league_id="not-a-league", league_name="Some Cup")
+        assert "⚽ Some Cup" in daily_card.render([row])[0][1]

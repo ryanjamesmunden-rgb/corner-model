@@ -103,18 +103,18 @@ export default function TipPage() {
 
             <form className="flex gap-3" data-testid="tip-custom"
               onSubmit={(e) => { e.preventDefault(); if (customAmount) tip(customAmount, "custom"); }}>
-              <label className="flex-1 flex items-center h-14 rounded-lg border border-border bg-card px-4
+              <label className="flex-1 min-w-0 flex items-center h-14 rounded-lg border border-border bg-card px-4
                                 focus-within:border-primary/60">
                 <span className="font-head text-xl font-bold text-muted-foreground mr-1">£</span>
                 <input value={custom} onChange={(e) => setCustom(e.target.value)}
                   inputMode="numeric" pattern="[0-9]*" placeholder="Other amount"
                   aria-label="Other amount in pounds" data-testid="tip-custom-input"
-                  className="flex-1 bg-transparent outline-none font-head text-xl font-bold
+                  className="flex-1 min-w-0 w-full bg-transparent outline-none font-head text-xl font-bold
                              placeholder:text-muted-foreground/60 placeholder:font-sans placeholder:text-base placeholder:font-normal" />
               </label>
               <button type="submit" disabled={!customAmount || !!busy} data-testid="tip-custom-go"
                 className="h-14 px-5 rounded-lg bg-primary text-black font-semibold hover:opacity-90
-                           transition-opacity disabled:opacity-40 inline-flex items-center justify-center min-w-[96px]">
+                           transition-opacity disabled:opacity-40 inline-flex items-center justify-center shrink-0 min-w-[96px]">
                 {busy === "custom" ? <Loader2 className="h-5 w-5 animate-spin" />
                   : customAmount ? `Tip £${customAmount}` : "Tip"}
               </button>

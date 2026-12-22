@@ -16,7 +16,7 @@ import { api } from "@/lib/api";
 //
 // The amounts match billing.TIP_AMOUNTS. The backend refuses anything else, so a button
 // added here without the list changing there would only ever show an error.
-const AMOUNTS = [3, 5, 10, 20];
+const AMOUNTS = [3, 5, 10, 20, 50, 100];
 
 export default function TipPage() {
   const [params] = useSearchParams();
@@ -75,7 +75,7 @@ export default function TipPage() {
               </p>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3" data-testid="tip-amounts">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3" data-testid="tip-amounts">
               {AMOUNTS.map((a) => (
                 <button key={a} type="button" onClick={() => tip(a)} disabled={!!busy}
                   data-testid={`tip-${a}`}

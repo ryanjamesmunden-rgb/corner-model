@@ -822,7 +822,7 @@ def create_checkout_session(user: dict, customer_id: str, trial_days: int = 0,
 #: Checkout cannot take a customer-chosen amount without a pre-made price in the Stripe
 #: dashboard, and the point of this page was to need nothing set up there. £3 is the
 #: floor because Stripe's fee (about 1.5% + 20p on a UK card) takes too much of £1-2.
-TIP_AMOUNTS = (3, 5, 10, 20)
+TIP_AMOUNTS = (3, 5, 10, 20, 50, 100)
 
 #: Where the tip page lives, for Stripe's return links when SITE_URL is not set.
 TIP_SITE_FALLBACK = "https://www.thecornermodel.com"

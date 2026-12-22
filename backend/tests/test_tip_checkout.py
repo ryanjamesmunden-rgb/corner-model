@@ -67,7 +67,7 @@ def test_without_site_url_it_still_returns_to_the_live_site(fake, monkeypatch):
     assert fake.calls[0]["success_url"].startswith(billing.TIP_SITE_FALLBACK)
 
 
-@pytest.mark.parametrize("amount", [0, 1, 4, 50, -5])
+@pytest.mark.parametrize("amount", [0, 1, 4, 75, 500, -5])
 def test_an_amount_off_the_list_is_refused_before_stripe_is_asked(fake, amount):
     with pytest.raises(ValueError):
         billing.create_tip_session(amount)
@@ -109,3 +109,9 @@ def test_a_guest_tips_without_an_account_on_the_payment(monkeypatch):
     out = run(server.tip_checkout(amount=5, user={"user_id": server.PUBLIC_USER_ID}))
     assert out == {"url": "https://x", "amount": 5}
     assert seen == {"amount": 5, "uid": None}
+
+
+@pytest.mark.parametrize("amount,pence", [(50, 5000), (100, 10000)])
+def test_the_larger_tips_are_charged_in_full(fake, amount, pence):
+    billing.create_tip_session(amount)
+    assert fake.calls[0]["line_items"][0]["price_data"]["unit_amount"] == pence

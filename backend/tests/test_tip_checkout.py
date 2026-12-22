@@ -67,7 +67,7 @@ def test_without_site_url_it_still_returns_to_the_live_site(fake, monkeypatch):
     assert fake.calls[0]["success_url"].startswith(billing.TIP_SITE_FALLBACK)
 
 
-@pytest.mark.parametrize("amount", [0, 1, 4, 75, 500, -5])
+@pytest.mark.parametrize("amount", [0, 1, 501, 5000, -5, True])
 def test_an_amount_off_the_list_is_refused_before_stripe_is_asked(fake, amount):
     with pytest.raises(ValueError):
         billing.create_tip_session(amount)
@@ -87,10 +87,11 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def test_the_endpoint_refuses_an_amount_off_the_list(monkeypatch):
+@pytest.mark.parametrize("amount", [1, 501])
+def test_the_endpoint_refuses_an_amount_out_of_range(monkeypatch, amount):
     monkeypatch.setattr(billing, "configured", lambda: True)
     with pytest.raises(HTTPException) as e:
-        run(server.tip_checkout(amount=7, user={"user_id": "u1"}))
+        run(server.tip_checkout(amount=amount, user={"user_id": "u1"}))
     assert e.value.status_code == 400
 
 
@@ -115,3 +116,9 @@ def test_a_guest_tips_without_an_account_on_the_payment(monkeypatch):
 def test_the_larger_tips_are_charged_in_full(fake, amount, pence):
     billing.create_tip_session(amount)
     assert fake.calls[0]["line_items"][0]["price_data"]["unit_amount"] == pence
+
+
+@pytest.mark.parametrize("amount", [2, 7, 35, 500])
+def test_a_custom_whole_pound_amount_is_charged_as_typed(fake, amount):
+    billing.create_tip_session(amount)
+    assert fake.calls[0]["line_items"][0]["price_data"]["unit_amount"] == amount * 100

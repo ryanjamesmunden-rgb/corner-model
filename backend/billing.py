@@ -818,11 +818,21 @@ def create_checkout_session(user: dict, customer_id: str, trial_days: int = 0,
     return _as_dict(session)["url"]
 
 
-#: The amounts the tip page offers, in whole pounds. A fixed list rather than a free field:
-#: Checkout cannot take a customer-chosen amount without a pre-made price in the Stripe
-#: dashboard, and the point of this page was to need nothing set up there. £3 is the
-#: floor because Stripe's fee (about 1.5% + 20p on a UK card) takes too much of £1-2.
+#: The buttons the tip page offers, in whole pounds.
 TIP_AMOUNTS = (3, 5, 10, 20, 50, 100)
+
+#: The range a CUSTOM tip may fall in, whole pounds. The amount is built into the line item
+#: with price_data, so any figure works without a price in the Stripe dashboard. £2 is the
+#: floor because Stripe's fee (about 1.5% + 20p on a UK card) takes too much of a £1 tip;
+#: £500 is a ceiling against a typo (500 meant as 5.00) rather than a limit on generosity.
+TIP_MIN = 2
+TIP_MAX = 500
+
+
+def valid_tip(amount) -> bool:
+    """A whole number of pounds inside TIP_MIN..TIP_MAX. Booleans are not amounts."""
+    return (isinstance(amount, int) and not isinstance(amount, bool)
+            and TIP_MIN <= amount <= TIP_MAX)
 
 #: Where the tip page lives, for Stripe's return links when SITE_URL is not set.
 TIP_SITE_FALLBACK = "https://www.thecornermodel.com"
@@ -840,8 +850,8 @@ def create_tip_session(amount: int, user_id: Optional[str] = None) -> str:
     `price_data` builds the line item on the spot, so no product or price has to exist
     in the dashboard first.
     """
-    if amount not in TIP_AMOUNTS:
-        raise ValueError(f"tip amount must be one of {TIP_AMOUNTS}")
+    if not valid_tip(amount):
+        raise ValueError(f"tip must be a whole number of pounds from {TIP_MIN} to {TIP_MAX}")
     site = SITE_URL or TIP_SITE_FALLBACK
     meta = {"kind": "tip", **({"user_id": user_id} if user_id else {})}
     session = _stripe().checkout.Session.create(

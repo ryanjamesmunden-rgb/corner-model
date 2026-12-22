@@ -1,0 +1,96 @@
+<!doctype html><meta charset="utf-8">
+<style>
+  /* Same ground, accent and type as relaunch.html, so the VIP card sits beside the
+     relaunch set as one family. 1080x1350: the portrait size Telegram shows largest. */
+  :root{--bg:#0B0F14;--accent:#14DBF5;--ball:#F3F5F7;--card:#11161D;--line:#1E2631;
+        --muted:#98A4B3;--green:#10B981}
+  *{box-sizing:border-box}
+  body{margin:0;background:#222;font-family:"Inter Display",Inter,system-ui,sans-serif}
+  #vip{width:1080px;height:1350px;padding:80px 88px 64px;background:var(--bg);
+       color:var(--ball);position:relative;overflow:hidden;display:flex;
+       flex-direction:column}
+  .mark{position:absolute;top:84px;right:88px}
+  .kicker{color:var(--accent);font-size:30px;font-weight:800;letter-spacing:.14em;
+          text-transform:uppercase}
+  .word{font-weight:900;letter-spacing:-.022em;line-height:.92;text-transform:uppercase;
+        font-size:100px;margin-top:22px}
+  .word .a{color:var(--accent)}
+  .sub{color:var(--muted);font-size:36px;font-weight:600;margin-top:22px;
+       letter-spacing:-.01em;line-height:1.25}
+
+  /* THE PROOF, in one band. */
+  .proof{margin-top:40px;display:flex;align-items:center;gap:30px;background:var(--card);
+         border:1px solid var(--line);border-radius:22px;padding:30px 36px}
+  .proof .big{font-size:84px;font-weight:900;letter-spacing:-.03em;color:var(--green);
+              line-height:1;white-space:nowrap}
+  .proof .txt{font-size:34px;font-weight:700;line-height:1.2}
+  .proof .txt span{display:block;color:var(--muted);font-weight:500;font-size:27px;
+                   margin-top:6px}
+
+  ul{list-style:none;margin:36px 0 44px;padding:0;display:flex;flex-direction:column;gap:12px}
+  li{font-size:32px;font-weight:600;line-height:1.3;display:flex;gap:24px;align-items:flex-start}
+  li::before{content:"";width:16px;height:16px;margin-top:15px;flex:0 0 auto;
+             background:var(--accent);border-radius:3px}
+
+  /* THE PRICES. The free week leads: it is the ask. */
+  .plans{margin-top:auto;display:grid;grid-template-columns:1.25fr 1fr 1fr;gap:18px}
+  .plan{border:1px solid var(--line);background:var(--card);border-radius:22px;
+        padding:28px 26px;display:flex;flex-direction:column;gap:6px}
+  .plan .n{font-size:24px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;
+           color:var(--muted)}
+  .plan .p{font-size:60px;font-weight:900;letter-spacing:-.03em;line-height:1.05}
+  .plan .p small{font-size:26px;font-weight:600;color:var(--muted);letter-spacing:0}
+  .plan.free{background:var(--accent);border-color:var(--accent);color:#03141A}
+  .plan.free .n{color:#03141A;opacity:.75}
+  .plan.free .p small{color:#03141A;opacity:.75}
+  .tag{font-size:22px;font-weight:700;color:var(--accent);margin-top:4px}
+  .plan.free .tag{color:#03141A}
+
+  .cta{margin-top:28px;font-size:36px;font-weight:800;text-align:center;letter-spacing:-.01em}
+  .cta span{color:var(--accent)}
+  .foot{margin-top:22px;color:var(--muted);font-size:22px;font-weight:500;text-align:center;
+        line-height:1.4}
+</style>
+
+<div id="vip">
+  <svg class="mark" width="120" height="120" viewBox="0 0 512 512" aria-hidden="true">
+    <path d="M112 170 A230 230 0 0 1 342 400 L112 400 Z" fill="#14DBF5"/>
+    <circle cx="360" cy="168" r="46" fill="#F3F5F7"/>
+  </svg>
+
+  <div class="kicker">The Corner Model · VIP</div>
+  <div class="word">Try VIP<br><span class="a">free</span> for<br>7 days</div>
+  <div class="sub">The picks the free channel doesn't get.</div>
+
+  <div class="proof">
+    <div class="big">4 / 6</div>
+    <div class="txt">months in profit<span>every result posted, wins and losses</span></div>
+  </div>
+
+  <ul>
+    <li>Daily corner picks with stakes and prices</li>
+    <li>Model price and EV on every bet</li>
+    <li>Bet builders and team corner ladders</li>
+    <li>Member access to the Value Board</li>
+  </ul>
+
+  <div class="plans">
+    <div class="plan free">
+      <div class="n">Free trial</div>
+      <div class="p">7 days</div>
+      <div class="tag">Start here</div>
+    </div>
+    <div class="plan">
+      <div class="n">Weekly</div>
+      <div class="p">£7.99<small> /wk</small></div>
+    </div>
+    <div class="plan">
+      <div class="n">Monthly</div>
+      <div class="p">£20<small> /mo</small></div>
+      <div class="tag">Best value</div>
+    </div>
+  </div>
+
+  <div class="cta">Start your free week at <span>thecornermodel.com</span></div>
+  <div class="foot">18+ · begambleaware.org · Past results don't guarantee future profit.<br>Only stake what you can afford to lose.</div>
+</div>

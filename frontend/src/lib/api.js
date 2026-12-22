@@ -143,6 +143,9 @@ export const api = {
   // refuses rather than charging when it cannot honour it — see the cap check in
   // billing_checkout. Sending it only when true keeps the old URL byte-identical for
   // every call that promised nothing.
+  // A one-off tip. Returns {url}, a Stripe-hosted page to send the browser to.
+  tipCheckout: (amount) =>
+    axios.post(`${API}/tip/checkout?amount=${encodeURIComponent(amount)}`).then((r) => r.data),
   billingCheckout: (plan, expectTrial = false) => {
     const q = new URLSearchParams();
     if (plan && plan !== "monthly") q.set("plan", plan);

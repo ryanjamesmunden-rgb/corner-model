@@ -100,8 +100,15 @@ export const teamFor = (group, homeName = "", awayName = "") => {
   return side === "home" ? homeName : side === "away" ? awayName : "";
 };
 
-/** Is this a team-corner UNDER group — "home_under" or "away_under"? */
-export const isUnder = (group) => /^(home|away)_under$/.test(String(group || ""));
+/** Is this an UNDER group — "home_under", "away_under" or "total_under"? */
+export const isUnder = (group) => /^(home|away|total)_under$/.test(String(group || ""));
+
+/** Is this a match-total group, over or under? */
+export const isTotal = (group) => /^total(_under)?$/.test(String(group || ""));
+
+/** Whose corners a post line is about: a team's, or "Match total". */
+export const subjectFor = (group, homeName = "", awayName = "") =>
+  (isTotal(group) ? "Match total" : teamFor(group, homeName, awayName));
 
 /**
  * The sides a game's post can be built from: each team's overs, then each team's unders.
@@ -111,7 +118,11 @@ export const isUnder = (group) => /^(home|away)_under$/.test(String(group || "")
  * Felgueiras" meaning two corners or fewer, the same as the posts typed by hand. They
  * compete with the overs for the one side each game gets, on the same best-edge rule.
  */
-export const POST_SIDES = ["home", "away", "home_under", "away_under"];
+//
+// MATCH TOTALS WERE ADDED THE SAME DAY, as "11+ Match total" and "under 10 Match total",
+// the wording the channel already used by hand. Each direction of the total is a side
+// of its own and competes on the same rule, so a game still posts one ladder.
+export const POST_SIDES = ["home", "away", "home_under", "away_under", "total", "total_under"];
 
 /**
  * One rung, as the post prints it.
@@ -148,10 +159,12 @@ export const angleRungs = (row = {}, { group = "home", minEv = ANGLE_MIN_EV,
                                       minPlus = null, maxPlus = null } = {}) => {
   const home = row.home_name || "";
   const away = row.away_name || "";
-  const team = teamFor(group, home, away);
-  // Unders are not capped by line: the 6+ ceiling is about the model's long over tail,
-  // and an under's price, not its number, is what says how likely it is.
+  const team = subjectFor(group, home, away);
+  // Unders and totals are not capped by line: the 6+ ceiling is about the model's long
+  // tail on ONE TEAM's overs (a match total starts at 10+), and for an under it is the
+  // price, not the number, that says how likely it is.
   const under = isUnder(group);
+  const uncapped = under || isTotal(group);
   const all = [row.best, ...(row.alternatives || []), ...(row.ladder || [])];
   const seen = new Set();
   const rows = [];
@@ -165,8 +178,8 @@ export const angleRungs = (row = {}, { group = "home", minEv = ANGLE_MIN_EV,
     const ev = evPercent(price, prob);
     if (ev === null || ev < minEv) continue;
     const plus = plusOf(m.line);
-    if (!under && minPlus !== null && (plus === null || plus < minPlus)) continue;
-    if (!under && maxPlus !== null && (plus === null || plus > maxPlus)) continue;
+    if (!uncapped && minPlus !== null && (plus === null || plus < minPlus)) continue;
+    if (!uncapped && maxPlus !== null && (plus === null || plus > maxPlus)) continue;
     seen.add(key);
     const quotes = m.quotes || [];
     rows.push({

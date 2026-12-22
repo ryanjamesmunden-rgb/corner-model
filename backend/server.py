@@ -1283,6 +1283,27 @@ async def billing_checkout(plan: Optional[str] = None,
         raise HTTPException(status_code=502, detail=billing.checkout_error_message(e))
 
 
+# ----------------------------- The tip jar -----------------------------
+# A one-off tip through the same Stripe account as the subscriptions, so the owner does not
+# have to make a Payment Link in the dashboard. Open to anyone, signed in or not: a tip asks
+# nothing of the person beyond the payment Stripe takes on its own page. The amount comes
+# from a fixed list (billing.TIP_AMOUNTS), and anything else is a 400 before Stripe is asked.
+@api_router.post("/tip/checkout")
+async def tip_checkout(amount: int, user: dict = Depends(get_current_user)):
+    if amount not in billing.TIP_AMOUNTS:
+        raise HTTPException(status_code=400, detail="Pick one of the amounts on the page")
+    if not billing.configured():
+        raise HTTPException(status_code=503, detail="Tips are not set up yet")
+    uid = user.get("user_id")
+    uid = None if uid == PUBLIC_USER_ID else uid
+    try:
+        url = await asyncio.to_thread(billing.create_tip_session, amount, uid)
+    except Exception as e:
+        logger.exception("stripe: tip checkout failed")
+        raise HTTPException(status_code=502, detail=billing.checkout_error_message(e))
+    return {"url": url, "amount": amount}
+
+
 # ----------------------------- The waiting list -----------------------------
 # WHAT THE ELEVENTH PERSON DOES. trial_cap caps the free week at ten a week, and a cap
 # with nothing behind it is just a closed door — which is the thing signup.py's own default

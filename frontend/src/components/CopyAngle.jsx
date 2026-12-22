@@ -3,7 +3,7 @@ import { Copy, Check, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { copyOrDownload } from "@/lib/exportCopy";
 import { api } from "@/lib/api";
-import { telegramAngle, POST_SIDES, teamFor, isUnder } from "@/lib/anglePost";
+import { telegramAngle, POST_SIDES, subjectFor, isUnder } from "@/lib/anglePost";
 
 // THE POST, READY TO PASTE, BESIDE THE ROW IT IS ABOUT.
 //
@@ -61,7 +61,7 @@ export default function CopyAngle({ row, site = "thecornermodel.com", className 
       sides = POST_SIDES
         .map((group) => ({
           group,
-          team: `${teamFor(group, row.home_name, row.away_name)}${isUnder(group) ? " unders" : ""}`,
+          team: `${subjectFor(group, row.home_name, row.away_name)}${isUnder(group) ? " unders" : ""}`,
           text: telegramAngle(full, { group, site }),
         }))
         .filter((s) => s.text);
@@ -94,7 +94,7 @@ export default function CopyAngle({ row, site = "thecornermodel.com", className 
         // SAID, NOT SHRUGGED AT. A button that does nothing is the bug this page has
         // already had once; "there is no angle here" is a real answer.
         toast.message("No EV+ corner angle on this game", {
-          description: "No over up to 6+ and no under on either side clears the floor.",
+          description: "No team line, under or match total clears the floor.",
         });
         return;
       }

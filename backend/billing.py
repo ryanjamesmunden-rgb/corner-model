@@ -818,6 +818,52 @@ def create_checkout_session(user: dict, customer_id: str, trial_days: int = 0,
     return _as_dict(session)["url"]
 
 
+#: The amounts the tip page offers, in whole pounds. A fixed list rather than a free field:
+#: Checkout cannot take a customer-chosen amount without a pre-made price in the Stripe
+#: dashboard, and the point of this page was to need nothing set up there. £3 is the
+#: floor because Stripe's fee (about 1.5% + 20p on a UK card) takes too much of £1-2.
+TIP_AMOUNTS = (3, 5, 10, 20)
+
+#: Where the tip page lives, for Stripe's return links when SITE_URL is not set.
+TIP_SITE_FALLBACK = "https://www.thecornermodel.com"
+
+
+def create_tip_session(amount: int, user_id: Optional[str] = None) -> str:
+    """A one-off Checkout Session for a tip. Returns the Stripe-hosted URL.
+
+    A TIP NEVER TOUCHES MEMBERSHIP. It is mode="payment" with no subscription, and it
+    carries no `client_reference_id`, so the webhook's checkout.session.completed branch
+    finds neither a user nor a subscription and changes nothing. The signed-in account,
+    if there is one, rides in metadata only, where nothing reads it but a person looking
+    at the payment in Stripe.
+
+    `price_data` builds the line item on the spot, so no product or price has to exist
+    in the dashboard first.
+    """
+    if amount not in TIP_AMOUNTS:
+        raise ValueError(f"tip amount must be one of {TIP_AMOUNTS}")
+    site = SITE_URL or TIP_SITE_FALLBACK
+    meta = {"kind": "tip", **({"user_id": user_id} if user_id else {})}
+    session = _stripe().checkout.Session.create(
+        mode="payment",
+        # The button on Stripe's page reads "Donate" rather than "Pay".
+        submit_type="donate",
+        line_items=[{
+            "price_data": {
+                "currency": "gbp",
+                "unit_amount": amount * 100,
+                "product_data": {"name": "Tip - The Corner Model"},
+            },
+            "quantity": 1,
+        }],
+        success_url=f"{site}/tip?thanks=1",
+        cancel_url=f"{site}/tip",
+        metadata=meta,
+        payment_intent_data={"description": "Tip - The Corner Model", "metadata": meta},
+    )
+    return _as_dict(session)["url"]
+
+
 def create_portal_session(customer_id: str) -> str:
     """Stripe's own billing portal: cancel, change card, download invoices.
 

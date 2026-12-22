@@ -31,6 +31,7 @@ const Ask = lazyRoute(() => import("@/pages/Ask"));
 const Join = lazyRoute(() => import("@/pages/Join"));
 const Account = lazyRoute(() => import("@/pages/Account"));
 const FaqPage = lazyRoute(() => import("@/pages/FaqPage"));
+const TipPage = lazyRoute(() => import("@/pages/TipPage"));
 const Saved = lazyRoute(() => import("@/pages/Saved"));
 const FormGraph = lazyRoute(() => import("@/pages/FormGraph"));
 const MyTeams = lazyRoute(() => import("@/pages/MyTeams"));
@@ -108,6 +109,11 @@ function AppRouter() {
           have paid yet, and app chrome above "how do I cancel" is noise. */}
       <Route path="/faq" element={
         <Suspense fallback={<RouteFallback />}><FaqPage /></Suspense>
+      } />
+      {/* Outside page() too: a tip link is posted in the Telegram channels and opened
+          by people who only want to pay and go. */}
+      <Route path="/tip" element={
+        <Suspense fallback={<RouteFallback />}><TipPage /></Suspense>
       } />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>

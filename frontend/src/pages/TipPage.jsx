@@ -14,18 +14,32 @@ import { api } from "@/lib/api";
 // Outside the app chrome, like /join and /faq: the link is posted in the channels and the
 // person opening it wants to pay and go, not a league switcher.
 //
-// The amounts match billing.TIP_AMOUNTS. The backend refuses anything else, so a button
-// added here without the list changing there would only ever show an error.
+// The buttons match billing.TIP_AMOUNTS, and a typed amount must sit in TIP_MIN..TIP_MAX,
+// whole pounds. The backend checks the same range, so these are a courtesy, not the guard.
 const AMOUNTS = [3, 5, 10, 20, 50, 100];
+const MIN = 2;
+const MAX = 500;
+
+/** A typed amount as whole pounds, or null when it is not one the backend will take. */
+export const parseTip = (raw) => {
+  const t = String(raw ?? "").trim().replace(/^£/, "");
+  if (!/^\d+$/.test(t)) return null;
+  const n = Number(t);
+  return n >= MIN && n <= MAX ? n : null;
+};
 
 export default function TipPage() {
   const [params] = useSearchParams();
   const thanks = params.get("thanks") === "1";
+  // Which control is working: an amount for a button, "custom" for the typed one, so a
+  // typed £5 does not set the £5 button spinning as well.
   const [busy, setBusy] = useState(null);
+  const [custom, setCustom] = useState("");
+  const customAmount = parseTip(custom);
 
-  const tip = async (amount) => {
+  const tip = async (amount, key = amount) => {
     if (busy) return;
-    setBusy(amount);
+    setBusy(key);
     try {
       const { url } = await api.tipCheckout(amount);
       window.location.assign(url);
@@ -86,6 +100,30 @@ export default function TipPage() {
                 </button>
               ))}
             </div>
+
+            <form className="flex gap-3" data-testid="tip-custom"
+              onSubmit={(e) => { e.preventDefault(); if (customAmount) tip(customAmount, "custom"); }}>
+              <label className="flex-1 flex items-center h-14 rounded-lg border border-border bg-card px-4
+                                focus-within:border-primary/60">
+                <span className="font-head text-xl font-bold text-muted-foreground mr-1">£</span>
+                <input value={custom} onChange={(e) => setCustom(e.target.value)}
+                  inputMode="numeric" pattern="[0-9]*" placeholder="Other amount"
+                  aria-label="Other amount in pounds" data-testid="tip-custom-input"
+                  className="flex-1 bg-transparent outline-none font-head text-xl font-bold
+                             placeholder:text-muted-foreground/60 placeholder:font-sans placeholder:text-base placeholder:font-normal" />
+              </label>
+              <button type="submit" disabled={!customAmount || !!busy} data-testid="tip-custom-go"
+                className="h-14 px-5 rounded-lg bg-primary text-black font-semibold hover:opacity-90
+                           transition-opacity disabled:opacity-40 inline-flex items-center justify-center min-w-[96px]">
+                {busy === "custom" ? <Loader2 className="h-5 w-5 animate-spin" />
+                  : customAmount ? `Tip £${customAmount}` : "Tip"}
+              </button>
+            </form>
+            {custom.trim() && !customAmount && (
+              <p className="text-xs text-amber-400 -mt-5" data-testid="tip-custom-hint">
+                Whole pounds from £{MIN} to £{MAX}.
+              </p>
+            )}
 
             <p className="text-xs text-muted-foreground">
               You'll pay on Stripe's secure page. Card details never touch this site.

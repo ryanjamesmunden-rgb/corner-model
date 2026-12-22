@@ -1286,12 +1286,14 @@ async def billing_checkout(plan: Optional[str] = None,
 # ----------------------------- The tip jar -----------------------------
 # A one-off tip through the same Stripe account as the subscriptions, so the owner does not
 # have to make a Payment Link in the dashboard. Open to anyone, signed in or not: a tip asks
-# nothing of the person beyond the payment Stripe takes on its own page. The amount comes
-# from a fixed list (billing.TIP_AMOUNTS), and anything else is a 400 before Stripe is asked.
+# nothing of the person beyond the payment Stripe takes on its own page. The amount is any
+# whole number of pounds in billing.TIP_MIN..TIP_MAX (the page's buttons, or one typed in),
+# and anything else is a 400 before Stripe is asked.
 @api_router.post("/tip/checkout")
 async def tip_checkout(amount: int, user: dict = Depends(get_current_user)):
-    if amount not in billing.TIP_AMOUNTS:
-        raise HTTPException(status_code=400, detail="Pick one of the amounts on the page")
+    if not billing.valid_tip(amount):
+        raise HTTPException(status_code=400,
+                            detail=f"Tips can be £{billing.TIP_MIN} to £{billing.TIP_MAX}, in whole pounds")
     if not billing.configured():
         raise HTTPException(status_code=503, detail="Tips are not set up yet")
     uid = user.get("user_id")

@@ -1,0 +1,65 @@
+<!doctype html><meta charset="utf-8">
+<style>
+  /* The tip-jar card for the VIP channel. Same ground, type and accent as vip.html and
+     relaunch.html. 1080x1350, the portrait size Telegram shows largest. */
+  :root{--bg:#0B0F14;--accent:#14DBF5;--ball:#F3F5F7;--card:#11161D;--line:#1E2631;
+        --muted:#98A4B3;--green:#10B981;--red:#EF4444}
+  *{box-sizing:border-box}
+  body{margin:0;background:#222;font-family:"Inter Display",Inter,system-ui,sans-serif}
+  #tip{width:1080px;height:1350px;padding:80px 88px 64px;background:var(--bg);
+       color:var(--ball);position:relative;overflow:hidden;display:flex;flex-direction:column}
+  .mark{position:absolute;top:80px;right:88px}
+  .kicker{color:var(--accent);font-size:30px;font-weight:800;letter-spacing:.14em;
+          text-transform:uppercase}
+  .word{font-weight:900;letter-spacing:-.022em;line-height:.92;text-transform:uppercase;
+        font-size:150px;margin-top:22px}
+  .word .a{color:var(--accent)}
+  .sub{color:var(--muted);font-size:36px;font-weight:600;margin-top:24px;line-height:1.25;
+       letter-spacing:-.01em}
+
+  .hero{margin-top:44px;background:var(--card);border:1px solid var(--line);border-radius:24px;
+        padding:30px 36px}
+  .hero .big{font-size:136px;font-weight:900;letter-spacing:-.035em;color:var(--green);line-height:1}
+  .hero .txt{font-size:32px;font-weight:700;margin-top:10px}
+
+  .stats{margin-top:18px;display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+  .s{background:var(--card);border:1px solid var(--line);border-radius:22px;padding:24px 26px}
+  .s .v{font-size:52px;font-weight:900;letter-spacing:-.03em;line-height:1.05}
+  .s .l{font-size:23px;font-weight:600;color:var(--muted);margin-top:6px;line-height:1.25}
+  .g{color:var(--green)}
+
+  .ask{margin-top:auto;border-radius:24px;background:var(--accent);color:#03141A;
+       padding:34px 38px}
+  .ask .t{font-size:46px;font-weight:900;letter-spacing:-.02em;line-height:1.1}
+  .ask .d{font-size:27px;font-weight:600;margin-top:10px;line-height:1.3;opacity:.8}
+  .foot{margin-top:26px;color:var(--muted);font-size:22px;font-weight:500;text-align:center}
+</style>
+
+<div id="tip">
+  <svg class="mark" width="120" height="120" viewBox="0 0 512 512" aria-hidden="true">
+    <path d="M112 170 A230 230 0 0 1 342 400 L112 400 Z" fill="#14DBF5"/>
+    <circle cx="360" cy="168" r="46" fill="#F3F5F7"/>
+  </svg>
+
+  <div class="kicker">December VIP</div>
+  <div class="word">Thank<br><span class="a">you</span></div>
+  <div class="sub">You backed the picks every day. This is what it built.</div>
+
+  <div class="hero">
+    <div class="big">+35.99u</div>
+    <div class="txt">profit in December · 213.5u staked</div>
+  </div>
+
+  <div class="stats">
+    <div class="s"><div class="v g">+16.9%</div><div class="l">ROI</div></div>
+    <div class="s"><div class="v">15 / 21</div><div class="l">winning days</div></div>
+    <div class="s"><div class="v g">+14.39u</div><div class="l">last 3 days</div></div>
+  </div>
+
+  <div class="ask">
+    <div class="t">Want to say thanks?<br>The tip jar link is below 👇</div>
+    <div class="d">VIP stays £20 a month. Tip anything, or nothing: everyone gets the same picks.</div>
+  </div>
+
+  <div class="foot">18+ · begambleaware.org · Past results don't guarantee future profit.</div>
+</div>

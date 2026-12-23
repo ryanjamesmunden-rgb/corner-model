@@ -918,7 +918,20 @@ jobs:
         #
         # Still LAST in the job, and still after the draft is delivered: a snapshot
         # failure must not cost the post.
-        if: steps.when.outputs.card != ''
+        #
+        # AND NOW THE POST CANNOT COST THE SNAPSHOT EITHER, which is the half of that
+        # sentence this step did not have. `if: steps.when.outputs.card != ''` alone is
+        # implicitly `success() && ...`, so when "Build the day's draft" exited 1 the whole
+        # job aborted and this step SKIPPED. That is what happened from 18 to 23 December:
+        # six consecutive failures, every one of them a timeout on /api/share/rows, and the
+        # visible symptom was not a missing tweet — it was the Results page going empty,
+        # because db.streak_snapshots is the only thing /api/results reads and nothing had
+        # been written to it for six days.
+        #
+        # The freeze is the record. The draft is an advert for it. The record must not be
+        # downstream of the advert, so this runs whatever the draft did; `!cancelled()`
+        # rather than `always()` so a cancelled run still stops cleanly.
+        if: ${{ !cancelled() && steps.when.outputs.card != '' }}
         run: |
           # The scan has to reach the far end of the card: Monday needs Thursday (4 days),
           # Wednesday needs the Monday after (6). The backend applies the card's own window
@@ -971,7 +984,13 @@ jobs:
         # A SEND FAILURE IS A WARNING, NOT AN ERROR. The freeze above is the part that must
         # not be lost; if Telegram refuses the message the claim is still recorded and the
         # text is in this log.
-        if: steps.when.outputs.card != '' && env.TG_TOKEN != ''
+        # TIED TO THE FREEZE, NOT TO THE DRAFT. This read `steps.when.outputs.card != ''`
+        # alone, which carries an implicit `success()` — so a failure in the draft step far
+        # above skipped it, exactly as it skipped the freeze. The dependency the comment
+        # above describes is on snap.json existing, so that is what it now tests: the freeze
+        # ran and the backend answered. No snap.json, no claim, nothing sent.
+        if: ${{ !cancelled() && steps.when.outputs.card != '' && env.TG_TOKEN != ''
+                && hashFiles('snap.json') != '' }}
         run: |
           # --card, because the snapshot DOCUMENT does not carry one — only its entries do.
           # Passing it here means the heading is right even on a freeze whose rows somehow

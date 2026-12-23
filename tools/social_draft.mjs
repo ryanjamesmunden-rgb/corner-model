@@ -89,17 +89,25 @@ const TOKEN = process.env.TOOLS_TOKEN;
 const MAX_DATA_AGE_HOURS = 14;   // a little over the 12h sync cadence
 const MIN_ROWS = 3;              // fewer than this is a quiet day, not a post
 
-// TWO ATTEMPTS, AND A LONGER ONE SECOND.
+// THREE ATTEMPTS, EACH WITH A LONGER ROPE.
 //
 // This had a single 60-second try, and when the backend crept past it the daily post
 // simply stopped — two days running, with "timed out after 60s" as the only evidence and
 // no way to tell a slow instance from a dead one. One attempt is a coin toss on a
 // free-tier host whose own docstring says these boards walk every team in the database.
 //
+// THE SECOND ATTEMPT STOPPED BEING ENOUGH. 120s was added for exactly the failure above
+// and held for a while; from 18 to 23 December this job then failed on SIX CONSECUTIVE
+// DAYS, every one of them the same two lines — 60s, then 120s, both on /api/share/rows
+// with boards=streaks,fixtures. The streaks board on 0.1 of a CPU now takes longer than
+// the rope it was given, so the rope goes out to 240s.
+//
 // The retry is NOT the fix for a slow endpoint: it buys the post while the cause is
-// measured (see `timings_ms`, printed below). A second attempt also costs nothing on the
-// common path, because it only happens after a failure.
-const FETCH_MS = [60000, 120000];
+// measured (see `timings_ms`, printed below). A third attempt costs nothing on the common
+// path, because it only happens after two failures. THE ACTUAL FIX IS THE HOST — 0.5 CPU
+// instead of 0.1 — and until that happens every number here is a guess at how slow a
+// contended instance gets.
+const FETCH_MS = [60000, 120000, 240000];
 
 const get = async (path, label) => {
   for (let i = 0; i < FETCH_MS.length; i++) {

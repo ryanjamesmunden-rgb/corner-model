@@ -13,11 +13,20 @@
 // seeing the biggest number on the other boards sitting here with its record beside it.
 // A card that quietly dropped them would be making the same judgement in private that
 // the EV ranking makes in public.
+//
+// MEMBERS ONLY, AS OF 26 DECEMBER, and it was open to anonymous readers before that. The
+// owner's instruction is what changed, not the design — this is the board the +EV channel
+// is drawn from, and the channel is now part of what people pay for. Worth knowing if you
+// are considering opening it again: it was deliberately public for five days because it
+// is the one page that shows a sceptic the EV numbers are real before they pay. The gate
+// is MembersOnly rather than the fifteen-minute VisitGate because this is paid product
+// and a paywall that only hides what the browser already downloaded is not a paywall.
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ShieldCheck, ArrowRight } from "lucide-react";
 import { api } from "@/lib/api";
 import { rowLinkProps } from "@/lib/openFixture";
+import MembersOnly from "@/components/MembersOnly";
 
 const DAYS = [
   { v: 1, l: "Today" }, { v: 2, l: "2 days" }, { v: 3, l: "3 days" },
@@ -142,6 +151,13 @@ export default function Verified() {
   const rows = (data?.rows || []).filter((r) => showFails || r.passes !== false);
 
   return (
+    <MembersOnly
+      title="The EV board is part of the membership"
+      blurb="Every priced positive-EV rung in the next few days, each one ranked by how far
+             both sides' own venue records beat the rate the price needs — and the failures
+             shown with their reason, so you can see which of the big EV numbers elsewhere
+             are built on four games out of nineteen."
+    >
     <div className="space-y-3 sm:space-y-6" data-testid="verified-page">
       <div>
         <div className="hidden sm:flex items-center gap-2 text-primary mb-1">
@@ -212,5 +228,6 @@ export default function Verified() {
         </p>
       </section>
     </div>
+    </MembersOnly>
   );
 }

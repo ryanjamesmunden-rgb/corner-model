@@ -9386,7 +9386,7 @@ VERIFIED_CAP = 60
 @api_router.get("/verified")
 async def verified_card(within_days: int = 3, min_ev: float = 5.0,
                         include_fails: bool = True,
-                        user: dict = Depends(get_current_user)):
+                        user: dict = Depends(require_member)):
     """Every priced +EV rung ahead, checked against both sides' own venue records.
 
     WHY THIS IS A SEPARATE BOARD. Every other screen here ranks by EV, and EV is the
@@ -9404,6 +9404,22 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
     is seeing the biggest number on the other boards sitting here with a reason beside it;
     a card that silently hid them would be making the same judgement in private that the
     EV ranking makes in public.
+
+    MEMBERS ONLY SINCE 26 DECEMBER. It took `get_current_user` and never looked at it, so
+    it answered anyone; the owner's instruction is that the +EV channel is part of what
+    people pay for, and the board the channel is drawn from has to match. `require_member`
+    answers 401 to a visitor who is not signed in and 402 to one who is but has not paid,
+    which is the split MembersOnly on the page reads to decide whether to ask for an
+    account or for money.
+
+    THE ROWS NEVER REACH A NON-MEMBER, which is the difference between this and the
+    fifteen-minute gate on the free tools. That one hides what the browser has already
+    downloaded; this refuses before anything is built.
+
+    /banker still calls this function directly and still answers everybody. That is not a
+    hole: FastAPI dependencies do not run on a direct call, and the shop window returns
+    ONE pair with its records, not the board. If it ever returns the rows themselves it
+    needs this gate too.
     """
     within = max(1, min(within_days, 7))
     odds_docs = await db.odds.find({}, {"_id": 0}).sort("updated_at", -1).to_list(ODDS_SCAN)

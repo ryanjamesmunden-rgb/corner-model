@@ -7,6 +7,8 @@ import { Toaster } from "sonner";
 import Layout from "@/components/Layout";
 import { AuthProvider } from "@/context/AuthContext";
 import { PrefsProvider } from "@/context/PrefsContext";
+import { VisitClockProvider } from "@/context/VisitClockContext";
+import VisitGate from "@/components/VisitGate";
 import { Analytics } from "@vercel/analytics/react";
 
 // Each route is its own chunk: landing on the Scanner shouldn't download and parse
@@ -58,6 +60,33 @@ const page = (Component) => (
   </Layout>
 );
 
+// A FREE TOOL, BEHIND THE FIFTEEN-MINUTE LOOK.
+//
+// WHICH ROUTES ARE GATED IS DECIDED HERE AND NOWHERE ELSE, next to the routes themselves,
+// so the clock cannot drift out of step with the pages it is rationing. VisitGate
+// registers with the clock while it is mounted; the clock has no route list of its own.
+//
+// WHAT IS DELIBERATELY NOT IN THIS LIST, and the reason is traffic rather than
+// generosity: /, /fixture/:id, /team/:id, /league/:id and /evidence stay open to
+// everybody, for ever. They are what Google indexes and what every link posted in
+// Telegram points at. Gating them would wall off the search traffic that feeds the funnel
+// and break the tip links for any member who had not signed in on that device — the
+// visitor reading one fixture page is the top of the funnel, not somebody to charge.
+//
+// WHAT IS NOT HERE EITHER, for the opposite reason: Scanner, Bets and the EV board are
+// paid, and paid means the SERVER refuses them with a 402 and sends no rows. This gate is
+// cosmetic — the data has already arrived in the browser — so it is never the thing
+// standing between a non-member and the paid product.
+const gated = (Component, title, blurb) => (
+  <Layout>
+    <Suspense fallback={<RouteFallback />}>
+      <VisitGate title={title} blurb={blurb}>
+        <Component />
+      </VisitGate>
+    </Suspense>
+  </Layout>
+);
+
 function AppRouter() {
   return (
     // OUTERMOST CATCH. Anything that throws below this shows a panel instead of
@@ -69,12 +98,20 @@ function AppRouter() {
           question, and not the one somebody arriving has. The index comes first now and
           Value Finder keeps its own page. */}
       <Route path="/" element={page(Browse)} />
-      <Route path="/dashboard" element={page(Dashboard)} />
+      <Route path="/dashboard" element={gated(Dashboard,
+        "Your dashboard needs an account",
+        "Starred games, tracked teams and the day's board in one place — all of it tied to an account, which is why this is where the free look ends.")} />
       <Route path="/scanner" element={page(Scanner)} />
-      <Route path="/quick-scan" element={page(QuickScan)} />
-      <Route path="/combined" element={page(Combined)} />
+      <Route path="/quick-scan" element={gated(QuickScan,
+        "Quick Scan is for members and signed-in readers",
+        "Every fixture in the window scored on one line at a time, so you can see in a glance which games are worth opening.")} />
+      <Route path="/combined" element={gated(Combined,
+        "The combined board is for members and signed-in readers",
+        "Form, streak and model agreement in one table — the board the 5u picks come off.")} />
       <Route path="/verified" element={page(Verified)} />
-      <Route path="/streaks" element={page(Streaks)} />
+      <Route path="/streaks" element={gated(Streaks,
+        "The streak finder is for members and signed-in readers",
+        "Every team in the database on a live run at a corner line, filterable by length and market, with the model's price beside each one.")} />
       <Route path="/saved" element={page(Saved)} />
       <Route path="/form" element={page(FormGraph)} />
       <Route path="/my-teams" element={page(MyTeams)} />
@@ -83,7 +120,9 @@ function AppRouter() {
           other half of the same question: given a day, what is on and what is
           the bet. Separate routes because they are different time scales and
           one page doing both fights for the same screen. */}
-      <Route path="/week-card" element={page(WeekCardPage)} />
+      <Route path="/week-card" element={gated(WeekCardPage,
+        "Today's card is for members and signed-in readers",
+        "The day's fixtures in kick-off order with both sides priced — the list the EV channel is built from.")} />
       {/* Played games keep their prices. The boards drop a fixture at kick-off;
           this is where it goes instead. */}
       <Route path="/review" element={page(ReviewPage)} />
@@ -134,10 +173,16 @@ function App() {
             every navigation. PrefsContext reads storage synchronously for the same
             reason. */}
         <PrefsProvider>
-          <BrowserRouter>
-            <AppRouter />
-            <Toaster theme="dark" position="top-right" richColors />
-          </BrowserRouter>
+          {/* INSIDE AuthProvider, because signing in is what stops the clock, and OUTSIDE
+              the router, because the budget is spent across a visit rather than per page
+              — a reader moving between Streaks and Quick Scan is on one visit, and a
+              clock remounted by the router would restart on every navigation. */}
+          <VisitClockProvider>
+            <BrowserRouter>
+              <AppRouter />
+              <Toaster theme="dark" position="top-right" richColors />
+            </BrowserRouter>
+          </VisitClockProvider>
         </PrefsProvider>
       </AuthProvider>
       <Analytics />

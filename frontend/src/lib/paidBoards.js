@@ -24,9 +24,15 @@
 /**
  * Server-enforced member gates, by Value Finder tab id.
  *
- * `value` alone: /value-board is the one route carrying `require_member`, and unlike the
- * others it has no preview — its first few rows ARE the best bets on it, so a taste would
- * be the product.
+ * `value` alone: among the Value Finder's TABS, /value-board is the only route carrying
+ * `require_member`, and unlike the others it has no preview — its first few rows ARE the
+ * best bets on it, so a taste would be the product.
+ *
+ * NOT THE ONLY GATED ROUTE IN THE APP, which this said until 26 December and was the
+ * drift the file's own notes warn about. /verified carries `require_member` too as of
+ * that date. It is absent here because it is not a tab — it is its own route, and it
+ * draws its wall from MembersOnly on the page rather than from a padlock on a tab strip.
+ * Anything added to the Value Finder's tabs still belongs in the map above.
  */
 export const PAID_BOARDS = Object.freeze({ value: true });
 

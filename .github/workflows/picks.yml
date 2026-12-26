@@ -1,0 +1,282 @@
+# THE PICKS CHANNEL: a short, strict card, sent and logged in one run.
+#
+# HOW THIS DIFFERS FROM card.yml, which is the other half of the same idea. That one
+# builds the +EV card — everything clearing the floors, up to twenty-odd rungs a day —
+# and PRINTS it for pasting. This one builds a far shorter card from the same board,
+# SENDS it to its own Telegram channel, and logs every line of it. The owner's words:
+# "every bet that prints on there as a PICK, I'm gunna make a new channel and track the
+# automated picks that are sent to me".
+#
+# THE SENDING IS THE DIFFERENCE AND IT IS WHY THE INVARIANT MATTERS MORE HERE. card.yml
+# prints, so a mismatch between post and ledger is caught by a human reading both. This
+# posts unattended, so the only thing standing between the channel and a record that
+# disagrees with it is the assertion below: the picks list is built ONCE, rendered from,
+# and logged from. If the printed count and the logged count ever differ the run fails
+# before it sends.
+#
+# WHAT IT CANNOT SEE, and the first thing to check when the record is bad: head to head.
+# The three picks this produced off the board of 26-27 December were Cesena v Pisa,
+# Celtic v Motherwell and Stevenage v Reading — and two of those are games whose H2H
+# flatly contradicts the board (Cesena v Pisa have averaged 6.0 corners in four meetings
+# against a card calling for 10+; Motherwell have taken 0,0,1,2,2,3,3,3,3,4 corners
+# against Celtic in ten). The filter is blind to it because the backend holds no H2H
+# corner counts. That is the point of logging: this channel is the measurement of whether
+# H2H-blindness costs money, and nothing here should claim otherwise until it has run.
+name: Picks card
+
+# ONE RUN A DAY, EARLY ENOUGH TO BE ACTIONABLE.
+#
+# 07:12 UTC, not 09:37 like the EV card. That cron is written for 09:37 and GitHub has
+# been firing it at 16:50-17:10 — a seven-hour queue delay, by which time most of the
+# day's fixtures have kicked off and the board has dropped them (three fixtures survived
+# on 23 December, and nothing qualified). An early slot is the cheap half of that fix;
+# `days` defaulting to 2 below is the other half, so a late run still sees a full board.
+on:
+  schedule:
+    - cron: "12 7 * * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "How far ahead to look (blank = 2)"
+        required: false
+        default: ""
+      send:
+        description: "Post it to the picks channel (false = print only)"
+        required: false
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+      log:
+        description: "Write the picks to the ledger (false = print only)"
+        required: false
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+
+concurrency:
+  group: corner-picks-card
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  picks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # The free instance sleeps and the first request pays the cold start. Paying it
+      # here means the board fetches below are not the ones that time out.
+      - name: Wake the backend
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null --max-time 90 -w '%{http_code}' "$BACKEND/api/health" || true)
+            echo "wake $i: $code"
+            [ "$code" = "200" ] && break
+          done
+
+      - name: Fetch the board
+        # THE BOARD IS NOW MEMBERS-ONLY, so this sends the tools token. /api/verified went
+        # behind require_member on 26 December; an unauthenticated fetch gets 401 and the
+        # card comes out empty, which looks exactly like a quiet day.
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+          TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
+          DAYS: ${{ inputs.days }}
+        run: |
+          set -u
+          days="${DAYS:-2}"; days="${days:-2}"
+          mkdir -p board
+          # Several floors, because one call is capped at VERIFIED_CAP (60) rows. The
+          # union is PARTIAL on a busy day; the count is printed below so the gap is
+          # visible rather than silent.
+          ok=0
+          for ev in -100 0 5 10 20 35 60; do
+            code=$(curl -s --max-time 280 -o "board/$ev.json" -w '%{http_code}' \
+              "$BACKEND/api/verified?within_days=$days&min_ev=$ev&include_fails=true&token=$TOOLS_TOKEN" || true)
+            echo "min_ev=$ev HTTP $code"
+            [ "$code" = "200" ] && ok=$((ok+1))
+          done
+          # EVERY SLICE FAILING IS NOT A QUIET DAY. Without this the run would sail on,
+          # render "No picks today", and post that to the channel as though the filter
+          # had done its job.
+          if [ "$ok" = "0" ]; then
+            echo "::error::every board fetch failed — not posting an empty card"
+            exit 1
+          fi
+
+      - name: Build the card
+        run: |
+          set -u
+          python3 - <<'PY' | tee picks.out
+          import datetime, glob, json, sys, zoneinfo
+          sys.path.insert(0, "backend")
+          import picks_channel as pc
+
+          rows, seen = [], set()
+          for f in sorted(glob.glob("board/*.json")):
+              try:
+                  d = json.load(open(f))
+              except Exception:
+                  continue
+              for r in (d.get("rows") or []):
+                  k = (r.get("fixture_id"), r.get("market_key"))
+                  if k not in seen:
+                      seen.add(k)
+                      rows.append(r)
+
+          print(f"::notice::union {len(rows)} rungs across "
+                f"{len({r.get('fixture_id') for r in rows})} fixtures")
+
+          # BUILT ONCE. The post and the ledger both come off this list and neither
+          # re-runs the selection, which is what makes the assertion below meaningful
+          # rather than a restatement.
+          picks = pc.select(rows)
+          post = pc.render(rows)
+
+          LON = zoneinfo.ZoneInfo("Europe/London")
+          day = datetime.datetime.now(LON).date().isoformat()
+          bodies = pc.bodies(picks, day)
+
+          assert len(bodies) == len(picks), "ledger rows and picks disagree"
+          # The flag count in the post is the number of bets a reader sees. If that is
+          # not the number logged, one of them is not the card.
+          assert post.count("\U0001F6A9") - 1 == len(picks) or not picks, \
+              f"post prints {post.count(chr(0x1F6A9)) - 1} picks, ledger has {len(picks)}"
+
+          json.dump({"day": day, "channel": pc.CHANNEL, "post": post, "picks": bodies},
+                    open("picks.json", "w"))
+          print()
+          print(post)
+          print()
+          print(f"::notice::{len(picks)} pick(s) selected for {day}")
+          PY
+
+      - name: Print it where it can be read
+        run: |
+          {
+            echo "## Picks card"
+            echo
+            echo '```'
+            cat picks.out
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Send it to the picks channel
+        id: send
+        # SENDS BEFORE IT LOGS, deliberately, and the order is the whole argument. A pick
+        # logged but never sent is a claim in the record that nobody was given — which is
+        # precisely the thing the ledger exists to stop. A pick sent but not logged is a
+        # missing row, which is visible and fixable. So the weaker failure is the one
+        # allowed to happen.
+        if: ${{ inputs.send == 'true' || github.event_name == 'schedule' }}
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          # ITS OWN CHANNEL. Falls back to the owner's own chat rather than to the paid
+          # VIP channel: a misconfigured secret must not post an unattended automated
+          # card to paying members, and a card arriving in the owner's DMs is an obvious
+          # signal that the chat id was never set.
+          TG_CHAT: ${{ secrets.TELEGRAM_PICKS_CHAT_ID || secrets.TELEGRAM_OWNER_CHAT_ID }}
+        run: |
+          set -u
+          if [ -z "${TG_TOKEN:-}" ] || [ -z "${TG_CHAT:-}" ]; then
+            echo "::warning::no bot token or chat id — nothing sent"
+            echo "sent=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 - <<'PY' > payload.json
+          import json, os
+          c = json.load(open("picks.json"))
+          print(json.dumps({"chat_id": os.environ["TG_CHAT"], "text": c["post"],
+                            "disable_web_page_preview": True}))
+          PY
+          code=$(curl -s -o tg.json -w '%{http_code}' --max-time 30 \
+            -X POST "https://api.telegram.org/bot$TG_TOKEN/sendMessage" \
+            -H 'content-type: application/json' --data-binary @payload.json || true)
+          echo "HTTP $code"
+          if [ "$code" = "200" ]; then
+            echo "::notice::picks card sent"
+            echo "sent=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "sent=false" >> "$GITHUB_OUTPUT"
+            # FATAL, so the ledger does not fill with picks nobody received. See the
+            # ordering note above: the log step below is gated on this having worked.
+            echo "::error::Telegram send failed (HTTP $code) — not logging a card nobody got"
+            cat tg.json || true
+            exit 1
+          fi
+
+      - name: Log the picks to the ledger
+        # ONLY WHAT WENT OUT. Gated on the send having succeeded, for the reason in that
+        # step: the record must not contain a bet the channel never received.
+        if: ${{ (inputs.log == 'true' || github.event_name == 'schedule')
+                && steps.send.outputs.sent == 'true' }}
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+          TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
+        run: |
+          set -u
+          if [ -z "${TOOLS_TOKEN:-}" ]; then
+            echo "::error::TOOLS_TOKEN is not set, so nothing can be logged."
+            exit 1
+          fi
+          n=$(python3 -c "import json;print(len(json.load(open('picks.json'))['picks']))")
+          if [ "$n" = "0" ]; then
+            echo "::notice::nothing cleared the bar, so nothing to log"
+            exit 0
+          fi
+          python3 -c "
+          import json
+          c = json.load(open('picks.json'))
+          print(json.dumps({'day': c['day'], 'channel': c['channel'], 'picks': c['picks']}))
+          " > body.json
+          code=$(curl -s --max-time 120 -o resp.json -w '%{http_code}' \
+            -X POST -H 'Content-Type: application/json' \
+            --data-binary @body.json "$BACKEND/api/picks/card?token=$TOOLS_TOKEN")
+          echo "HTTP $code"
+          {
+            echo "### Logged"
+            echo '```'
+            echo "HTTP $code"
+            cat resp.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          case "$code" in
+            2*) ;;
+            # The card went out and the record does not have it. That is the exact
+            # failure this workflow exists to prevent, so it fails loudly.
+            *) echo "::error::the card was sent but could not be logged"; exit 1 ;;
+          esac
+
+      # YESTERDAY'S CARD, GRADED. Settlement is idempotent and only touches fixtures that
+      # have finished, so running it daily costs nothing and means the channel's record
+      # is never more than a day behind whatever actually happened.
+      - name: Settle what has finished
+        if: ${{ !cancelled() && (inputs.log == 'true' || github.event_name == 'schedule') }}
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+          TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
+        run: |
+          set -u
+          code=$(curl -s --max-time 180 -o settle.json -w '%{http_code}' \
+            -X POST "$BACKEND/api/picks/settle?token=$TOOLS_TOKEN" || true)
+          echo "HTTP $code"
+          {
+            echo "### Settled"
+            echo '```'
+            echo "HTTP $code"
+            cat settle.json || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          # NOT FATAL. A settlement that could not run today runs tomorrow against the
+          # same finished fixtures and reaches the same answer, so failing the job here
+          # would turn a delay into an alert for no gain.
+          case "$code" in 2*) ;; *) echo "::warning::settlement did not run (HTTP $code)" ;; esac

@@ -5301,20 +5301,28 @@ _ASSISTANT_BOARD_TTL = 600.0
 async def _assistant_checked_board(within_days: int, min_ev: float) -> List[dict]:
     """The verified board, cached for ten minutes.
 
-    WHY THIS IS NOT JUST `await verified_card(...)`. That call checks every priced rung
+    WHY THIS IS NOT JUST A STRAIGHT CALL TO THE BUILDER. That call checks every priced rung
     across the window, and the widest form of it — seven days with no EV floor, which is
     what showing a fixture's REFUSED lines needs — is among the slowest things this app
     does. Called straight from a tool, it is a bot that appears to hang. The sync rebuilds
     the underlying prices on its own clock, so ten minutes of staleness costs a reader
     nothing they would notice and saves a rebuild per question.
+
+    THE BUILDER, NOT THE GATED ROUTE, and this is where that distinction was nearly paid
+    for. This used to call `verified_card` with a made-up `{"user_id": "assistant"}`,
+    which was harmless while the route ignored its user and became a 402 the moment the
+    membership gate went on — the bot would have stopped answering any question about
+    the board, for everyone, with no error anybody would connect to a paywall. Who may
+    talk to the assistant is decided at the assistant's own endpoint; this helper only
+    builds.
     """
     key = (int(within_days), round(float(min_ev), 1))
     now = datetime.now(timezone.utc).timestamp()
     hit = _assistant_board.get(key)
     if hit and now - hit[0] < _ASSISTANT_BOARD_TTL:
         return hit[1]
-    card = await verified_card(within_days=within_days, min_ev=min_ev,
-                               include_fails=True, user={"user_id": "assistant"})
+    card = await _verified_board(within_days=within_days, min_ev=min_ev,
+                                 include_fails=True)
     rows = card.get("rows") or []
     _assistant_board[key] = (now, rows)
     # Two keys is all any question needs; more than that is a leak, not a cache.
@@ -9383,11 +9391,16 @@ def _game_state_for(best: Optional[dict], home: dict, away: dict, league: dict,
 VERIFIED_CAP = 60
 
 
-@api_router.get("/verified")
-async def verified_card(within_days: int = 3, min_ev: float = 5.0,
-                        include_fails: bool = True,
-                        user: dict = Depends(require_member)):
+async def _verified_board(within_days: int = 3, min_ev: float = 5.0,
+                          include_fails: bool = True):
     """Every priced +EV rung ahead, checked against both sides' own venue records.
+
+    NO GATE AND NO `user`, WHICH IS THE POINT OF IT BEING SEPARATE. This builds the
+    board; `verified_card` below decides who may see it. They were one function and the
+    membership gate went inside it, which instantly broke /banker — a deliberately public
+    endpoint that calls this directly and would have started answering 401 to every
+    signed-out visitor. A gate living inside a function two other callers reach past is
+    a gate that protects whoever happens to come through the front door.
 
     WHY THIS IS A SEPARATE BOARD. Every other screen here ranks by EV, and EV is the
     model's opinion of the price — so when the model is wrong the EV is wrong the same
@@ -9405,21 +9418,6 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
     a card that silently hid them would be making the same judgement in private that the
     EV ranking makes in public.
 
-    MEMBERS ONLY SINCE 26 DECEMBER. It took `get_current_user` and never looked at it, so
-    it answered anyone; the owner's instruction is that the +EV channel is part of what
-    people pay for, and the board the channel is drawn from has to match. `require_member`
-    answers 401 to a visitor who is not signed in and 402 to one who is but has not paid,
-    which is the split MembersOnly on the page reads to decide whether to ask for an
-    account or for money.
-
-    THE ROWS NEVER REACH A NON-MEMBER, which is the difference between this and the
-    fifteen-minute gate on the free tools. That one hides what the browser has already
-    downloaded; this refuses before anything is built.
-
-    /banker still calls this function directly and still answers everybody. That is not a
-    hole: FastAPI dependencies do not run on a direct call, and the shop window returns
-    ONE pair with its records, not the board. If it ever returns the rows themselves it
-    needs this gate too.
     """
     within = max(1, min(within_days, 7))
     odds_docs = await db.odds.find({}, {"_id": 0}).sort("updated_at", -1).to_list(ODDS_SCAN)
@@ -9533,6 +9531,48 @@ async def verified_card(within_days: int = 3, min_ev: float = 5.0,
             "fixtures": len(live), "within_days": within, "min_ev": min_ev}
 
 
+@api_router.get("/verified")
+async def verified_card(within_days: int = 3, min_ev: float = 5.0,
+                        include_fails: bool = True,
+                        token: Optional[str] = None,
+                        user: dict = Depends(get_current_user)):
+    """The EV board, for members.
+
+    MEMBERS ONLY SINCE 26 DECEMBER. `_verified_board` took `get_current_user` and never
+    looked at it, so it answered anyone; the owner's instruction is that the +EV channel
+    is part of what people pay for, and the board the channel is drawn from has to match.
+    401 to a visitor who is not signed in and 402 to one who is but has not paid, which
+    is the split MembersOnly on the page reads to decide whether to ask for an account or
+    for money.
+
+    THE ROWS NEVER REACH A NON-MEMBER, which is the difference between this and the
+    fifteen-minute gate on the free tools. That one hides what the browser has already
+    downloaded; this refuses before the board is built.
+
+    THE TOOLS TOKEN STILL READS IT, and that is not a loophole — it is the thing the
+    first version of this gate broke. The gate went on as `Depends(require_member)`,
+    which has no way to accept a token, and that silently 401'd the EV card and picks
+    card workflows: both fetch this board from CI holding no session, and both would have
+    gone on producing empty cards that look exactly like a quiet day. Same escape
+    /api/results carries, for the same reason.
+
+    IT IS A WRAPPER RATHER THAN A GATE INSIDE THE BUILDER, and that is the second thing
+    the first version got wrong. /banker calls the board directly and is deliberately
+    public; with the check inside, it started refusing every signed-out visitor. Keeping
+    the gate at the route makes the set of callers that bypass it visible — right now
+    exactly one, with a test pinning that it still returns a pair and not the rows.
+    """
+    if not _has_tools_token(token):
+        if user.get("user_id") == PUBLIC_USER_ID:
+            raise HTTPException(status_code=401, detail="Sign in to view this")
+        if not user.get("member"):
+            raise HTTPException(
+                status_code=402,
+                detail="Members only — enter your code from the channel")
+    return await _verified_board(within_days=within_days, min_ev=min_ev,
+                                 include_fails=include_fails)
+
+
 @api_router.get("/banker")
 async def banker_of_the_day(within_days: int = 1, min_ev: float = 5.0,
                             min_odds: float = banker.MIN_ODDS,
@@ -9555,8 +9595,11 @@ async def banker_of_the_day(within_days: int = 1, min_ev: float = 5.0,
     Returns `{"banker": null}` on a day no two qualifying legs sit in the band, which is a
     real answer. A bet of the day that always exists is a tip sheet with a schedule.
     """
-    card = await verified_card(within_days=max(1, min(within_days, 3)), min_ev=min_ev,
-                               include_fails=False, user=user)
+    # THE UNGATED BUILDER, NOT THE ROUTE. Calling verified_card here would apply the
+    # membership gate to a window that is public on purpose, and every signed-out reader
+    # would get a 401 from an endpoint whose own docstring says it is the shop window.
+    card = await _verified_board(within_days=max(1, min(within_days, 3)), min_ev=min_ev,
+                                 include_fails=False)
     pick = banker.build(card.get("rows") or [], min_odds=min_odds, max_odds=max_odds)
     return {
         "banker": pick,

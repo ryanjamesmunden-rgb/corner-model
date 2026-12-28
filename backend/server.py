@@ -1561,6 +1561,56 @@ async def billing_portal(user: dict = Depends(require_user)):
         raise HTTPException(status_code=502, detail=f"Stripe could not open the portal: {e}")
 
 
+async def _own_subscription(user: dict) -> dict:
+    """This member's subscription as Stripe has it now, or a 404 that says why not."""
+    sub_id = user.get("stripe_subscription_id")
+    if user.get("member_source") != billing.MEMBER_SOURCE_STRIPE or not sub_id:
+        # A comp or legacy member may still be paying through the old payment link, so
+        # sending them to checkout could bill them twice. A person sorts these out.
+        raise HTTPException(status_code=404, detail=(
+            "This account's membership isn't a Stripe subscription, so it can't be switched "
+            "here. Message us and we'll sort it."))
+    try:
+        return await asyncio.to_thread(billing.fetch_subscription, sub_id)
+    except Exception:
+        logger.exception("stripe: could not read subscription for %s", user["user_id"])
+        raise HTTPException(status_code=502, detail="Stripe isn't answering. Try again in a minute.")
+
+
+@api_router.post("/billing/upgrade")
+async def billing_upgrade(user: dict = Depends(require_user)):
+    """A link to Stripe's own page for confirming a move to premium.
+
+    NOTHING IS CHARGED HERE. See billing.create_upgrade_session.
+    """
+    sub = await _own_subscription(user)
+    if billing.is_active(sub.get("status")) and billing.tier_of(sub) == billing.TIER_PREMIUM:
+        # They already pay for it and our copy is behind. Catch up rather than sell it twice.
+        await billing.apply_subscription(db, sub, user_id=user["user_id"])
+        return {"url": None, "already": True}
+    try:
+        return {"url": await asyncio.to_thread(billing.create_upgrade_session, sub)}
+    except billing.UpgradeRefused as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except Exception:
+        logger.exception("stripe: upgrade failed for %s", user["user_id"])
+        raise HTTPException(status_code=502, detail=(
+            "Stripe couldn't open the upgrade page. You haven't been charged. Try again, or "
+            "message us."))
+
+
+@api_router.post("/billing/refresh")
+async def billing_refresh(user: dict = Depends(require_user)):
+    """Read this member's subscription from Stripe now, rather than wait for the webhook.
+
+    For the moment after an upgrade, when somebody has paid and is looking at the page.
+    """
+    sub = await _own_subscription(user)
+    await billing.apply_subscription(db, sub, user_id=user["user_id"])
+    fresh = await db.users.find_one({"user_id": user["user_id"]}, {"_id": 0})
+    return {"user": _public_user(fresh or user)}
+
+
 class CancelBody(BaseModel):
     # False resumes a subscription that was set to end. One endpoint rather than two
     # because they are the same write, and splitting them invites the two halves to

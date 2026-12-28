@@ -13,29 +13,27 @@
 # none clearing the floor. A card headed TODAY'S BETS with no bets on it would be worse
 # than silence.
 #
-# TWO CRONS AND NO CLOCK GATE. daily_slip.yml's header is a post-mortem of gating on the
-# hour: GitHub gives a scheduled run no reliable way to know which of a workflow's crons
-# fired, so an hour check ate three of its first five runs and the workflow went green
-# having done nothing. There is no gate here because there is nothing to gate — both runs
-# do the identical thing, and what differs is the DATA. The morning run finds every row
-# pending; the evening run finds the same rows settled. The heading follows from that
-# rather than from the time of day (see `heading` below), which is the one way to make a
-# card say "results" that cannot be wrong about which run it is on.
+# ONE MORNING RUN: YESTERDAY'S RESULTS, THEN TODAY'S BETS. There used to be a second run at
+# 22:30 for results, and it never posted a full day's. GitHub started it after midnight, so
+# "today" had already become the next day and it drew that day's bets instead; and at 22:30
+# the evening's corner counts are not in the database until the next sync anyway. In the
+# morning they are. Both jobs' timing lives in tools/daily_gate.py.
 #
 # THE FETCH IS WHAT FREEZES THE DAY. /api/share/bets writes the day's picks into the
-# ledger as it answers, so a bet cannot be published without being recorded — and the
-# evening run redraws whatever the morning froze, losers included. A preview run passes
+# ledger as it answers, so a bet cannot be published without being recorded — and the next
+# morning redraws whatever was frozen, losers included. A preview run passes
 # --preview, which reads without writing.
 name: Today's bets
 
 on:
   schedule:
-    # 09:00 UTC — after the 07:00 slate and before the first European kick-offs, so the
-    # morning card lands when the prices on it can still be taken.
-    - cron: "0 9 * * *"
-    # 22:30 UTC — after the European card has finished. Late South American games are
-    # still pending at this hour and the card says so rather than waiting for them.
-    - cron: "30 22 * * *"
+    # THROUGH THE NIGHT, ON PURPOSE. GitHub starts these three to seven hours late and
+    # drops some entirely. Each run holds until 07:45 UTC if it is early and exits if the
+    # post has already gone, so several crons still make one post.
+    #
+    # 07:45 is after the 07:00 sync has brought in last night's corner counts, and before
+    # the first kick-offs, so the prices on the card can still be taken.
+    - cron: "37 22,23,0-7 * * *"
   workflow_dispatch:
     inputs:
       day:
@@ -68,7 +66,8 @@ on:
         type: boolean
 
 concurrency:
-  group: corner-daily-bets
+  # Split by trigger, so a held run never blocks one started by hand.
+  group: corner-daily-bets-${{ github.event_name }}
 
 permissions:
   contents: read
@@ -76,36 +75,66 @@ permissions:
 jobs:
   bets:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 330   # most of it is the hold
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
 
-      # Render sleeps the free instance. A cold start can take most of a minute, and the
-      # first call failing outright is normal rather than a fault.
-      - name: Wake the backend
+      # GITHUB STARTS SCHEDULED RUNS HOURS LATE, so the cron only gets a runner and this
+      # decides the time. See tools/daily_gate.py.
+      - name: Hold until it is time
+        id: gate
+        run: >-
+          python3 tools/daily_gate.py hold --target 07:45 --until 15:00
+          ${{ github.event_name == 'workflow_dispatch' && '--manual' || '' }}
+
+      - name: Have yesterday's results already gone today
+        id: results_mark
+        if: steps.gate.outputs.go == 'true' && github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: .sent
+          key: results-sent-${{ steps.gate.outputs.day }}
+          lookup-only: true
+
+      - name: Have today's bets already gone today
+        id: bets_mark
+        if: steps.gate.outputs.go == 'true' && github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: .sent
+          key: bets-sent-${{ steps.gate.outputs.day }}
+          lookup-only: true
+
+      # Never ask for a board in the middle of a sync: that is what the 502s were.
+      - name: Wait for any sync to finish
+        if: steps.gate.outputs.go == 'true' && (steps.bets_mark.outputs.cache-hit != 'true' || steps.results_mark.outputs.cache-hit != 'true')
         env:
           BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
-        run: |
-          for i in 1 2 3 4 5 6; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$BACKEND/api/" || true)
-            echo "attempt $i: HTTP $code"
-            [ "$code" = "200" ] && break
-            sleep 15
-          done
+        run: python3 tools/daily_gate.py quiet --backend "$BACKEND"
 
       - name: Freeze and build today's bets
         id: build
+        if: >-
+          steps.gate.outputs.go == 'true' && (steps.bets_mark.outputs.cache-hit != 'true' || steps.results_mark.outputs.cache-hit != 'true')
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
           SITE_URL: ${{ vars.SITE_URL || 'https://thecornermodel.com' }}
           TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
+          RESULTS_SENT: ${{ steps.results_mark.outputs.cache-hit }}
+          BETS_SENT: ${{ steps.bets_mark.outputs.cache-hit }}
         run: |
           set -- --rows "${{ inputs.rows || '6' }}" --min-ev "${{ inputs.min_ev || '0' }}" \
                  --days "${{ inputs.days || '3' }}"
           [ -n "${{ inputs.day }}" ] && set -- "$@" --day "${{ inputs.day }}"
+          # Each half goes once. A morning whose bets were not priced yet must be able to
+          # come back for them without posting the results a second time.
+          if [ -z "${{ inputs.day }}" ] && [ "$RESULTS_SENT" != "true" ]; then
+            set -- "$@" --results-day "${{ steps.gate.outputs.yesterday }}"
+          fi
+          [ "$BETS_SENT" = "true" ] && set -- "$@" --results-only
           # A dispatch that is not sending must not write to the ledger either. A frozen
           # pick is a published bet as far as the record is concerned, and a rehearsal
           # that quietly created six of them would put bets on the record that nobody
@@ -142,7 +171,7 @@ jobs:
 
       - name: Draw the card
         id: card
-        if: steps.build.outputs.empty != 'true'
+        if: steps.build.outcome == 'success' && steps.build.outputs.empty != 'true'
         # DECORATION, so every failure here is a warning. The post carries every bet, its
         # price and its result on its own; a job that dies rendering a picture would cost
         # the day's record for the sake of a graphic.
@@ -163,8 +192,9 @@ jobs:
           done
 
       - name: Send it
+        id: send
         if: >-
-          steps.build.outputs.empty != 'true' && env.TG_TOKEN != ''
+          steps.build.outcome == 'success' && steps.build.outputs.empty != 'true' && env.TG_TOKEN != ''
           && (github.event_name != 'workflow_dispatch' || inputs.send)
         env:
           TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -222,4 +252,21 @@ jobs:
               echo "sendMessage HTTP $code"
               [ "$code" = "200" ] || { echo "::error::could not post card $i"; head -c 300 tg2.json; exit 1; }
             fi
+            # Marked card by card, so a failure on the second does not repeat the first.
+            date -u > .sent
+            echo "$(python3 -c "import json,sys;print(json.load(open('bets.json'))['cards'][int(sys.argv[1])-1]['kind'])" "$i")=true" >> "$GITHUB_OUTPUT"
           done
+
+      - name: Remember the results went
+        if: always() && steps.send.outputs.results == 'true' && !inputs.day
+        uses: actions/cache/save@v4
+        with:
+          path: .sent
+          key: results-sent-${{ steps.gate.outputs.day }}
+
+      - name: Remember the bets went
+        if: always() && steps.send.outputs.bets == 'true' && !inputs.day
+        uses: actions/cache/save@v4
+        with:
+          path: .sent
+          key: bets-sent-${{ steps.gate.outputs.day }}

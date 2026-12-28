@@ -16,6 +16,11 @@
 # behind each row is the answer to "says who". That is also the only route back to the site
 # from a Telegram channel, so the caption carries the links whether or not the card renders.
 #
+# IT STAYS CLEAR OF THE SYNC. Both used to sit on the same 07:00 cron, and the slate failed
+# on every day the sync had real work to do: the backend is one small instance, and a board
+# request landing mid-sync timed out or got a 502. It now goes at 07:30 UTC, waits for any
+# sync still running, and a failure is retried by the next of the night's crons.
+#
 # WHERE IT GOES. TELEGRAM_SLIP_CHAT_ID if it is set, otherwise TELEGRAM_CHAT_ID. That seam
 # is deliberate: a second channel — one for the slate and the context, separate from the
 # stream of everything else — becomes a repo secret rather than a code change, and until
@@ -24,10 +29,10 @@ name: Morning slate
 
 on:
   schedule:
-    # 07:00 UTC — 08:00 London in summer, 07:00 in winter. Taken whenever it lands, for the
-    # reasons in the header. GitHub delays scheduled runs routinely, so "morning" here means
-    # the first hour it can, not a promise about the minute.
-    - cron: "0 7 * * *"
+    # THROUGH THE NIGHT, ON PURPOSE. GitHub starts these three to seven hours late and
+    # drops some entirely. Each run holds until 07:30 UTC if it is early and exits if the
+    # post has already gone, so several crons still make one post.
+    - cron: "17 22,23,0-7 * * *"
   workflow_dispatch:
     inputs:
       rows:
@@ -55,7 +60,8 @@ on:
         type: boolean
 
 concurrency:
-  group: corner-morning-slate
+  # Split by trigger, so a held run never blocks one started by hand.
+  group: corner-morning-slate-${{ github.event_name }}
   cancel-in-progress: false
 
 permissions:
@@ -64,28 +70,41 @@ permissions:
 jobs:
   slate:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 330   # most of it is the hold
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
 
-      # Render sleeps the free instance. A cold start can take most of a minute, and the
-      # first call failing outright is normal rather than a fault.
-      - name: Wake the backend
+      # GITHUB STARTS SCHEDULED RUNS HOURS LATE, so the cron only gets a runner and this
+      # decides the time. See tools/daily_gate.py.
+      - name: Hold until it is time
+        id: gate
+        run: >-
+          python3 tools/daily_gate.py hold --target 07:30 --until 15:00
+          ${{ github.event_name == 'workflow_dispatch' && '--manual' || '' }}
+
+      - name: Has slate already gone today
+        id: slate_mark
+        if: steps.gate.outputs.go == 'true' && github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: .sent
+          key: slate-sent-${{ steps.gate.outputs.day }}
+          lookup-only: true
+
+      # Never ask for a board in the middle of a sync: that is what the 502s were.
+      - name: Wait for any sync to finish
+        if: steps.gate.outputs.go == 'true' && steps.slate_mark.outputs.cache-hit != 'true'
         env:
           BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
-        run: |
-          for i in 1 2 3 4 5 6; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$BACKEND/api/" || true)
-            echo "attempt $i: HTTP $code"
-            [ "$code" = "200" ] && break
-            sleep 15
-          done
+        run: python3 tools/daily_gate.py quiet --backend "$BACKEND"
 
       - name: Build today's slate
         id: build
+        if: >-
+          steps.gate.outputs.go == 'true' && steps.slate_mark.outputs.cache-hit != 'true'
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
           SITE_URL: ${{ vars.SITE_URL || 'https://thecornermodel.com' }}
@@ -97,7 +116,14 @@ jobs:
           # a post and a timeout.
           set -- --board chase --days 2 --rows "${{ inputs.rows || '10' }}"
           [ -n "${{ inputs.day }}" ] && set -- "$@" --tag "${{ inputs.day }}"
-          node tools/social_draft.mjs "$@" --out slate.md --json-out slate.json
+          # THREE GOES, SPACED OUT. The tool's own retry is immediate, which is no help when
+          # the instance has just restarted and needs a minute or two to come back.
+          for i in 1 2 3; do
+            node tools/social_draft.mjs "$@" --out slate.md --json-out slate.json && break
+            [ "$i" = 3 ] && exit 1
+            echo "::warning::slate attempt $i failed — trying again in 2 minutes"
+            sleep 120
+          done
           # An empty file is how social_draft says "quiet day" — fewer than two angles kick
           # off today. Not a failure, and not something to post a thin card about.
           if [ ! -s slate.md ]; then
@@ -127,7 +153,7 @@ jobs:
 
       - name: Draw the card
         id: card
-        if: steps.build.outputs.empty != 'true'
+        if: steps.build.outcome == 'success' && steps.build.outputs.empty != 'true'
         # DECORATION, so every failure here is a warning. The caption carries the games and
         # the links on its own; a job that dies rendering a picture costs the morning for
         # the sake of a graphic.
@@ -145,8 +171,9 @@ jobs:
           fi
 
       - name: Send it
+        id: send
         if: >-
-          steps.build.outputs.empty != 'true' && env.TG_TOKEN != ''
+          steps.build.outcome == 'success' && steps.build.outputs.empty != 'true' && env.TG_TOKEN != ''
           && (github.event_name != 'workflow_dispatch' || inputs.send)
         env:
           TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -202,5 +229,19 @@ jobs:
               -X POST "https://api.telegram.org/bot$TG_TOKEN/sendMessage" \
               -H 'content-type: application/json' --data-binary @text.json || true)
             echo "sendMessage HTTP $code"
-            [ "$code" = "200" ] || { echo "::warning::could not send the slate (HTTP $code)"; head -c 300 tg2.json || true; }
+            # RED, NOT A WARNING. Unsent has to leave the marker unwritten so the next run
+            # tries again, and a green tick over a post nobody got is how this hid before.
+            [ "$code" = "200" ] || { echo "::error::could not send the slate (HTTP $code)"; head -c 300 tg2.json || true; exit 1; }
           fi
+          date -u > .sent
+          echo "sent=true" >> "$GITHUB_OUTPUT"
+
+      # Written only once it has really gone, so a failed run leaves the next one free to
+      # try again and a successful one cannot be repeated. A run for another day (`day` set
+      # by hand) must not use up today's.
+      - name: Remember the slate went
+        if: steps.send.outputs.sent == 'true' && !inputs.day
+        uses: actions/cache/save@v4
+        with:
+          path: .sent
+          key: slate-sent-${{ steps.gate.outputs.day }}

@@ -8,7 +8,7 @@ import { supportPhrase } from "@/lib/support";
 import { trialOffer, offerStillStands } from "@/lib/trialOffer";
 import { closedNotice } from "@/lib/signupWindow";
 import { trialAvailable, scarcityNote, capNotice } from "@/lib/trialCap";
-import { priceLabel, periodLabel, planNote } from "@/lib/planPrice";
+import { priceLabel, periodLabel, planNote, hasTrial, perPeriod, planTitle } from "@/lib/planPrice";
 import {
   summarise, totalLabel, periodNote, signedUnits, unitsTone,
 } from "@/lib/resultsSummary";
@@ -142,7 +142,7 @@ export default function Join() {
   // handles both.
   const capFull = !trialAvailable(capState);
   const offerFor = (p) => trialOffer({
-    trialDays: p === "weekly" || capFull ? 0 : trialDays,
+    trialDays: !hasTrial(p) || capFull ? 0 : trialDays,
     user, member, stripeReady,
   });
   // The monthly offer IS the trial offer: it is the only plan that carries one. Kept under
@@ -532,7 +532,7 @@ export default function Join() {
                 // label came from a constant and its plan came from a toggle somewhere
                 // else. Both now come from the card it sits in.
                 const cta = po.eligible ? po.cta
-                  : `Subscribe — ${amount}/${weekly ? "week" : "month"}`;
+                  : `Subscribe — ${perPeriod(sp, p)}`;
                 const pressed = intent === p;
                 return (
                   <div key={p} data-testid={`join-plan-${p}`}
@@ -540,7 +540,7 @@ export default function Join() {
                       pressed ? "border-primary bg-primary/5" : "border-border bg-secondary/30"}`}>
                     <div className="flex flex-wrap items-baseline gap-x-2">
                       <span className="font-head font-semibold text-sm text-muted-foreground uppercase tracking-wide">
-                        {weekly ? "Weekly" : "Monthly"}
+                        {planTitle(p)}
                       </span>
                       <span className="ml-auto font-head font-bold text-2xl">
                         {amount}
@@ -556,13 +556,18 @@ export default function Join() {
                         <>
                           <span className="text-primary font-semibold">{po.headline}</span>
                           <span className="text-muted-foreground">
-                            , then {PRICE}/month · cancel any time
+                            , then {perPeriod(sp, p)} · cancel any time
                           </span>
                         </>
                       ) : (
                         <span className="text-muted-foreground">{planNote(sp, p)}</span>
                       )}
                     </p>
+                    {p.startsWith("premium") && (
+                      <p className="mt-1 text-sm" data-testid={`join-includes-${p}`}>
+                        Everything in the standard membership, plus the combined board.
+                      </p>
+                    )}
                     {/* SAID HERE RATHER THAN LEFT TO STRIPE'S CHECKOUT. A trial that
                         mentions the card only once someone is already on the payment page
                         is how a service collects chargebacks and a reputation — the person
@@ -617,7 +622,7 @@ export default function Join() {
               </p>
               <p className="mt-1 text-sm text-muted-foreground">
                 Tap the button below to create your account, then you'll go straight to
-                payment for the {intent === "weekly" ? "weekly" : "monthly"} plan. It's
+                payment for the {planTitle(intent)} plan. It's
                 how you'll manage or cancel afterwards.
               </p>
               {/* NOT `justify-center`: a centred icon reads as a logo. Stretched, the

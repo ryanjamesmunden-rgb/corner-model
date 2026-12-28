@@ -2,7 +2,10 @@ import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { Layers, Zap, Flame, Target, AlertTriangle } from "lucide-react";
 import { api } from "@/lib/api";
-import PreviewWall from "@/components/PreviewWall";
+import MembersOnly from "@/components/MembersOnly";
+import PremiumOnly from "@/components/PremiumOnly";
+import { useAuth } from "@/context/AuthContext";
+import { boardErrorText } from "@/lib/boardError";
 import { withFlag } from "@/lib/countryFlag";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
@@ -29,15 +32,25 @@ export default function Combined() {
   const [filter, setFilter] = useState("value");
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [preview, setPreview] = useState(null);
+  const [failed, setFailed] = useState(null);
+  const { user, ready, member } = useAuth();
+  const userId = user?.user_id;
 
+  // THE SERVER DECIDES WHO SEES THIS and the page only reports the answer, so a change to
+  // who qualifies needs no change here. Asked again when the account or membership does.
   useEffect(() => {
+    if (!ready) return undefined;
+    let alive = true;
     setLoading(true);
     api.combined({ value_only: filter === "value" })
-      .then((d) => { setRows(Array.isArray(d) ? d : []); setPreview(d?.preview ? { total: d.total } : null); })
-      .catch(() => { setRows([]); setPreview(null); })
-      .finally(() => setLoading(false));
-  }, [filter]);
+      .then((d) => { if (alive) { setRows(Array.isArray(d) ? d : []); setFailed(null); } })
+      .catch((e) => { if (alive) { setRows([]); setFailed(e); } })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
+  }, [filter, ready, userId, member]);
+
+  const status = failed?.response?.status;
+  const refused = !loading && (status === 401 || status === 402);
 
   return (
     <div className="space-y-3 sm:space-y-6" data-testid="combined-page">
@@ -62,7 +75,16 @@ export default function Combined() {
         </Tabs>
       </div>
 
-      {loading ? (
+      {refused ? (
+        member ? <PremiumOnly /> : (
+          <MembersOnly title="The combined board is a paid board"
+            blurb="The shortlist: only teams that two or more of our boards agree on for the same game, with the price at 5+ and 6+ corners." />
+        )
+      ) : failed && !loading ? (
+        <div className="bg-card border border-border rounded-lg py-16 text-center text-muted-foreground text-sm" data-testid="combined-failed">
+          {boardErrorText(failed)}
+        </div>
+      ) : loading ? (
         <div className="space-y-2">
           {Array.from({ length: 6 }).map((_, i) => <div key={i} className="h-24 bg-card border border-border rounded-lg animate-pulse" />)}
         </div>
@@ -78,8 +100,6 @@ export default function Combined() {
           ))}
         </div>
       )}
-
-      {preview && <PreviewWall total={preview.total} shown={rows.length} noun="angles" className="rounded-lg border border-border" />}
     </div>
   );
 }

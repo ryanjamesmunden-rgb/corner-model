@@ -38,7 +38,7 @@ export const TOOLS = [
   { to: "/", label: "Fixtures", icon: "Globe",
     note: "Every game on the board, by day" },
   { to: "/combined", label: "Combined", icon: "Layers",
-    note: "Where all three boards agree" },
+    note: "Where our boards agree · paid" },
   { to: "/verified", label: "Verified", icon: "ShieldCheck",
     note: "The model's edge against what both sides actually did" },
   { to: "/dashboard", label: "Leagues", icon: "LayoutDashboard",

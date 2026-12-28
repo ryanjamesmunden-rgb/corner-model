@@ -105,9 +105,8 @@ function AppRouter() {
       <Route path="/quick-scan" element={gated(QuickScan,
         "Quick Scan is for members and signed-in readers",
         "Every fixture in the window scored on one line at a time, so you can see in a glance which games are worth opening.")} />
-      <Route path="/combined" element={gated(Combined,
-        "The combined board is for members and signed-in readers",
-        "Form, streak and model agreement in one table — the board the 5u picks come off.")} />
+      {/* PAID, so not `gated`: the server refuses it and the page shows the wall. */}
+      <Route path="/combined" element={page(Combined)} />
       <Route path="/verified" element={page(Verified)} />
       <Route path="/streaks" element={gated(Streaks,
         "The streak finder is for members and signed-in readers",

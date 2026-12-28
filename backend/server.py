@@ -1044,18 +1044,36 @@ async def require_member(request: Request) -> dict:
     return user
 
 
-async def require_premium(request: Request) -> dict:
-    """For screens on the premium band.
+#: Accounts let into the premium screens without a premium subscription: the owner, and
+#: anyone the owner chooses. Comma-separated sign-in emails, set on Render. It exists
+#: because the tier is otherwise written only by a Stripe event, so without it the person
+#: running the site would have to buy their own product to look at it.
+PREMIUM_COMP_EMAILS = os.environ.get("PREMIUM_COMP_EMAILS", "")
 
-    NOTHING USES THIS YET, AND THAT IS DELIBERATE. The bands and the tier are built; what
-    premium actually unlocks has not been decided, and gating a screen is the one step
-    that takes something away from people who already pay for it. Wiring this to an
-    endpoint is a one-line change per endpoint when that decision is made.
+
+def _premium_comp(user: dict) -> bool:
+    email = (user.get("email") or "").strip().lower()
+    return bool(email) and email in {e.strip().lower() for e in PREMIUM_COMP_EMAILS.split(",")}
+
+
+async def require_premium(request: Request) -> dict:
+    """For screens on the premium band. The combined board is the first.
+
+    UNTIL PREMIUM IS ON SALE THIS IS A MEMBERS' GATE. With no premium price configured
+    nobody can hold the tier, so enforcing it would lock out every paying member and offer
+    them nothing to buy. Setting STRIPE_PRICE_ID_PREMIUM (or its annual twin) on Render is
+    what puts the plan on the join page, and the same setting is what makes this strict, so
+    the board can never be locked to something that is not for sale.
 
     STANDARD IS THE DEFAULT, so an account whose tier is missing reads as standard rather
     than as premium — see billing.TIER_STANDARD for why that direction and not the other.
     """
+    user = await get_current_user(request)
+    if user.get("user_id") != PUBLIC_USER_ID and _premium_comp(user):
+        return user
     user = await require_member(request)
+    if not billing.available_plans(billing.TIER_PREMIUM):
+        return user
     if (user.get("tier") or billing.TIER_STANDARD) != billing.TIER_PREMIUM:
         raise HTTPException(status_code=402,
                             detail="This is on the premium membership")
@@ -12006,9 +12024,13 @@ async def combined_board(within_days: int = 7, min_samples: int = combined.DEFAU
                          min_opp_games: int = combined.DEFAULT_MIN_OPP_GAMES,
                          min_boards: int = 2, value_only: bool = False,
                          response: Response = None,
-                         user: dict = Depends(get_current_user)):
+                         user: dict = Depends(require_premium)):
     """Teams on two or more of Quick Scan, Streaks and Perfect Games for the same fixture,
-    each priced at 5+ and 6+ team corners against the stored bookmaker price."""
+    each priced at 5+ and 6+ team corners against the stored bookmaker price.
+
+    PREMIUM, and refused here rather than blurred on the page: 401 signed out, 402 without
+    the membership, and no rows in either answer. The three boards it is built from stay
+    public — what is sold is the shortlist, not the evidence for it."""
     if (_cache_ok() and within_days == 7 and min_samples == combined.DEFAULT_MIN_SAMPLES
             and min_opp_games == combined.DEFAULT_MIN_OPP_GAMES and min_boards == 2):
         rows = await _screen("combined")

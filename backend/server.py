@@ -12770,6 +12770,89 @@ async def combined_history(start: str, end: Optional[str] = None, token: Optiona
             "results": graded, **_tally(graded)}
 
 
+BOARD_HISTORY_COLUMNS = (
+    "board", "kickoff", "league_name", "name", "opponent", "is_home", "subject",
+    "direction", "line", "prob", "fair_odds", "book_odds", "ev", "boards", "value",
+    "result", "profit", "fixture_id", "team_id", "frozen_tag",
+)
+
+
+@api_router.get("/tools/board-history")
+async def board_history(board: str = "all", start: Optional[str] = None,
+                        end: Optional[str] = None, format: str = "json",
+                        weeks: int = 26, token: Optional[str] = None,
+                        user: dict = Depends(get_current_user)):
+    """Every frozen claim from one board, or all of them, graded game by game.
+
+    /results/boards answers "how is each board doing" with one tally per board, and only
+    the combined board had a game-by-game history. This is the row-level version for
+    every board in RESULT_BOARDS, built from the same snapshots and the same settlement,
+    so its totals agree with the Results page.
+
+    ONE CLAIM PER FIXTURE PER BOARD, newest freeze kept, as everywhere else. A fixture on
+    three boards appears three times, once under each board's name: they are separate
+    claims, and summing the boards counts it three times, as the blurbs warn.
+
+    `profit` is 1u at the frozen price and is empty where no price was frozen. A win with
+    no stored price has no return, and showing it as zero would understate the record.
+
+    `format=csv` gives a file to open in a spreadsheet. Token-gated like the rest of /tools.
+    """
+    _check_tools_token(token)
+    keys = {k: (label, coll) for k, label, coll, _ in RESULT_BOARDS}
+    wanted = list(keys) if board == "all" else [board]
+    bad = [b for b in wanted if b not in keys]
+    if bad:
+        raise HTTPException(status_code=400,
+                            detail=f"unknown board {bad[0]!r}; use one of {sorted(keys)} or all")
+    weeks = max(1, min(weeks, 400))
+
+    per_board = []
+    for key in wanted:
+        snaps = await db[keys[key][1]].find({}, {"_id": 0}).sort("tag", -1).to_list(weeks * 7)
+        claims = []
+        for tag, e in one_claim_per_fixture(snaps):
+            day = (e.get("kickoff") or "")[:10]
+            if start and day < start:
+                continue
+            if end and day > end:
+                continue
+            claims.append({**e, "frozen_tag": tag})
+        per_board.append((key, claims))
+    teams = await _teams_for([e for _, es in per_board for e in es])
+
+    rows, summary = [], {}
+    for key, claims in per_board:
+        graded = _grade_entries(claims, teams) if claims else []
+        for g in graded:
+            price = g.get("book_odds") or g.get("price")
+            profit = None
+            if g.get("result") == LOSS:
+                profit = -1.0
+            elif g.get("result") == WIN and isinstance(price, (int, float)):
+                profit = round(price - 1, 2)
+            rows.append({**g, "board": key, "book_odds": price, "profit": profit})
+        summary[key] = {"label": keys[key][0], **_tally(graded)}
+    rows.sort(key=lambda r: (r.get("kickoff") or "", r["board"], r.get("name") or ""))
+
+    if format == "csv":
+        import csv
+        import io
+        from fastapi.responses import PlainTextResponse
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(BOARD_HISTORY_COLUMNS)
+        for r in rows:
+            w.writerow(["|".join(r.get(c) or []) if c == "boards" else
+                        ("" if r.get(c) is None else r.get(c))
+                        for c in BOARD_HISTORY_COLUMNS])
+        return PlainTextResponse(
+            buf.getvalue(), media_type="text/csv",
+            headers={"Content-Disposition":
+                     f'attachment; filename="board-history-{board}.csv"'})
+    return {"board": board, "start": start, "end": end, "summary": summary, "results": rows}
+
+
 @api_router.get("/streaks/snapshot/{tag}/results")
 async def snapshot_results(tag: str, token: Optional[str] = None,
                            user: dict = Depends(get_current_user)):

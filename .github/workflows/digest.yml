@@ -39,11 +39,12 @@ name: Daily digest
 
 on:
   schedule:
-    # 08:00 UTC — after the backend's own 07:00 refresh, so the runs in it are today's.
-    # ONE cron and no gate on the hour it lands: daily_slip.yml's header is a post-mortem
-    # of gating on the clock, where an hour check ate three of this repo's first five
-    # scheduled runs and the workflow went green having done nothing.
-    - cron: "0 8 * * *"
+    # THROUGH THE NIGHT, ON PURPOSE. GitHub starts these three to seven hours late and
+    # drops some entirely. Each run holds until 08:05 UTC if it is early and exits if
+    # today's has already gone, so several crons still make one. See tools/daily_gate.py.
+    #
+    # 08:05 is after the backend's own 07:00 refresh, so the runs in it are today's.
+    - cron: "27 0-7 * * *"
   workflow_dispatch:
     inputs:
       days:
@@ -67,7 +68,8 @@ on:
         type: boolean
 
 concurrency:
-  group: corner-digest
+  # Split by trigger, so a held run never blocks one started by hand.
+  group: corner-digest-${{ github.event_name }}
   cancel-in-progress: false
 
 permissions:
@@ -76,7 +78,7 @@ permissions:
 jobs:
   digest:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 330   # most of it is the hold
     steps:
       - uses: actions/checkout@v4
 
@@ -87,20 +89,33 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Wake the backend
-        # Render sleeps the free instance, and the first request after a quiet night is
-        # the one that times out. Same reason sync.yml and social_draft.yml do this.
-        run: |
-          for i in 1 2 3 4 5 6; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$BACKEND/api/" || true)
-            echo "attempt $i: HTTP $code"
-            [ "$code" = "200" ] && break
-            sleep 15
-          done
+      # GITHUB STARTS SCHEDULED RUNS HOURS LATE, so the cron only gets a runner and this
+      # decides the time. See tools/daily_gate.py.
+      - name: Hold until it is time
+        id: gate
+        run: >-
+          python3 tools/daily_gate.py hold --target 08:05 --until 15:00
+          ${{ github.event_name == 'workflow_dispatch' && '--manual' || '' }}
+
+      - name: Has it already gone today
+        id: mark
+        if: steps.gate.outputs.go == 'true' && github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: .sent
+          key: digest-sent-${{ steps.gate.outputs.day }}
+          lookup-only: true
+
+      # Never ask for a board in the middle of a sync: that is what the 502s were.
+      - name: Wait for any sync to finish
+        if: steps.gate.outputs.go == 'true' && steps.mark.outputs.cache-hit != 'true'
         env:
           BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+        run: python3 tools/daily_gate.py quiet --backend "$BACKEND"
 
       - name: Build it
+        id: build
+        if: steps.gate.outputs.go == 'true' && steps.mark.outputs.cache-hit != 'true'
         run: |
           set -- --days "${{ inputs.days || '2' }}" --out digest.md --json-out digest.json
           if [ -n "${{ inputs.min_run }}" ]; then
@@ -113,6 +128,7 @@ jobs:
           TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
 
       - name: Show it in the run summary
+        if: steps.build.outcome == 'success'
         # ALWAYS, INCLUDING WHEN IT SENDS. The summary is the only record of what went out
         # on a given day that does not involve scrolling a chat, and it costs nothing.
         run: |
@@ -125,9 +141,10 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Send it
+        id: send
         # A SCHEDULED RUN SENDS; A MANUAL ONE ASKS. See the `send` input.
         if: >-
-          env.TG_TOKEN != '' && env.TG_CHAT != ''
+          steps.build.outcome == 'success' && env.TG_TOKEN != '' && env.TG_CHAT != ''
           && (github.event_name == 'schedule' || inputs.send)
         run: |
           python3 - <<'PY' > payload.json
@@ -144,6 +161,8 @@ jobs:
             -H 'content-type: application/json' --data-binary @payload.json || true)
           if [ "$code" = "200" ]; then
             echo "::notice::digest sent"
+            date -u > .sent
+            echo "sent=true" >> "$GITHUB_OUTPUT"
           else
             # FAILS THE RUN, unlike the menu send it replaces. That one was a second
             # opinion next to a post that mattered more, so it warned and carried on.
@@ -161,10 +180,19 @@ jobs:
           TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT: ${{ secrets.TELEGRAM_OWNER_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
 
+      # Written only once it has really gone, so a failed run leaves the next one free to
+      # try again and a successful one cannot be repeated.
+      - name: Remember it went
+        if: steps.send.outputs.sent == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .sent
+          key: digest-sent-${{ steps.gate.outputs.day }}
+
       - name: Keep it as an artifact
         # So a preview run has something to read other than the summary, and so a day's
         # message can be looked at after the chat has moved on.
-        if: always()
+        if: always() && steps.build.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: digest-${{ github.run_id }}

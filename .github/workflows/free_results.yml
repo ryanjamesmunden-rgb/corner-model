@@ -1,14 +1,18 @@
 # The free channel's results: yesterday's bets, settled from the synced corner counts,
 # posted with the day's P/L at the stakes they went out with and the running total.
 #
-# 10:00 UTC, after the backend's 07:00 refresh has pulled in last night's corners. A game
+# 08:00 UTC, after the backend's 07:00 refresh has pulled in last night's corners. A game
 # that still has not synced is listed as "still to settle" rather than left out. A day
 # with no free bets posts nothing.
 name: Free channel results
 
 on:
   schedule:
-    - cron: "0 10 * * *"
+    # THROUGH THE NIGHT, ON PURPOSE. GitHub starts these three to seven hours late and
+    # drops some entirely. Each run holds until 08:00 UTC if it is early and exits if
+    # today's has already gone, so several crons still make one. See tools/daily_gate.py.
+    #
+    - cron: "7 0-7 * * *"
   workflow_dispatch:
     inputs:
       day:
@@ -22,11 +26,48 @@ on:
         default: false
         type: boolean
 
+concurrency:
+  # Split by trigger, so a held run never blocks one started by hand.
+  group: corner-free-results-${{ github.event_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 jobs:
   results:
     runs-on: ubuntu-latest
+    timeout-minutes: 330   # most of it is the hold
     steps:
+      - uses: actions/checkout@v4
+
+      # GITHUB STARTS SCHEDULED RUNS HOURS LATE, so the cron only gets a runner and this
+      # decides the time. See tools/daily_gate.py.
+      - name: Hold until it is time
+        id: gate
+        run: >-
+          python3 tools/daily_gate.py hold --target 08:00 --until 15:00
+          ${{ github.event_name == 'workflow_dispatch' && '--manual' || '' }}
+
+      - name: Has it already gone today
+        id: mark
+        if: steps.gate.outputs.go == 'true' && github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: .sent
+          key: free-results-sent-${{ steps.gate.outputs.day }}
+          lookup-only: true
+
+      # Never ask for a board in the middle of a sync: that is what the 502s were.
+      - name: Wait for any sync to finish
+        if: steps.gate.outputs.go == 'true' && steps.mark.outputs.cache-hit != 'true'
+        env:
+          BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
+        run: python3 tools/daily_gate.py quiet --backend "$BACKEND"
+
       - name: Settle and post
+        id: send
+        if: steps.gate.outputs.go == 'true' && steps.mark.outputs.cache-hit != 'true'
         env:
           BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
           TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
@@ -53,3 +94,25 @@ jobs:
               print("```\n" + d["text"] + "\n```")
           raise SystemExit(0 if code == "200" else 1)
           PY
+          # THE BACKEND ANSWERS 200 WHETHER OR NOT TELEGRAM TOOK IT, so a refused message
+          # used to be a green run. Bets, no `note` explaining the silence, and not sent is
+          # a failure, and the next run gets to try again.
+          [ "$DRY" = "true" ] && exit 0
+          python3 - <<'PY'
+          import json, os, sys
+          d = json.load(open("res.json"))
+          if d.get("sent"):
+              open(".sent", "w").write(d["day"])
+              open(os.environ["GITHUB_OUTPUT"], "a").write("sent=true\n")
+          elif d.get("bets") and not d.get("note"):
+              sys.exit("::error::the results were built and Telegram did not take them")
+          PY
+
+      # Written only once it has really gone, so a failed run leaves the next one free to
+      # try again and a successful one cannot be repeated.
+      - name: Remember it went
+        if: steps.send.outputs.sent == 'true' && !inputs.day
+        uses: actions/cache/save@v4
+        with:
+          path: .sent
+          key: free-results-sent-${{ steps.gate.outputs.day }}

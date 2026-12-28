@@ -25,6 +25,7 @@
 // Usage:  node tools/bets_card.mjs [--day YYYY-MM-DD] [--days 1] [--min-ev 0] [--rows 6]
 //                                  [--preview] [--json-out bets.json]
 //                                  [--args-prefix card_args]
+//                                  [--results-day YYYY-MM-DD] [--results-only]
 // Env:    BACKEND_URL, SITE_URL, TOOLS_TOKEN (required)
 //
 // Exit status is 0 on a quiet day. `empty: true` in the JSON says there was nothing to
@@ -55,6 +56,9 @@ const JSON_OUT = arg("json-out", "bets.json");
 // is a prefix rather than a filename: card_args_1.json, card_args_2.json, ...
 const ARGS_PREFIX = arg("args-prefix", "card_args");
 const HEADING = arg("heading", null);
+// Yesterday, drawn first and only if something on it has settled. See daily_bets.yml.
+const RESULTS_DAY = arg("results-day", null);
+const RESULTS_ONLY = flag("results-only");
 
 const fail = (m) => { console.error(`bets_card: ${m}`); process.exit(1); };
 if (!TOKEN) fail("TOOLS_TOKEN is required");
@@ -64,14 +68,17 @@ if (!TOKEN) fail("TOOLS_TOKEN is required");
 // slow instance rather than a dead one — the same reasoning social_draft.mjs sets out.
 const FETCH_MS = [60000, 120000];
 
-const params = new URLSearchParams({
-  token: TOKEN,
-  min_ev: String(MIN_EV),
-  count: String(ROWS),
-  days: String(DAYS),
-  freeze: flag("preview") ? "false" : "true",
-});
-if (DAY) params.set("day", DAY);
+const paramsFor = ({ day, days, freeze }) => {
+  const params = new URLSearchParams({
+    token: TOKEN,
+    min_ev: String(MIN_EV),
+    count: String(ROWS),
+    days: String(days),
+    freeze: String(freeze),
+  });
+  if (day) params.set("day", day);
+  return params;
+};
 
 // WHAT A 4xx MEANS HERE, since retrying one is pure delay: 404 is the backend not having
 // deployed this endpoint yet, 403 is a bad token, 503 is TOOLS_TOKEN unset on the backend.
@@ -83,7 +90,7 @@ const ADVICE = {
   503: "TOOLS_TOKEN is not set on the backend, so the tool endpoints are disabled",
 };
 
-const get = async () => {
+const get = async (params) => {
   for (let i = 0; i < FETCH_MS.length; i++) {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), FETCH_MS[i]);
@@ -109,25 +116,38 @@ const get = async () => {
   return null;
 };
 
-const data = await get();
+// RESULTS ARE READ, NEVER FROZEN. That day is over; anything written to it now would be a bet
+// recorded after the games were played.
+const past = RESULTS_DAY
+  ? await get(paramsFor({ day: RESULTS_DAY, days: 1, freeze: false })) : null;
+const data = RESULTS_ONLY ? { day: past?.day, cards: [], note: "today's bets already went out" }
+  : await get(paramsFor({ day: DAY, days: DAYS, freeze: !flag("preview") }));
 const cards = [];
+const entries = [
+  ...(past?.cards || []).map((entry) => ({ entry, from: past, kind: "results" })),
+  ...(data.cards || []).map((entry) => ({ entry, from: data, kind: "bets" })),
+];
 
-for (const entry of data.cards || []) {
+for (const { entry, from, kind } of entries) {
   const card = cardFrom({
-    rows: entry.rows || [], day: entry.day, summary: data, max: ROWS,
+    rows: entry.rows || [], day: entry.day, summary: from, max: ROWS,
   });
   if (!card) continue;
-  // THE HEADING FOLLOWS THE DATA, NOT THE CLOCK. The same job runs twice a day and the two
-  // runs differ only in what has settled by the time they go, so deciding "bets" against
-  // "results" from the hour would be a second source of truth about which run this is —
-  // and the one that can be wrong. A card with nothing settled is bets; a card with a
-  // result on it is results, whenever it happens to be drawn.
+  if (kind === "results" && !card.hasResult) {
+    console.error(`bets_card: nothing on ${entry.day} has settled yet — no results card`);
+    continue;
+  }
+  // THE HEADING FOLLOWS THE DATA, NOT THE CLOCK. A run can land at any hour, so deciding
+  // "bets" against "results" from the time would be a second source of truth, and the one
+  // that can be wrong. A card with nothing settled is bets; a card with a result on it is
+  // results, whenever it happens to be drawn.
   //
   // A DAY THAT IS NOT TODAY SAYS SO IN THE HEADING, because "TODAY'S BETS" over tomorrow's
   // games is wrong in the one way a reader cannot check: the card's own date line is small
   // and the heading is what gets screenshotted.
   const today = entry.day === data.day;
-  const auto = card.hasResult ? "Today's results"
+  const auto = kind === "results" ? "Yesterday's results"
+    : card.hasResult ? "Today's results"
     : today ? "Today's bets" : "Upcoming bets";
   const heading = HEADING || auto;
   const post = cardPost({ card, site: SITE.replace(/^https?:\/\//, ""), heading });
@@ -136,7 +156,7 @@ for (const entry of data.cards || []) {
     card, site: SITE.replace(/^https?:\/\//, ""), heading: heading.toUpperCase(),
   }));
   cards.push({
-    day: card.day, post, args: argsFile, n: card.n,
+    kind, day: card.day, post, args: argsFile, n: card.n,
     note: `${card.day}: ${card.n} bet${card.n === 1 ? "" : "s"}`
           + (card.hasResult ? ` · ${card.won}-${card.lost} · ${card.unitsText}` : " · all pending")
           + (card.hidden ? ` · ${card.hidden} held back` : ""),

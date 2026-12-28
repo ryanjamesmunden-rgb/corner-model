@@ -1,0 +1,100 @@
+"""The morning posts go out in the morning, once, and never in the middle of a sync.
+
+GitHub was starting the 07:00 slate at 14:00 and the 09:00 bets card at 16:00, and the
+slate failed on every day it overlapped a real sync. Neither showed up as a bug in any one
+file: the times were right, the code was right, and the posts were late or missing.
+"""
+import importlib.util
+import os
+import re
+from datetime import datetime, timedelta, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+spec = importlib.util.spec_from_file_location("daily_gate", os.path.join(ROOT, "tools", "daily_gate.py"))
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+
+
+def at(hhmm, day=28):
+    h, m = map(int, hhmm.split(":"))
+    return datetime(2026, 12, day, h, m, tzinfo=timezone.utc)
+
+
+def decide(hhmm):
+    go, wait, _ = gate.decide(at(hhmm), "07:30", "15:00", 285)
+    return go, wait // 60
+
+
+def workflow(name):
+    with open(os.path.join(ROOT, ".github", "workflows", name), encoding="utf-8") as f:
+        return f.read()
+
+
+class TestWhenItGoes:
+    def test_an_early_run_holds_until_the_hour(self):
+        assert decide("04:30") == (True, 180)
+
+    def test_one_that_lands_far_too_early_leaves_it_to_the_next(self):
+        assert decide("00:10")[0] is False
+        assert decide("23:10")[0] is False
+
+    def test_a_late_one_goes_at_once(self):
+        assert decide("09:12") == (True, 0)
+
+    def test_the_afternoon_is_too_late(self):
+        assert decide("15:01")[0] is False
+
+    def test_the_hold_fits_inside_the_job(self):
+        """A hold longer than the job's own limit is killed just before it posts."""
+        for name in ("daily_slip.yml", "daily_bets.yml"):
+            limit = int(re.search(r"timeout-minutes: (\d+)", workflow(name))[1])
+            assert 285 + 30 <= limit <= 360, name
+
+
+class TestItWaitsForTheSync:
+    def test_a_sync_in_progress_is_busy(self):
+        run = {"started_at": at("07:00").isoformat(), "finished_at": None}
+        assert gate.sync_running([run], at("07:04"))
+
+    def test_a_finished_one_is_not(self):
+        run = {"started_at": at("07:00").isoformat(), "finished_at": at("07:06").isoformat()}
+        assert not gate.sync_running([run], at("07:07"))
+
+    def test_one_killed_by_a_restart_does_not_block_for_ever(self):
+        run = {"started_at": at("07:00").isoformat(), "finished_at": None}
+        assert not gate.sync_running([run], at("07:00") + timedelta(minutes=30))
+
+    def test_both_jobs_wait_before_they_ask_for_anything(self):
+        for name, build in (("daily_slip.yml", "Build today's slate"),
+                            ("daily_bets.yml", "Freeze and build today's bets")):
+            src = workflow(name)
+            assert src.index("daily_gate.py hold") < src.index("daily_gate.py quiet") \
+                < src.index(f"- name: {build}"), name
+
+
+class TestItGoesOnce:
+    def test_the_marker_is_read_after_the_hold_and_written_after_the_send(self):
+        """Read before the hold, two overlapping runs would both see "not sent yet"."""
+        for name in ("daily_slip.yml", "daily_bets.yml"):
+            src = workflow(name)
+            assert src.index("daily_gate.py hold") < src.index("cache/restore@v4") \
+                < src.index("- name: Send it") < src.index("cache/save@v4"), name
+
+    def test_each_marker_written_is_the_one_looked_up(self):
+        for name in ("daily_slip.yml", "daily_bets.yml"):
+            src = workflow(name)
+            keys = re.findall(r"key: (\S+-sent-\$\{\{ steps\.gate\.outputs\.day \}\})", src)
+            assert keys and len(keys) == 2 * len(set(keys)), name
+
+    def test_a_run_for_another_day_does_not_use_up_today(self):
+        for name in ("daily_slip.yml", "daily_bets.yml"):
+            for block in workflow(name).split("- name: Remember")[1:]:
+                assert "!inputs.day" in block, name
+
+
+class TestResultsAreYesterdays:
+    def test_results_are_read_and_never_frozen(self):
+        """Freezing a day that is over would record a bet after its game was played."""
+        with open(os.path.join(ROOT, "tools", "bets_card.mjs"), encoding="utf-8") as f:
+            src = f.read()
+        assert "day: RESULTS_DAY, days: 1, freeze: false" in src

@@ -3,7 +3,7 @@ import { CalendarDays, Check, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { copyOrDownload } from "@/lib/exportCopy";
 import { api } from "@/lib/api";
-import { telegramDay, dayHeading } from "@/lib/anglePost";
+import { telegramDay, dayHeading, DAY_PICKS, DAY_MIN_EV } from "@/lib/anglePost";
 import { boardParams, dayOf } from "@/lib/valueQuery";
 
 // THE WHOLE DAY AS ONE MESSAGE.
@@ -48,14 +48,13 @@ export default function CopyDay({ when, floor, label = "",
     // clipboard write that comes after a network wait. Same fix as ExportMenu; see
     // lib/exportCopy.
     const build = async () => {
-      const d = await api.valueBoard(boardParams(when, floor, { ladder: true }));
+      const d = await api.valueBoard(boardParams(when, floor, { ladder: true, limit: 100 }));
       rows = (Array.isArray(d) ? d : []).filter((r) => !r.status || r.status === "ok");
-      // THE FLOOR, BUT NEVER BELOW ZERO. "Everything I've priced" is -100 and is a
-      // sensible thing to look at; it is not a sensible thing to post. A card is a list
-      // of bets, so the rungs on it have to be ones the model actually likes.
+      // THE FLOOR, BUT NEVER BELOW THE CHANNEL'S OWN. "Everything I've priced" is -100
+      // and is a sensible thing to look at; it is not a sensible thing to post.
       const card = telegramDay(rows, {
         site, heading: dayHeading(rows[0]?.date) || (label ? `📅 ${label}` : ""),
-        minEv: Math.max(0, Number(floor)),
+        minEv: Math.max(DAY_MIN_EV, Number(floor)),
       });
       if (!card) throw nothing;
       text = card;
@@ -73,15 +72,15 @@ export default function CopyDay({ when, floor, label = "",
       toast.success(how === "download"
         ? `${n} saved as a file — the browser blocked the clipboard`
         : `${n} copied`, {
-        description: "One angle per fixture, in kick-off order — paste into the channel.",
+        description: `The best ${DAY_PICKS} at most, one line per game — paste into the channel.`,
       });
     } catch (err) {
       if (err === nothing) {
         // SAID, NOT SHRUGGED AT — the same rule CopyAngle follows. A button that quietly
         // does nothing is indistinguishable from one that is broken.
-        toast.message(`No EV+ angle on ${label.toLowerCase() || "that day"}`, {
+        toast.message(`No channel pick for ${label.toLowerCase() || "that day"}`, {
           description: rows.length
-            ? `${rows.length} ${rows.length === 1 ? "game is" : "games are"} priced, but no team line, under or match total clears the floor.`
+            ? `${rows.length} ${rows.length === 1 ? "game is" : "games are"} priced, but no team line clears the channel's rule.`
             : "Nothing priced for that day yet.",
         });
         return;
@@ -95,7 +94,7 @@ export default function CopyDay({ when, floor, label = "",
   return (
     <button type="button" onClick={copy} disabled={busy}
       data-testid="copy-day"
-      title={`Copy every EV+ angle for ${label.toLowerCase()} as one channel post`}
+      title={`Copy the best ${DAY_PICKS} bets for ${label.toLowerCase()} as one channel post`}
       className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-md border
         border-primary/40 text-primary text-xs hover:bg-primary/10
         transition-colors disabled:opacity-50 ${className}`}>

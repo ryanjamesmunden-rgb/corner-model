@@ -2,7 +2,7 @@ import {
   ANGLE_MIN_EV, ANGLE_MAX_PLUS, THIN_BOOKS,
   plusOf, evPercent, teamFor, rungLines, angleRungs, fixtureUrl,
   gamePost, ladderPost, angleThread, telegramAngle, telegramAngles,
-  telegramDay, dayHeading,
+  telegramDay, dayHeading, dayPicks,
 } from "./anglePost";
 
 // The real Leganes ladder, as the board returned it on 13 Nov.
@@ -326,9 +326,10 @@ describe("telegramDay", () => {
     const text = telegramDay([row], { site: "x.com" });
     const flags = (text.match(/🚩/g) || []).length;
     expect(flags).toBe(1);
-    // away: 2.60 * 0.50 = +30%; home: 1.90 * 0.65 = +23.5%. The away side wins.
-    expect(text).toContain("Sheff Wed");
-    expect(text).not.toContain("Barnsley [");
+    // home: 65% against a 52.6% break-even, +12.4 points. away: 50% against 38.5%, +11.5.
+    // The away side has the bigger EV and still loses: the ranking is on margin.
+    expect(text).toContain("Barnsley [");
+    expect(text).not.toContain("Sheff Wed [");
   });
 
   it("never posts a price the server called implausible", () => {
@@ -379,9 +380,34 @@ describe("telegramDay", () => {
   });
 
   it("honours a floor", () => {
-    const row = dayRow({ ladder: [rung("home", 6, 1.60, 65)] });   // +4.0%
+    const row = dayRow({ ladder: [rung("home", 6, 1.85, 56)] });   // +3.6%
     expect(telegramDay([row], { site: "x.com", minEv: 0 })).toContain("🚩");
-    expect(telegramDay([row], { site: "x.com", minEv: 5 })).toBe("");
+    expect(telegramDay([row], { site: "x.com" })).toBe("");         // the 5% default
+  });
+
+  it("posts one line, the shortest price at 1.80 or more, however big the rest", () => {
+    // Maritimo on 28 December, whose whole ladder went out before this rule.
+    const row = dayRow({ ladder: [rung("home", 6, 5.10, 29.7), rung("home", 3, 1.62, 76.7),
+                                  rung("home", 5, 3.10, 43.8), rung("home", 4, 2.25, 60.3)] });
+    const text = telegramDay([row], { site: "x.com" });
+    expect(text.match(/🚩/g)).toHaveLength(1);
+    expect(text).toContain("🚩 4+ Barnsley [2.25]");
+  });
+
+  it("does not climb the ladder when that line misses the floor", () => {
+    const row = dayRow({ ladder: [rung("home", 5, 1.90, 50), rung("home", 6, 3.00, 45)] });
+    expect(telegramDay([row], { site: "x.com" })).toBe("");
+  });
+
+  it("stops at 4.00, past which there is no safe line", () => {
+    expect(telegramDay([dayRow({ ladder: [rung("home", 6, 4.50, 40)] })])).toBe("");
+  });
+
+  it("carries the best three games of a busy day", () => {
+    const rows = [60, 64, 58, 66, 62].map((p, i) =>
+      dayRow({ id: `g${i}`, home: `Home${p}`, ladder: [rung("home", 5, 2.00, p)] }));
+    expect(dayPicks(rows).map((x) => x.rung.prob)).toEqual([66, 64, 62]);
+    expect(telegramDay(rows).match(/🏟️/g)).toHaveLength(3);
   });
 });
 
@@ -465,16 +491,12 @@ describe("match totals on the copy post", () => {
     expect(rungLines(r)[0]).toBe("🚩 under 10 Match total [2.00]");
   });
 
-  it("fills a day where the only value is on the match total", () => {
-    const text = telegramDay([dayRow({ ladder: [total(10.5, 1.67, 81)] })], { site: "x.com" });
-    expect(text).toContain("🚩 11+ Match total [1.67]");
-  });
-
-  it("still posts one ladder per game, the one with the best edge", () => {
-    const text = telegramDay([dayRow({ ladder: [total(10.5, 1.67, 81),      // +35.3%
-                                                rung("home", 6, 1.90, 65)] })], // +23.5%
-                             { site: "x.com" });
-    expect(text).toContain("11+ Match total");
-    expect(text).not.toContain("6+ Barnsley");
+  it("never takes a slot on the day's card", () => {
+    const both = dayRow({ ladder: [total(10.5, 1.95, 81), total(12.5, 1.95, 81, "under"),
+                                   rung("home", 6, 1.90, 65)] });
+    const text = telegramDay([both], { site: "x.com" });
+    expect(text).toContain("6+ Barnsley");
+    expect(text).not.toContain("Match total");
+    expect(telegramDay([dayRow({ ladder: [total(10.5, 1.95, 81)] })])).toBe("");
   });
 });

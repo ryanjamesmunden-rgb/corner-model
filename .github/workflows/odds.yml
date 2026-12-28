@@ -392,9 +392,10 @@ jobs:
           PY
 
       - name: Send the free channel its bets
-        # Same trigger as the send above: every price fetch. The free channel takes the
-        # lowest line priced 1.60+ per side when it is EV+, with a stake sized to the edge,
-        # and remembers what it has sent separately from the owner/VIP sends. Until
+        # Same trigger as the send above: every price fetch. The free channel takes today's
+        # best three games at most, across every run of the day: one line on each (the
+        # lowest priced 1.60+, when it is EV+), no match totals, a stake sized to the edge.
+        # It remembers what it has sent separately from the owner/VIP sends. Until
         # TELEGRAM_FREE_CHAT_ID is set on Render the backend answers "not set" and sends
         # nothing, so this is safe to run before the channel exists.
         # A PREVIEW builds the free message and prints it here without sending or recording.

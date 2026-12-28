@@ -486,6 +486,48 @@ def _pick_per_game(angles: List[dict], cap: int) -> List[dict]:
                                        _pct(a.get("line")) or 0))
 
 
+#: The +EV channel's day: this many games, one line on each.
+DAILY_PICKS = 3
+#: Past this an "edge" is a price stored against the wrong line, not a bet. The same figure
+#: as server.EV_HARD_CAP; it matters here because ranking on the edge would lead with it.
+DAILY_MAX_EV = 100.0
+
+
+def daily_picks(angles: List[dict], taken: Optional[dict] = None,
+                per_day: int = DAILY_PICKS) -> List[dict]:
+    """One day's angles -> the few the +EV channel posts, best first.
+
+    ONE LINE PER GAME, `per_day` GAMES, NO MATCH TOTALS. By 27 December the public ledger
+    had match totals at -13.1u over 86 bets and team overs at +2.0u over 203, so a total
+    does not take one of three slots.
+
+    RANKED ON MARGIN OVER BREAK-EVEN (EV / price), never on EV, for the reason daily_card
+    gives: EV grows with the price, so it puts the longest shot first.
+
+    `taken` is what the channel has already been sent for this day: {fixture_id: {market
+    key, ...}}. Those games hold their slots, including ones that have since kicked off,
+    because the send runs many times a day and "three a day" must not mean three a run. A
+    taken game comes back only on the market it was sent on, so a price move can re-send
+    that bet but can never put a second line on the game.
+    """
+    taken = taken or {}
+    repeats, best = [], {}
+    for a in angles or []:
+        ev, odds = _pct(a.get("ev")), _pct(a.get("book_odds"))
+        if a.get("group") not in ("home", "away") or ev is None or not odds:
+            continue
+        if ev > DAILY_MAX_EV:
+            continue
+        game = a.get("fixture_id")
+        if game in taken:
+            if a.get("key") in taken[game]:
+                repeats.append(a)
+        elif game not in best or ev / odds > best[game]["ev"] / best[game]["book_odds"]:
+            best[game] = a
+    fresh = sorted(best.values(), key=lambda a: -(a["ev"] / a["book_odds"]))
+    return repeats + fresh[:max(0, per_day - len(taken))]
+
+
 def value_plan(rows: List[dict]):
     """Which angles a value message will actually carry, grouped by game.
 

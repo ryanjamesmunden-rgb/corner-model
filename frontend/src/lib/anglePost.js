@@ -329,55 +329,71 @@ export const angleThread = (row = {}, { group = "home", site = "", minEv = ANGLE
   };
 };
 
+/** The +EV channel's day: this many games, one line on each. */
+export const DAY_PICKS = 3;
+/** The posting rule's price band and floor. Same figures as bot_cards.POST_MIN_ODDS,
+ *  POST_MAX_ODDS and server.BOT_VALUE_MIN_EV. */
+export const DAY_MIN_ODDS = 1.80;
+export const DAY_MAX_ODDS = 4.00;
+export const DAY_MIN_EV = 5.0;
+/** A match total never takes one of the day's slots: by 27 December the public ledger had
+ *  them at -13.1u over 86 bets, against +2.0u over 203 for team overs. */
+export const DAY_SIDES = POST_SIDES.filter((g) => !isTotal(g));
+
+/** Win chance minus what the price needs, in percentage points. */
+const marginOf = (r) => r.prob - 100 / r.price;
+
 /**
- * One message carrying every EV+ angle on a given day, in kick-off order.
+ * The few bets a day's card carries: one line on each of the best `perDay` games.
  *
- * WHY telegramAngles IS NOT THIS. That one maps both sides of every fixture and joins
- * them, which is right for a tool run over a hand-picked list and wrong for a day's card:
- * a fixture where both teams clear the floor goes out as two picks on one game, and a
- * card of eight games becomes a post claiming sixteen bets. The ledger prices three or
- * more on one fixture at -4.4% over 112u against +13.0% for one or two, so this takes the
- * BETTER SIDE of each game and leaves the other one alone. Same rule CopyAngle follows
- * one row at a time, and for the same reason.
+ * THE LINE IS THE POSTING RULE'S, bot_cards.posting_rungs: on each side the shortest price
+ * at DAY_MIN_ODDS or more, and only if THAT line clears the floor. The ladder is never
+ * climbed for a bigger edge, because the biggest edge is nearly always the longest price.
+ *
+ * SIDES AND GAMES ARE RANKED ON MARGIN OVER BREAK-EVEN, NOT ON EV, as daily_card does: EV
+ * grows with the price, so ranking on it leads with the longest shot.
  *
  * A FLAGGED PRICE NEVER GOES OUT. value_board calls a row implausible when the price sits
- * past the hard cap — stored against the wrong line, or long stale. That is the biggest
- * edge on the board and therefore the one a whole-day post would lead with, which is
- * precisely the post you cannot take back. `stretch` and `outlier` still go: those say go
- * and check, and the person pressing the button has the board in front of them.
+ * past the hard cap — stored against the wrong line, or long stale — and that would rank
+ * first here, on the one post you cannot take back. `stretch` and `outlier` still go:
+ * those say go and check, and the person pressing the button has the board in front of
+ * them.
+ */
+export const dayPicks = (rows = [], { minEv = DAY_MIN_EV, maxPlus = ANGLE_MAX_PLUS,
+                                      perDay = DAY_PICKS } = {}) =>
+  (rows || [])
+    .filter((row) => row && row.best?.credibility !== "implausible")
+    .map((row) => DAY_SIDES
+      .map((group) => angleRungs(row, { group, minEv: -Infinity, maxPlus })
+        .find((r) => r.price >= DAY_MIN_ODDS))
+      .filter((r) => r && r.price <= DAY_MAX_ODDS && r.ev >= minEv)
+      .map((rung) => ({ row, rung, margin: marginOf(rung) }))
+      .sort((a, b) => b.margin - a.margin)[0])
+    .filter(Boolean)
+    .sort((a, b) => b.margin - a.margin)
+    .slice(0, perDay);
+
+/**
+ * The day's picks as one message.
  *
  * ORDERED BY KICK-OFF, not by edge. The reader is working down a day, and a card that
  * opens with the 20:00 game and buries the 12:30 one is unusable by the time they reach
  * it.
  */
-export const telegramDay = (rows = [], { site = "", heading = "",
-                                         minEv = ANGLE_MIN_EV, minPlus = null,
-                                         maxPlus = ANGLE_MAX_PLUS } = {}) => {
-  const opts = { minEv, minPlus, maxPlus };
-  const blocks = (rows || [])
-    .filter((row) => row && row.best?.credibility !== "implausible")
-    .map((row) => {
-      const sides = POST_SIDES
-        .map((group) => ({ group, rungs: angleRungs(row, { ...opts, group }) }))
-        .filter((s) => s.rungs.length)
-        // THE BETTER SIDE WINS, measured on its best rung. Two sides of one game are two
-        // different claims about two different corner distributions; this picks the one
-        // the model is most sure of rather than whichever happens to be at home.
-        .sort((a, b) => Math.max(...b.rungs.map((r) => r.ev))
-                      - Math.max(...a.rungs.map((r) => r.ev)));
-      if (!sides.length) return null;
-      return { date: row.date || "", text: telegramAngle(row, { ...opts, site,
-                                                                group: sides[0].group }) };
-    })
-    .filter((b) => b && b.text)
-    .sort((a, b) => String(a.date).localeCompare(String(b.date)))
-    // THE DATE LINE COMES OFF EACH BLOCK WHEN THE CARD CARRIES ONE.
-    //
-    // telegramAngle opens with postHeader, whose first line is "📅 Saturday 21st
-    // November" — right for a post about one game, and nine copies of the same sentence
-    // in a post about nine. The heading says the day once; every block keeps its own
-    // league, kick-off time and fixture, which are the lines that differ.
-    .map((b) => (heading ? b.text.replace(/^📅[^\n]*\n/, "") : b.text));
+export const telegramDay = (rows = [], { site = "", heading = "", ...opts } = {}) => {
+  const blocks = dayPicks(rows, opts)
+    .sort((a, b) => String(a.row.date || "").localeCompare(String(b.row.date || "")))
+    .map(({ row, rung }) => {
+      const head = postHeader({
+        fixture: { date: row.date, league_id: row.league_id, league_name: row.league_name,
+                   home_name: row.home_name, away_name: row.away_name },
+      });
+      const text = [...head, fixtureUrl(site, row.fixture_id), ...rungLines(rung)]
+        .filter(Boolean).join("\n");
+      // THE DATE LINE COMES OFF EACH BLOCK WHEN THE CARD CARRIES ONE. The heading says
+      // the day once; every block keeps its own league, kick-off time and fixture.
+      return heading ? text.replace(/^📅[^\n]*\n/, "") : text;
+    });
   if (!blocks.length) return "";
   return [heading, ...blocks].filter(Boolean).join("\n\n");
 };

@@ -106,6 +106,9 @@ def env(monkeypatch):
     monkeypatch.setattr(server, "_check_tools_token", lambda token: None)
     monkeypatch.setattr(telegram_bot, "send", send)
     monkeypatch.setattr(telegram_bot, "FREE_CHAT_ID", "-100free")
+    real_day = server.value_pick_day
+    monkeypatch.setattr(server, "value_pick_day",
+                        lambda when=None: real_day(when) if when else "2026-11-11")
     return fake, sent
 
 
@@ -168,3 +171,74 @@ def test_the_channel_can_be_set_without_typing_the_at():
     assert ref(" -1001234567890 ") == "-1001234567890"
     assert ref("987654321") == "987654321"
     assert ref("") == ""
+
+
+# --- three a day, one line a game, no match totals ---------------------------------------
+
+def game(n, ladder, date="2026-11-11T19:45:00+00:00"):
+    return {**BOARD[0], "fixture_id": n, "home_name": f"H{n}", "away_name": f"A{n}",
+            "date": date, "best": ladder[0], "alternatives": [], "ladder": ladder}
+
+
+def boards(monkeypatch, rows):
+    async def board(**kw):
+        return rows
+    monkeypatch.setattr(server, "value_board", board)
+
+
+def test_a_busy_day_posts_the_best_three_games(env, monkeypatch):
+    fake, sent = env
+    boards(monkeypatch, [game(f"g{e}", [rung("home", 4.5, 2.0, float(e))])
+                         for e in (6, 20, 10, 30, 15)])
+    out = run(server.telegram_value(token="t", to="free"))
+    assert out["in_message"] == 3 and out["clearing_floor"] == 5
+    assert {d["fixture_id"] for d in fake.free_picks.docs.values()} == {"g30", "g20", "g15"}
+
+
+def test_three_a_day_is_not_three_a_run(env, monkeypatch):
+    fake, sent = env
+    boards(monkeypatch, [game(f"a{i}", [rung("home", 4.5, 2.0, 10.0)]) for i in range(2)])
+    run(server.telegram_value(token="t", to="free"))
+    # Both have kicked off and left the board; they still hold two of the three slots.
+    boards(monkeypatch, [game(f"b{i}", [rung("home", 4.5, 2.0, 40.0)]) for i in range(4)])
+    out = run(server.telegram_value(token="t", to="free"))
+    assert out["slots_taken"] == 2 and out["in_message"] == 1
+    out = run(server.telegram_value(token="t", to="free"))
+    assert out["new"] == 0 and len(sent) == 2 and len(fake.free_picks.docs) == 3
+
+
+def test_a_game_gets_one_line_even_when_the_price_moves(env, monkeypatch):
+    fake, sent = env
+    boards(monkeypatch, [game("g", [rung("home", 4.5, 1.7, 10.0), rung("away", 3.5, 1.7, 8.0)])])
+    run(server.telegram_value(token="t", to="free"))
+    assert list(fake.free_picks.docs) == ["g:home_over_4.5"]
+    boards(monkeypatch, [game("g", [rung("home", 4.5, 1.5, 1.0), rung("home", 5.5, 2.2, 25.0),
+                                    rung("away", 3.5, 1.9, 30.0)])])
+    assert run(server.telegram_value(token="t", to="free"))["new"] == 0
+    # The same bet at a better price is news, and takes no new slot.
+    boards(monkeypatch, [game("g", [rung("home", 4.5, 1.9, 20.0)])])
+    assert run(server.telegram_value(token="t", to="free"))["in_message"] == 1
+    assert len(fake.free_picks.docs) == 1
+
+
+def test_match_totals_and_other_days_are_left_out(env, monkeypatch):
+    fake, sent = env
+    boards(monkeypatch, [game("t", [rung("total", 9.5, 2.0, 25.0)]),
+                         game("later", [rung("home", 4.5, 2.0, 25.0)],
+                              date="2026-11-12T19:45:00+00:00")])
+    out = run(server.telegram_value(token="t", to="free"))
+    assert out["new"] == 0 and sent == []
+
+
+def test_the_owner_still_sees_the_whole_board(env, monkeypatch):
+    fake, sent = env
+    monkeypatch.setattr(telegram_bot, "OWNER_CHAT_ID", "-1owner")
+    boards(monkeypatch, [game(f"g{i}", [rung("home", 4.5, 2.0, 10.0)]) for i in range(5)])
+    assert run(server.telegram_value(token="t", to="owner"))["in_message"] == 5
+
+
+def test_a_price_on_the_wrong_line_cannot_lead_the_day():
+    import bot_cards
+    a = {"group": "home", "key": "k", "book_odds": 3.0, "fixture_id": "f", "ev": 140.0}
+    assert bot_cards.daily_picks([a]) == []
+    assert len(bot_cards.daily_picks([{**a, "ev": 40.0}])) == 1

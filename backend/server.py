@@ -16691,8 +16691,16 @@ async def telegram_value(token: Optional[str] = None, to: str = "owner",
     window = BOT_VALUE_DAYS if days is None else max(1, int(days))
     out = {"to": to, "min_ev": floor, "days": window, "sent": False}
 
-    rows = await value_board(within_days=window, min_ev=floor, limit=60,
-                             ladder=True, response=None, user={})
+    if free:
+        # The day by name rather than the window, so a busy week cannot push today's games
+        # past `limit` before the three are chosen from them.
+        today = value_pick_day()
+        rows = await value_board(day=today, min_ev=floor, limit=200,
+                                 ladder=True, response=None, user={})
+        out["days"], out["day"] = 1, today
+    else:
+        rows = await value_board(within_days=window, min_ev=floor, limit=60,
+                                 ladder=True, response=None, user={})
     # EVERY ANGLE THAT CLEARS THE FLOOR, not one per fixture. A game can be value at 6+
     # and at 7+, and sending only the single biggest edge hid the safer line on the same
     # match — which is the whole reason somebody would want the ladder rather than a tip.
@@ -16701,7 +16709,7 @@ async def telegram_value(token: Optional[str] = None, to: str = "owner",
     # Without it the message has a silent hole where an unpriced line should be: a 5+ the
     # model had at 69.6% went unmentioned while a 6+ at +12.4% was sent, because EV needs
     # a fetched price and no book in the feed quoted that rung.
-    # THE FREE CHANNEL: 1.60 floor instead of 1.80, no unpriced reference rungs (a free
+    # THE FREE (+EV) CHANNEL: 1.60 floor instead of 1.80, no unpriced reference rungs (a free
     # feed is a list of bets, nothing else), a stake on every bet, and its OWN memory of
     # what it has sent — keyed "free:..." — so a bet already sent to the owner or the VIP
     # channel is still sent here, and vice versa.
@@ -16712,9 +16720,24 @@ async def telegram_value(token: Optional[str] = None, to: str = "owner",
         angles = [{**a, "dedup_key": f"free:{a['dedup_key']}",
                    "stake": bot_cards.free_stake(a.get("ev"), a.get("book_odds"))}
                   for a in angles if not a.get("reference")]
-    bets = [a for a in angles if not a.get("reference")]
     out["priced"] = len(rows or [])
-    out["clearing_floor"] = len(bets)
+    out["clearing_floor"] = sum(1 for a in angles if not a.get("reference"))
+    if free:
+        # THREE GAMES A DAY, ONE LINE EACH, NO MATCH TOTALS — see bot_cards.daily_picks.
+        # TODAY'S KICK-OFFS ONLY: over the seven-day window, Saturday's three slots would
+        # go to whichever games happened to be priced on Monday.
+        def _on_today(kickoff):
+            when = _iso_to_dt(kickoff)
+            return when is not None and value_pick_day(when) == today
+
+        taken = {}
+        for p in await db.free_picks.find({}).to_list(5000):
+            if _on_today(p.get("kickoff")):
+                taken.setdefault(p.get("fixture_id"), set()).add(p.get("market_key"))
+        angles = bot_cards.daily_picks(
+            [a for a in angles if _on_today(a.get("kickoff"))], taken)
+        out["slots_taken"] = len(taken)
+    bets = [a for a in angles if not a.get("reference")]
     out["reference_rungs"] = len(angles) - len(bets)
     out["games"] = len({a["match"] for a in bets})
 

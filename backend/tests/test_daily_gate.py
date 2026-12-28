@@ -54,8 +54,42 @@ class TestWhenItGoes:
     def test_the_hold_fits_inside_the_job(self):
         """A hold longer than the job's own limit is killed just before it posts."""
         for name in JOBS:
-            limit = int(re.search(r"timeout-minutes: (\d+)", workflow(name))[1])
+            limit = int(re.search(r"timeout-minutes: (\d+)   # most", workflow(name))[1])
             assert 285 + 30 <= limit <= 360, name
+
+
+class TestTheWholeNightIsCovered:
+    """28 December: the 01:43 arrival was turned away as too early and the slate, bets and
+    digest went at about 10:00, whenever the next cron happened to land."""
+
+    def goes_at(self, now, target):
+        now += timedelta(seconds=gate.lead_seconds(now, target, "15:00"))
+        go, wait, _ = gate.decide(now, target, "15:00", gate.HOLD_MINUTES)
+        return (now + timedelta(seconds=wait)).strftime("%d %H:%M") if go else None
+
+    def test_any_arrival_from_the_first_cron_on_posts_on_time(self):
+        for name in JOBS:
+            src = workflow(name)
+            target = re.search(r"hold --target (\d\d:\d\d)", src)[1]
+            now = at("22:%02d" % int(re.search(r'cron: "(\d+) 22,23,0-7', src)[1]), day=27)
+            due = at(target)
+            while now <= due:
+                assert self.goes_at(now, target) == f"28 {target}", (name, now)
+                now += timedelta(minutes=7)
+
+    def test_a_late_arrival_still_goes_at_once(self):
+        assert self.goes_at(at("09:56"), "07:30") == "28 09:56"
+
+    def test_one_stuck_until_the_afternoon_does_not_wait_for_tomorrow(self):
+        assert gate.lead_seconds(at("15:30"), "07:30", "15:00") == 0
+        assert self.goes_at(at("15:30"), "07:30") is None
+
+    def test_both_jobs_wait_for_the_same_hour(self):
+        for name in JOBS:
+            src = workflow(name)
+            lead = re.search(r"lead --target (\S+) --until (\S+)", src).groups()
+            assert lead == re.search(r"hold --target (\S+) --until (\S+)", src).groups(), name
+            assert "needs: wait" in src and gate.LEAD_MINUTES < 355
 
 
 class TestItWaitsForTheSync:

@@ -29,7 +29,7 @@ on:
     #
     # 09:00 leaves the rows as predictions for nearly all of the day's games, and is
     # clear of the backend's 08:15 rebuild.
-    - cron: "47 0-7 * * *"
+    - cron: "47 22,23,0-7 * * *"
   workflow_dispatch:
     inputs:
       days:
@@ -60,7 +60,20 @@ permissions:
   contents: read
 
 jobs:
+  # The first half of the wait, for a cron that lands in the small hours. A job of its own
+  # because one job may only live six hours. Started by hand, it passes straight through.
+  wait:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'schedule'
+      - name: Wait out the night
+        if: github.event_name == 'schedule'
+        run: python3 tools/daily_gate.py lead --target 09:00 --until 15:00
+
   finder:
+    needs: wait
     runs-on: ubuntu-latest
     timeout-minutes: 330   # most of it is the hold
     steps:

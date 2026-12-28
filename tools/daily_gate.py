@@ -7,8 +7,9 @@ GitHub's and cannot be configured away, so the jobs stop trusting the cron for t
 they are started through the night, and the first one to land HOLDS until the hour the post
 is for. The repo is public, so a runner sitting idle costs nothing.
 
-TWO COMMANDS, both stdlib only, because they run before anything is installed.
+THREE COMMANDS, all stdlib only, because they run before anything is installed.
 
+  lead   the first half of a long wait, in a job of its own
   hold   decide go / skip for this run, sleeping first if it is early
   quiet  wait until the backend is not in the middle of a sync
 
@@ -16,6 +17,11 @@ TWO COMMANDS, both stdlib only, because they run before anything is installed.
 five to nine minutes, and a board request landing inside one timed out or got a 502. Both
 jobs were on the same 07:00 cron as the sync, so on every day the sync had real work to do,
 the slate failed.
+
+`lead` exists because a job may live six hours and GitHub's evening crons land at about
+01:30, up to seven hours before a post is due. `hold` alone turned those away as too early
+and left the morning to whichever later cron arrived next, which on 28 December was 09:56.
+Two jobs in a row, each with its own six hours, cover the whole night.
 """
 import argparse
 import json
@@ -34,6 +40,20 @@ DEAD_SYNC_MINUTES = 25
 def _at(now, hhmm):
     h, m = (int(x) for x in hhmm.split(":"))
     return now.replace(hour=h, minute=m, second=0, microsecond=0)
+
+
+#: Longest first half, inside a job's six-hour limit, and the longest second half.
+LEAD_MINUTES, HOLD_MINUTES = 340, 285
+
+
+def lead_seconds(now, target, until):
+    """How long the first job sleeps before handing over to the one that posts."""
+    start = _at(now, target)
+    if now > _at(now, until):
+        start += timedelta(days=1)          # this evening, waiting for tomorrow's post
+    wait = max(0, int((start - now).total_seconds()))
+    # Further off than both halves together can cover: not this run's to wait for.
+    return 0 if wait > (LEAD_MINUTES + HOLD_MINUTES) * 60 else min(wait, LEAD_MINUTES * 60)
 
 
 def decide(now, target, until, max_wait):
@@ -64,6 +84,12 @@ def emit(**values):
     if os.environ.get("GITHUB_OUTPUT"):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
             f.write(lines)
+
+
+def lead(a):
+    wait = lead_seconds(datetime.now(timezone.utc), a.target, a.until)
+    print(f"::notice::first wait {wait // 60} min, for {a.target} UTC", flush=True)
+    time.sleep(wait)
 
 
 def hold(a):
@@ -104,14 +130,17 @@ def main(argv=None):
     h = sub.add_parser("hold")
     h.add_argument("--target", required=True, help="HH:MM UTC the post is for")
     h.add_argument("--until", required=True, help="HH:MM UTC after which it is not worth it")
-    h.add_argument("--max-wait", type=int, default=285, help="longest hold, in minutes")
+    h.add_argument("--max-wait", type=int, default=HOLD_MINUTES, help="longest hold, in minutes")
     h.add_argument("--manual", action="store_true")
+    w = sub.add_parser("lead")
+    w.add_argument("--target", required=True)
+    w.add_argument("--until", required=True)
     q = sub.add_parser("quiet")
     q.add_argument("--backend", required=True)
     q.add_argument("--minutes", type=int, default=15)
     q.add_argument("--every", type=int, default=30)
     a = p.parse_args(argv)
-    {"hold": hold, "quiet": quiet}[a.cmd](a)
+    {"lead": lead, "hold": hold, "quiet": quiet}[a.cmd](a)
 
 
 if __name__ == "__main__":

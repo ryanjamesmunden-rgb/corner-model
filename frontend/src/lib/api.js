@@ -165,6 +165,9 @@ export const api = {
   waitlist: () => axios.get(`${API}/waitlist`).then((r) => r.data),
   waitlistJoin: () => axios.post(`${API}/waitlist`).then((r) => r.data),
   waitlistLeave: () => axios.delete(`${API}/waitlist`).then((r) => r.data),
+  // A Stripe page that shows the exact charge and asks; nothing changes until they confirm.
+  billingUpgrade: () => axios.post(`${API}/billing/upgrade`).then((r) => r.data),
+  billingRefresh: () => axios.post(`${API}/billing/refresh`).then((r) => r.data),
   billingPortal: () => axios.post(`${API}/billing/portal`).then((r) => r.data),
   vipInvite: () => axios.get(`${API}/telegram/vip-invite`).then((r) => r.data),
   // cancel:false resumes a subscription that was set to end.

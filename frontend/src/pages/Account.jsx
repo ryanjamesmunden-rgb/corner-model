@@ -9,6 +9,7 @@ import Preferences from "@/components/Preferences";
 import FeedbackBox from "@/components/FeedbackBox";
 import DonateBox from "@/components/DonateBox";
 import { showDonate } from "@/lib/donate";
+import UpgradeToPremium from "@/components/UpgradeToPremium";
 import SupportCard from "@/components/SupportCard";
 import CalendarFeed from "@/components/CalendarFeed";
 import { supportRoutes } from "@/lib/support";
@@ -57,7 +58,7 @@ function Row({ label, children }) {
 
 export default function Account() {
   const navigate = useNavigate();
-  const { user, ready, member, signOut, renderButton, clientId, setMember } = useAuth();
+  const { user, ready, member, signOut, renderButton, clientId, setMember, setAccount } = useAuth();
   const [params] = useSearchParams();
   const [busy, setBusy] = useState(false);
   // The member's channel invite. Fetched automatically for a member who has not yet
@@ -159,6 +160,32 @@ export default function Account() {
     const t = setTimeout(tick, 1500);
     return () => { alive = false; clearTimeout(t); };
   }, [justPaid, member, setMember]);
+
+  // BACK FROM STRIPE'S UPGRADE PAGE. Stripe is asked directly rather than waiting on the
+  // webhook: they have just paid, and a page still offering the upgrade reads as a charge
+  // that bought nothing.
+  const justUpgraded = params.get("upgrade") === "success";
+  const premium = user?.tier === "premium";
+  const [upgradeStalled, setUpgradeStalled] = useState(false);
+  const signedIn = !!user;
+  useEffect(() => {
+    if (!justUpgraded || !signedIn || premium) return undefined;
+    let alive = true;
+    let tries = 0;
+    let timer;
+    const tick = async () => {
+      tries += 1;
+      try {
+        const res = await api.billingRefresh();
+        if (alive && res?.user?.tier === "premium") { setAccount(res.user); return; }
+      } catch { /* transient; try again */ }
+      if (!alive) return;
+      if (tries >= 6) setUpgradeStalled(true);
+      else timer = setTimeout(tick, 3000);
+    };
+    tick();
+    return () => { alive = false; clearTimeout(timer); };
+  }, [justUpgraded, signedIn, premium, setAccount]);
 
   if (!ready) return null;
 
@@ -273,6 +300,16 @@ export default function Account() {
         </div>
       )}
 
+      {justUpgraded && (
+        <div className={`text-sm rounded-lg px-4 py-3 border ${upgradeStalled && !premium
+          ? "bg-amber-500/10 border-amber-500/30 text-amber-400"
+          : "bg-emerald-500/10 border-emerald-500/30 text-emerald-400"}`} data-testid="upgrade-result">
+          {premium ? "You're on Premium. The combined board is unlocked."
+            : upgradeStalled ? "Your upgrade hasn't come through yet. Refresh this page in a few minutes. If you confirmed it with Stripe and it still isn't here, message us and we'll fix it."
+            : "Switching you to Premium…"}
+        </div>
+      )}
+
       {/* The webhook did not arrive within half a minute. Amber, not red: nothing has
           gone wrong with the payment, and saying so is the whole job of this box. */}
       {justPaid && !member && stalled && (
@@ -340,7 +377,7 @@ export default function Account() {
         {member && (
           <Row label="Type">
             {isGrandfathered && !isStripe ? "Founding member"
-              : isStripe ? "Paid subscription"
+              : isStripe ? (premium ? "Premium subscription" : "Paid subscription")
               : isComp ? "Complimentary" : "Member"}
           </Row>
         )}
@@ -399,6 +436,9 @@ export default function Account() {
 
         {isStripe || user.has_billing ? (
           <>
+            {isStripe && !ending && !(justUpgraded && !upgradeStalled) && (
+              <div className="mb-4 empty:hidden"><UpgradeToPremium config={config} /></div>
+            )}
             <p className="text-sm text-muted-foreground mb-3">
               {ending
                 ? (isGrandfathered

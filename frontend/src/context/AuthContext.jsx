@@ -17,7 +17,7 @@ const AuthContext = createContext({
   user: null, ready: false, member: false, clientId: "", starred: new Set(),
   starredTeams: new Set(), setStarredTeam: () => {},
   trackedTeams: new Set(), setTrackedTeam: () => {},
-  setStarred: () => {}, setMember: () => {}, signOut: () => {}, renderButton: () => {},
+  setStarred: () => {}, setMember: () => {}, setAccount: () => {}, signOut: () => {}, renderButton: () => {},
 });
 
 export const useAuth = () => useContext(AuthContext);
@@ -168,7 +168,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   return (
-    <AuthContext.Provider value={{ user, ready, member: !!user?.member, clientId, starred, setStarred, starredTeams, setStarredTeam, trackedTeams, setTrackedTeam, setMember, signOut, renderButton }}>
+    <AuthContext.Provider value={{ user, ready, member: !!user?.member, clientId, starred, setStarred, starredTeams, setStarredTeam, trackedTeams, setTrackedTeam, setMember, setAccount: setUser, signOut, renderButton }}>
       {children}
     </AuthContext.Provider>
   );

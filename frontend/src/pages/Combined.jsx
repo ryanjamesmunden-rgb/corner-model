@@ -47,7 +47,7 @@ export default function Combined() {
       .catch((e) => { if (alive) { setRows([]); setFailed(e); } })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [filter, ready, userId, member]);
+  }, [filter, ready, userId, member, user?.tier]);
 
   const status = failed?.response?.status;
   const refused = !loading && (status === 401 || status === 402);

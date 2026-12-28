@@ -152,6 +152,41 @@ def tier_for(plan: Optional[str]) -> str:
     return (PLANS.get(plan or "") or {}).get("tier") or TIER_STANDARD
 
 
+def _item(sub: dict) -> dict:
+    """The one line on a subscription, or {}. Ours only ever carry one."""
+    items = ((sub.get("items") or {}).get("data") or [])
+    return items[0] if items else {}
+
+
+def tier_of(sub: dict) -> str:
+    """Which tier a subscription buys: what is being PAID, then what was written down.
+
+    THE METADATA IS WRITTEN AT CHECKOUT AND NEVER MOVES. That was enough while a plan
+    could not change. An upgrade keeps the subscription and swaps its price, so the
+    metadata still says "monthly" on somebody paying for premium, and reading it alone
+    would take their money and leave the board locked.
+
+    `premium_price` is stamped by create_upgrade_session. It is what keeps an upgraded
+    member premium after the price on Render is replaced by a newer one: their price no
+    longer matches any configured plan, and the metadata plan still says monthly.
+    """
+    price = (_item(sub).get("price") or {}).get("id")
+    meta = sub.get("metadata") or {}
+    if price:
+        for plan in PLANS:
+            if _price_id(plan) == price:
+                return tier_for(plan)
+        if meta.get("premium_price") == price:
+            return TIER_PREMIUM
+    return tier_for(meta.get("plan"))
+
+
+def premium_plan() -> Optional[str]:
+    """The premium plan an upgrade moves to: monthly if it is on sale, else annual."""
+    on_sale = available_plans(TIER_PREMIUM)
+    return PLAN_PREMIUM if PLAN_PREMIUM in on_sale else (on_sale[0] if on_sale else None)
+
+
 def price_for(plan: Optional[str] = None) -> str:
     """The Stripe price id for a plan, or "" when that plan is not configured.
 
@@ -888,6 +923,82 @@ def create_portal_session(customer_id: str) -> str:
     ).url
 
 
+def _upgrade_portal_config(price_id: str) -> str:
+    """The portal configuration that allows a move to this price, found or made.
+
+    ITS OWN CONFIGURATION, not the account's default, so that nobody has to turn plan
+    switching on in the dashboard and "Update card or view invoices" keeps offering
+    exactly what it did. Looked up by metadata before creating, because one per upgrade
+    click would pile up in Stripe for ever.
+
+    CHARGED NOW, LESS WHAT IS UNUSED (`always_invoice`). The alternative puts the
+    difference on the next bill, which unlocks the board today for money that arrives in a
+    month or never does. A free trial carries on as a trial: they were promised those days.
+    """
+    stripe = _stripe()
+    page = _as_dict(stripe.billing_portal.Configuration.list(active=True, limit=100))
+    for raw in page.get("data") or []:
+        c = _as_dict(raw)
+        if (c.get("metadata") or {}).get("premium_upgrade") == price_id:
+            return c["id"]
+    product = _as_dict(stripe.Price.retrieve(price_id)).get("product")
+    if not isinstance(product, str):
+        product = _as_dict(product).get("id")
+    return _as_dict(stripe.billing_portal.Configuration.create(
+        metadata={"premium_upgrade": price_id},
+        default_return_url=f"{SITE_URL}/account",
+        features={
+            "invoice_history": {"enabled": True},
+            "payment_method_update": {"enabled": True},
+            "subscription_update": {
+                "enabled": True, "default_allowed_updates": ["price"],
+                "products": [{"product": product, "prices": [price_id]}],
+                "proration_behavior": "always_invoice",
+                "trial_update_behavior": "continue_trial"}},
+    ))["id"]
+
+
+class UpgradeRefused(Exception):
+    """Said to the member as written, so it has to be a sentence they can act on."""
+
+
+def create_upgrade_session(sub: dict) -> str:
+    """A Stripe page asking this subscriber to confirm the move to premium.
+
+    STRIPE ASKS, NOT US. The page shows the exact amount due today after what is unused on
+    the current plan, and nothing changes until they confirm it there. Changing the price
+    from here on a button press would charge a card for a sum nobody had been shown.
+    """
+    price_id = _price_id(premium_plan() or "")
+    if not price_id:
+        raise UpgradeRefused("Premium isn't on sale yet.")
+    if sub.get("status") == "past_due":
+        raise UpgradeRefused("Your last payment didn't go through. Update your card first, "
+                             "then upgrade.")
+    if not is_active(sub.get("status")):
+        raise UpgradeRefused("This subscription has ended. Start a new one from the join page.")
+    if sub.get("cancel_at_period_end"):
+        raise UpgradeRefused("Your subscription is set to end. Resume it on your account page "
+                             "first, then upgrade.")
+    item = _item(sub).get("id")
+    if not item:
+        raise RuntimeError("subscription has no items")
+    config = _upgrade_portal_config(price_id)
+    # Harmless if they back out: tier_of only honours it when it matches the price paid.
+    _stripe().Subscription.modify(sub["id"], metadata={"premium_price": price_id})
+    return _as_dict(_stripe().billing_portal.Session.create(
+        customer=sub["customer"], configuration=config, return_url=f"{SITE_URL}/account",
+        flow_data={
+            "type": "subscription_update_confirm",
+            "subscription_update_confirm": {
+                "subscription": sub["id"],
+                "items": [{"id": item, "price": price_id, "quantity": 1}]},
+            "after_completion": {
+                "type": "redirect",
+                "redirect": {"return_url": f"{SITE_URL}/account?upgrade=success"}}},
+    ))["url"]
+
+
 def set_cancel_at_period_end(subscription_id: str, cancelling: bool) -> dict:
     """Schedule a cancellation, or call one off. Returns the updated subscription.
 
@@ -1052,7 +1163,7 @@ async def apply_subscription(db, sub: dict, user_id: Optional[str] = None) -> di
         # predates the premium band, and is why existing subscribers need no migration:
         # their metadata says "monthly" or nothing, both of which are standard, and their
         # price is untouched.
-        fields["tier"] = tier_for((sub.get("metadata") or {}).get("plan"))
+        fields["tier"] = tier_of(sub)
         if not account.get("member_since"):
             fields["member_since"] = datetime.now(timezone.utc).isoformat()
     elif account.get("grandfathered"):
@@ -1076,7 +1187,7 @@ async def apply_subscription(db, sub: dict, user_id: Optional[str] = None) -> di
             # The tier of the subscription KEEPING THEM IN, not the one that ended. A
             # premium member who also held a lapsed standard subscription must not be
             # demoted by the standard one's event, and vice versa.
-            fields["tier"] = tier_for((survivor.get("metadata") or {}).get("plan"))
+            fields["tier"] = tier_of(survivor)
             logger.info("stripe: subscription %s ended but %s still holds active %s "
                         "— access kept", sub.get("id"), account["user_id"], survivor.get("id"))
         elif not checked:

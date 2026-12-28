@@ -44,7 +44,7 @@ on:
     # today's has already gone, so several crons still make one. See tools/daily_gate.py.
     #
     # 08:05 is after the backend's own 07:00 refresh, so the runs in it are today's.
-    - cron: "27 0-7 * * *"
+    - cron: "27 22,23,0-7 * * *"
   workflow_dispatch:
     inputs:
       days:
@@ -76,7 +76,20 @@ permissions:
   contents: read
 
 jobs:
+  # The first half of the wait, for a cron that lands in the small hours. A job of its own
+  # because one job may only live six hours. Started by hand, it passes straight through.
+  wait:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'schedule'
+      - name: Wait out the night
+        if: github.event_name == 'schedule'
+        run: python3 tools/daily_gate.py lead --target 08:05 --until 15:00
+
   digest:
+    needs: wait
     runs-on: ubuntu-latest
     timeout-minutes: 330   # most of it is the hold
     steps:

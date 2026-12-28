@@ -15,6 +15,13 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
 
+JOBS = {"daily_slip.yml": "Build today's slate",
+        "daily_bets.yml": "Freeze and build today's bets",
+        "free_results.yml": "Settle and post",
+        "digest.yml": "Build it",
+        "streak_finder.yml": "Build the finder"}
+
+
 def at(hhmm, day=28):
     h, m = map(int, hhmm.split(":"))
     return datetime(2026, 12, day, h, m, tzinfo=timezone.utc)
@@ -46,7 +53,7 @@ class TestWhenItGoes:
 
     def test_the_hold_fits_inside_the_job(self):
         """A hold longer than the job's own limit is killed just before it posts."""
-        for name in ("daily_slip.yml", "daily_bets.yml"):
+        for name in JOBS:
             limit = int(re.search(r"timeout-minutes: (\d+)", workflow(name))[1])
             assert 285 + 30 <= limit <= 360, name
 
@@ -64,9 +71,8 @@ class TestItWaitsForTheSync:
         run = {"started_at": at("07:00").isoformat(), "finished_at": None}
         assert not gate.sync_running([run], at("07:00") + timedelta(minutes=30))
 
-    def test_both_jobs_wait_before_they_ask_for_anything(self):
-        for name, build in (("daily_slip.yml", "Build today's slate"),
-                            ("daily_bets.yml", "Freeze and build today's bets")):
+    def test_every_job_waits_before_they_ask_for_anything(self):
+        for name, build in JOBS.items():
             src = workflow(name)
             assert src.index("daily_gate.py hold") < src.index("daily_gate.py quiet") \
                 < src.index(f"- name: {build}"), name
@@ -75,19 +81,19 @@ class TestItWaitsForTheSync:
 class TestItGoesOnce:
     def test_the_marker_is_read_after_the_hold_and_written_after_the_send(self):
         """Read before the hold, two overlapping runs would both see "not sent yet"."""
-        for name in ("daily_slip.yml", "daily_bets.yml"):
+        for name, build in JOBS.items():
             src = workflow(name)
             assert src.index("daily_gate.py hold") < src.index("cache/restore@v4") \
-                < src.index("- name: Send it") < src.index("cache/save@v4"), name
+                < src.index(f"- name: {build}") < src.index("cache/save@v4"), name
 
     def test_each_marker_written_is_the_one_looked_up(self):
-        for name in ("daily_slip.yml", "daily_bets.yml"):
+        for name in JOBS:
             src = workflow(name)
             keys = re.findall(r"key: (\S+-sent-\$\{\{ steps\.gate\.outputs\.day \}\})", src)
             assert keys and len(keys) == 2 * len(set(keys)), name
 
     def test_a_run_for_another_day_does_not_use_up_today(self):
-        for name in ("daily_slip.yml", "daily_bets.yml"):
+        for name in ("daily_slip.yml", "daily_bets.yml", "free_results.yml"):
             for block in workflow(name).split("- name: Remember")[1:]:
                 assert "!inputs.day" in block, name
 
@@ -98,3 +104,11 @@ class TestResultsAreYesterdays:
         with open(os.path.join(ROOT, "tools", "bets_card.mjs"), encoding="utf-8") as f:
             src = f.read()
         assert "day: RESULTS_DAY, days: 1, freeze: false" in src
+
+
+class TestARefusedMessageIsNotGreen:
+    def test_free_results_fails_when_telegram_did_not_take_them(self):
+        """The backend answers 200 with sent=false, which used to be a green run."""
+        src = workflow("free_results.yml")
+        assert 'd.get("bets") and not d.get("note")' in src
+        assert src.index('if d.get("sent")') < src.index("sent=true")

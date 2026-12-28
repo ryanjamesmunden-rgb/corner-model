@@ -23,10 +23,13 @@ name: Streak finder
 
 on:
   schedule:
-    # 10:37 UTC. Early enough that the rows are still predictions for most of the day's
-    # games, and an hour clear of social_draft's 11:00 so the two are not competing for a
-    # runner or for attention. Off the hour because most schedules land on :00 and queue.
-    - cron: "37 10 * * *"
+    # THROUGH THE NIGHT, ON PURPOSE. GitHub starts these three to seven hours late and
+    # drops some entirely. Each run holds until 09:00 UTC if it is early and exits if
+    # today's has already gone, so several crons still make one. See tools/daily_gate.py.
+    #
+    # 09:00 leaves the rows as predictions for nearly all of the day's games, and is
+    # clear of the backend's 08:15 rebuild.
+    - cron: "47 0-7 * * *"
   workflow_dispatch:
     inputs:
       days:
@@ -49,7 +52,9 @@ on:
         type: boolean
 
 concurrency:
-  group: corner-streak-finder
+  # Split by trigger, so a held run never blocks one started by hand.
+  group: corner-streak-finder-${{ github.event_name }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -57,30 +62,40 @@ permissions:
 jobs:
   finder:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 330   # most of it is the hold
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Wake the backend
+      # GITHUB STARTS SCHEDULED RUNS HOURS LATE, so the cron only gets a runner and this
+      # decides the time. See tools/daily_gate.py.
+      - name: Hold until it is time
+        id: gate
+        run: >-
+          python3 tools/daily_gate.py hold --target 09:00 --until 15:00
+          ${{ github.event_name == 'workflow_dispatch' && '--manual' || '' }}
+
+      - name: Has it already gone today
+        id: mark
+        if: steps.gate.outputs.go == 'true' && github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: .sent
+          key: finder-sent-${{ steps.gate.outputs.day }}
+          lookup-only: true
+
+      # Never ask for a board in the middle of a sync: that is what the 502s were.
+      - name: Wait for any sync to finish
+        if: steps.gate.outputs.go == 'true' && steps.mark.outputs.cache-hit != 'true'
         env:
           BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
-        run: |
-          # THE BACKEND SLEEPS. Render's free tier spins it down after about fifteen
-          # minutes idle and the first request back answers 502 for roughly a minute while
-          # it boots. Six tries with a gap is what every other job here uses, and without
-          # it this one would report "no rows" on a backend that was merely asleep.
-          for i in 1 2 3 4 5 6; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 60 "$BACKEND/api/" || true)
-            echo "attempt $i: HTTP $code"
-            [ "$code" = "200" ] && break
-            sleep 15
-          done
+        run: python3 tools/daily_gate.py quiet --backend "$BACKEND"
 
       - name: Build the finder
         id: build
+        if: steps.gate.outputs.go == 'true' && steps.mark.outputs.cache-hit != 'true'
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
           SITE_URL: ${{ vars.SITE_URL || 'https://www.thecornermodel.com' }}
@@ -118,9 +133,10 @@ jobs:
           print("----- end -----")
           print(f"characters: {len(d['post'])}")
           PY
+          date -u > .sent
 
       - name: Keep the draft
-        if: steps.build.outputs.empty != 'true'
+        if: steps.build.outcome == 'success' && steps.build.outputs.empty != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: streak-finder
@@ -140,7 +156,7 @@ jobs:
         # A manual run with `send` ticked posts whatever the variable says, because that
         # is a person choosing, which is the whole distinction.
         if: >-
-          steps.build.outputs.empty != 'true'
+          steps.build.outcome == 'success' && steps.build.outputs.empty != 'true'
           && (inputs.send || vars.AUTO_POST_FINDER == 'true')
           && env.TG_TOKEN != ''
         env:
@@ -173,3 +189,15 @@ jobs:
             echo "### Post FAILED — HTTP $code (the draft is in the artifact)" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+
+      # The draft IS the delivery while AUTO_POST_FINDER is off, so a scheduled draft
+      # counts. A manual look does not.
+      #
+      # Written only once it has really gone, so a failed run leaves the next one free to
+      # try again and a successful one cannot be repeated.
+      - name: Remember it went
+        if: success() && steps.build.outputs.empty == 'false' && (github.event_name == 'schedule' || inputs.send)
+        uses: actions/cache/save@v4
+        with:
+          path: .sent
+          key: finder-sent-${{ steps.gate.outputs.day }}

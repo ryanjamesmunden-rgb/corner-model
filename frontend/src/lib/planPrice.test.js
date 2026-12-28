@@ -6,6 +6,7 @@
 // that only changes on a redeploy. Every test here is about a figure on a payment page
 // matching the one that takes the money.
 import {
+  hasTrial, perPeriod, planTitle,
   priceLabel, periodLabel, weeklyAsMonthly, planNote, FALLBACK,
 } from "./planPrice.js";
 
@@ -100,5 +101,27 @@ describe("planNote", () => {
 
   it("leads on value for monthly", () => {
     expect(planNote(monthly(), "monthly")).toBe("Best value · cancel any time");
+  });
+});
+
+describe("a premium card is sold as premium", () => {
+  const premium = { label: "£35.00", interval: "month", interval_count: 1 };
+
+  it("is not headed Monthly, and quotes its own price", () => {
+    expect(planTitle("premium")).toBe("Premium");
+    expect(perPeriod(premium, "premium")).toBe("£35/month");
+    expect(planNote(premium, "premium")).toBe("cancel any time");
+  });
+
+  it("leaves the plans already on sale reading as they did", () => {
+    expect(planTitle("monthly")).toBe("Monthly");
+    expect(planTitle("weekly")).toBe("Weekly");
+    expect(perPeriod(null, "monthly")).toBe("£20/month");
+    expect(perPeriod({ label: "£7.99", interval: "week" }, "weekly")).toBe("£7.99/week");
+  });
+
+  it("offers the trial only where checkout grants one", () => {
+    expect(["monthly", "premium"].every(hasTrial)).toBe(true);
+    expect(["weekly", "quarterly", "annual", "premium_annual"].some(hasTrial)).toBe(false);
   });
 });

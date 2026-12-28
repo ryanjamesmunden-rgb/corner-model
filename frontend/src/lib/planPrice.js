@@ -61,7 +61,28 @@ export const weeklyAsMonthly = (p = null) => {
  * have to work out for themselves.
  */
 export const planNote = (p = null, plan = "monthly") => {
+  if (String(plan).startsWith("premium")) return "cancel any time";
   if (plan !== "weekly") return "Best value · cancel any time";
   const monthly = weeklyAsMonthly(p);
   return monthly ? `${monthly} · cancel any week` : "cancel any week";
 };
+
+// EVERY PLAN NAMES ITSELF. The page asked only "is it weekly", so any other plan was
+// headed Monthly — a premium card would have been sold as the standard one.
+const PLAN_TITLE = {
+  monthly: "Monthly", weekly: "Weekly", quarterly: "Quarterly", annual: "Season ticket",
+  premium: "Premium", premium_annual: "Premium season ticket",
+};
+
+export const planTitle = (plan = "monthly") => PLAN_TITLE[plan] || "Membership";
+
+/** "£20/month" from what Stripe charges; `amount/week` for weekly. */
+export const perPeriod = (p = null, plan = "monthly") => {
+  const period = periodLabel(p, plan);
+  return period.startsWith("per ") ? `${priceLabel(p, plan)}/${period.slice(4)}`
+    : `${priceLabel(p, plan)} ${period}`;
+};
+
+/** Which plans carry the free trial: the ones billing.PLANS marks `trial: True`. A page
+ *  offering one that checkout will not grant is the bug lib/trialOffer exists to stop. */
+export const hasTrial = (plan) => plan === "monthly" || plan === "premium";

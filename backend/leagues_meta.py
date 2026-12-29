@@ -28,6 +28,12 @@ LEAGUE_META = {
     # Removing the key is also what deletes the rows: boot cleanup drops every league,
     # team and fixture whose league_id is not in MANAGED_LEAGUE_IDS, and the orphan-odds
     # purge that runs straight after clears any price left pointing at them.
+    #
+    # RE-PROBED 29 DEC 2026, THREE MONTHS ON, BECAUSE THE OWNER ASKED FOR THIS LEAGUE BY
+    # NAME. Unchanged: provider still confirms 43 as England / National League, season
+    # 2026 now has FT=287 and 263 upcoming — a DEEPER record than most leagues here — and
+    # corners=0/4 shots=0/4 blocked=0/4. Depth was never the problem and still is not.
+    # Coverage can start, so this is worth re-probing a season from now, not sooner.
     "aus-al":  {"api": 188, "name": "A-League",         "country": "Australia", "tier": 1},
     # NO ICELAND, AND THE IDS ARE RIGHT — this is the eng-nl finding again, in a country
     # that looked like the most obvious addition on the list.
@@ -111,9 +117,20 @@ LEAGUE_META = {
     "esp-s2":  {"api": 141, "name": "Segunda División", "country": "Spain", "tier": 2},
     "ger-bl":  {"api": 78,  "name": "Bundesliga",       "country": "Germany", "tier": 1},
     "ger-bl2": {"api": 79,  "name": "2. Bundesliga",    "country": "Germany", "tier": 2},
+    # ADDED 29 DEC 2026, PROBED FIRST. probe_leagues.py: provider confirms 80 as
+    # Germany / 3. Liga, season 2026, FT=180, ~18.0 games a team, 200 upcoming, and
+    # corners=4/4 shots=4/4 blocked=4/4 => QUALIFY. The record is as deep as the two
+    # tiers above it and the statistics block is complete, which is the whole test.
+    "ger-l3":  {"api": 80,  "name": "3. Liga",          "country": "Germany", "tier": 3},
     "por-pl":  {"api": 94,  "name": "Primeira Liga",    "country": "Portugal", "tier": 1},
     "por-l2":  {"api": 95,  "name": "Segunda Liga",     "country": "Portugal", "tier": 2},
     "bel-pl":  {"api": 144, "name": "Jupiler Pro League","country": "Belgium", "tier": 1},
+    # ADDED 29 DEC 2026, PROBED FIRST. Provider confirms 145 as Belgium / Challenger Pro
+    # League, season 2026, FT=105, ~14.0 games a team, 105 upcoming, corners=4/4
+    # shots=4/4 blocked=4/4 => QUALIFY. The shallowest record of the three added that
+    # day — 14 games a side against 18 — so its venue splits will take longer to carry
+    # ten games each, and the board's "Landed" column is the honest check until they do.
+    "bel-cpl": {"api": 145, "name": "Challenger Pro League", "country": "Belgium", "tier": 2},
     "sco-pl":  {"api": 179, "name": "Premiership",      "country": "Scotland", "tier": 1},
     "tur-sl":  {"api": 203, "name": "Süper Lig",        "country": "Turkey", "tier": 1},
     "usa-ml":  {"api": 253, "name": "MLS",              "country": "USA", "tier": 1},
@@ -155,6 +172,12 @@ LEAGUE_META = {
     "sui-sl":  {"api": 207, "name": "Super League",     "country": "Switzerland", "tier": 1},
     "aut-bl":  {"api": 218, "name": "Bundesliga",       "country": "Austria", "tier": 1},
     "gre-sl":  {"api": 197, "name": "Super League",     "country": "Greece", "tier": 1},
+    # ADDED 29 DEC 2026, PROBED FIRST. Provider confirms 106 as Poland / Ekstraklasa,
+    # season 2026, FT=162, ~18.0 games a team, 144 upcoming, corners=4/4 shots=4/4
+    # blocked=4/4 => QUALIFY. First Polish competition here, so `pol` is also new to the
+    # flag maps — test_share_flags.py fails on a league added without one, which is how
+    # a new country prefix is caught rather than shipped as a blank where a flag goes.
+    "pol-ek":  {"api": 106, "name": "Ekstraklasa",      "country": "Poland", "tier": 1},
     "jpn-j1":  {"api": 98,  "name": "J1 League",        "country": "Japan", "tier": 1},
     "arg-lp":  {"api": 128, "name": "Liga Profesional", "country": "Argentina", "tier": 1},
 }

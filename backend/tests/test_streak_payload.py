@@ -150,3 +150,43 @@ class TestBothPathsTrim:
         # The fixture page needs the totals and the opponent's rungs; they are most of
         # what that page is for. Only the streaks board discards them.
         assert "_own_rungs_only" not in inspect.getsource(server.fixture_detail)
+
+
+class TestALeagueIsAFilterNotARebuild:
+    """`?league_id=eng-pl` left the prebuilt screens entirely and walked the database.
+
+    Measured 29 Dec 2026: 26.4 SECONDS for a 3 KB result, against 8.0s for the whole
+    265-row board that result is a subset of. Every row is one team's own run from that
+    team's own matches, so narrowing which teams are scanned cannot change a row it
+    keeps — which is the same argument already accepted for `within_days`.
+    """
+
+    def test_a_known_league_now_reaches_the_cache(self):
+        src = inspect.getsource(server.streaks)
+        assert "_league_subset" in src
+        # The screen-name clause must admit it, or the filter below never runs.
+        clause = src[src.index("_screen_name = ("):src.index("else None)")]
+        assert "_league_subset" in clause
+
+    def test_it_filters_on_the_same_field_the_walk_queries(self):
+        # The walk builds `{"league_id": league_id}`; if the cached branch matched on
+        # anything else the two paths could return different teams for one request.
+        src = inspect.getsource(server.streaks)
+        assert 'r.get("league_id") == league_id' in src
+        assert '{"league_id": league_id}' in src
+
+    def test_an_unknown_league_still_walks(self):
+        # A cup id is NOT a subset of this board: those fixtures sit under the clubs'
+        # league ids, so the cached board holds no row whose league_id is "ucl" and
+        # filtering it would answer an empty list instead of walking.
+        src = inspect.getsource(server.streaks)
+        assert "league_id in LEAGUE_META" in src, (
+            "the subset must be restricted to real leagues, or a cup filter silently "
+            "returns nothing instead of taking the slow path that can answer it")
+
+    def test_every_added_league_qualifies_as_a_subset(self):
+        # The three added on 29 December, so a reader filtering to one of them gets the
+        # cached board rather than a 26-second walk.
+        import leagues_meta
+        for key in ("ger-l3", "bel-cpl", "pol-ek"):
+            assert key in leagues_meta.LEAGUE_META

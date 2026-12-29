@@ -11414,14 +11414,36 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
     # EVERY PRESET AND BOTH CACHED METRICS, where this used to admit 5/5 team corners
     # alone. The floor still has to match what the board was built with, which follows
     # the subject — see _screen_streaks_for.
+    # A SINGLE LEAGUE IS A FILTER ON THE CACHED BOARD, NOT A REASON TO WALK IT AGAIN.
+    #
+    # This clause read `league_id in (None, "all")`, so picking one league off the page's
+    # dropdown left the prebuilt screens entirely and ran the live walk. Measured 29 Dec
+    # 2026: `?league_id=eng-pl` answered in 26.4 SECONDS for a 3 KB result, against 8.0s
+    # for the whole 265-row board it is a subset of.
+    #
+    # WHY THE SUBSET IS THE SAME ANSWER. Every row here is one team's own run, computed
+    # from that team's own matches; `league_id` narrows which TEAMS are scanned and
+    # changes nothing about any row it keeps. The screens are built across every league,
+    # so the league's rows are already in them — and `_rows_within_days` right below is
+    # the same argument already accepted for `within_days`.
+    #
+    # NOT a cup id: those fixtures sit under the clubs' league ids, so a cup filter is
+    # not a subset of this board and still has to walk.
+    _league_subset = (league_id not in (None, "all")
+                      and league_id in LEAGUE_META)
     _want_floor = 9 if subject in ("shots", "shots_conceded") else 3
     _screen_name = (_streak_screen_name(side, window, min_hits, subject)
-                    if (league_id in (None, "all") and threshold is None
+                    if ((league_id in (None, "all") or _league_subset) and threshold is None
                         and min_line == _want_floor and direction == "over"
                         and max_line is None and min_streak == MIN_STREAK_LEN)
                     else None)
     if _cache_ok() and _screen_name:
         rows = await _screen(_screen_name)
+        # The league narrows the board rather than rebuilding it — see _league_subset.
+        # Matched on the row's own stored `league_id`, which is the same field the walk's
+        # Mongo query filters on, so the two paths cannot select different teams.
+        if _league_subset:
+            rows = [r for r in rows or [] if r.get("league_id") == league_id]
         # THE SAME RULE THE WALK APPLIES, on the path that serves most readers.
         #
         # These boards are prebuilt, so a rebuild picks the rule up by itself — but not

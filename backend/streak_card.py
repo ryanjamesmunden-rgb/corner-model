@@ -31,7 +31,8 @@ FLAGS = {
     "Argentina": "🇦🇷", "Australia": "🇦🇺", "Austria": "🇦🇹", "Belgium": "🇧🇪",
     "Brazil": "🇧🇷", "Denmark": "🇩🇰", "England": "🏴󠁧󠁢󠁥󠁮󠁧󠁿", "Europe": "🇪🇺",
     "France": "🇫🇷", "Germany": "🇩🇪", "Greece": "🇬🇷", "Italy": "🇮🇹",
-    "Japan": "🇯🇵", "Netherlands": "🇳🇱", "Norway": "🇳🇴", "Portugal": "🇵🇹",
+    "Japan": "🇯🇵", "Netherlands": "🇳🇱", "Norway": "🇳🇴", "Poland": "🇵🇱",
+    "Portugal": "🇵🇹",
     "Scotland": "🏴󠁧󠁢󠁳󠁣󠁴󠁿", "Spain": "🇪🇸", "Sweden": "🇸🇪", "Switzerland": "🇨🇭",
     "Turkey": "🇹🇷", "USA": "🇺🇸",
 }

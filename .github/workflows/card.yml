@@ -91,16 +91,32 @@ jobs:
         env:
           BACKEND: ${{ vars.BACKEND_URL || 'https://corner-model.onrender.com' }}
           DAYS: ${{ inputs.days }}
+          TOOLS_TOKEN: ${{ secrets.TOOLS_TOKEN }}
         run: |
           set -u
           days="${DAYS:-1}"; days="${days:-1}"
           mkdir -p board
           # Several floors, because one call is capped at 60 rows. include_fails=true so
           # the record floor is applied by daily_card and not twice, in two places.
+          # THE TOKEN IS NOT OPTIONAL HERE ANY MORE. /api/verified went members-only on
+          # 26 December and this step has no session, so every slice came back 401 and
+          # the card printed "No qualifying games" for three days running — on a board
+          # that had 86 priced fixtures. An empty card is indistinguishable from a quiet
+          # day, which is why the check below refuses to carry on rather than print one.
+          ok=0
           for ev in -100 0 5 10 20 35 60; do
-            curl -s --max-time 280 -o "board/$ev.json" -w "min_ev=$ev http %{http_code} %{time_total}s\n" \
-              "$BACKEND/api/verified?within_days=$days&min_ev=$ev&include_fails=true" || true
+            code=$(curl -s --max-time 280 -o "board/$ev.json" -w '%{http_code}' \
+              "$BACKEND/api/verified?within_days=$days&min_ev=$ev&include_fails=true&token=$TOOLS_TOKEN" || true)
+            echo "min_ev=$ev http $code"
+            [ "$code" = "200" ] && ok=$((ok + 1)) || rm -f "board/$ev.json"
           done
+          echo "slices that answered: $ok of 7"
+          # A board of nothing is a fetch failure until proven otherwise. Every slice
+          # failing means the credential or the gate is wrong, not that football stopped.
+          if [ "$ok" = "0" ]; then
+            echo "::error::every /api/verified slice failed — not building a card from nothing"
+            exit 1
+          fi
 
       - name: Build the card
         env:

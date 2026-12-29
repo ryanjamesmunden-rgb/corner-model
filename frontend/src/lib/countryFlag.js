@@ -39,6 +39,7 @@ const CODES = {
   gre: "GR",
   jpn: "JP",
   arg: "AR",
+  pol: "PL",
   // Seeded demo leagues — real for anyone running without a provider key.
   fin: "FI",
   swe: "SE",

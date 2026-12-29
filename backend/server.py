@@ -11337,6 +11337,53 @@ def team_price_ladder(lam, venue: str, odds: Dict[str, float], books: Dict[str, 
     return out
 
 
+def _own_rungs_only(rows):
+    """Drop the ladder rungs the streaks page throws away before it draws anything.
+
+    THIS IS THE CLIENT'S OWN FILTER, MOVED UPSTREAM. `isOwnRung` in
+    frontend/src/lib/ladder.js keeps a rung only when its `subject` is absent or "team"
+    AND its `about` is this row's own side; `ladderOf` applies it before `rung()` sees
+    anything, so a dropped rung cannot reach the table, the tooltip or `bestRung`. The
+    rule is copied, not invented, which is why this cannot change what renders.
+
+    MEASURED 29 DEC 2026, the default board, all leagues, 5/5 overall team corners:
+    265 rows carrying 2,620 ladder rungs, of which the client keeps 524 and DISCARDS
+    2,096 — match totals and the opponent's lines, 436,011 bytes, 35.7% of a 1,221,186
+    byte payload, serialised and shipped on every request to be thrown away on arrival.
+
+    WHAT THIS DOES AND DOES NOT FIX. "Streaks isn't loading" was a 12.2-second time to
+    first byte — measured seven times, 12.1 to 12.8s with a 27.6s outlier, identical with
+    and without compression and identical on a cache-busted URL. Cloudflare already
+    compresses the response to 114 KB on the wire, so the network was never the problem:
+    the time is the server building and serialising a document this size on a 0.1 CPU
+    instance, on the path that is ALREADY the cached one. Cutting a third of the bytes
+    cuts some of that, and the rest is the instance.
+
+    NOT APPLIED IN THE LADDER BUILDER, because the fixture page needs the whole ladder —
+    the totals and the opponent's rungs are most of what that page is for. Only the
+    streaks board discards them.
+    """
+    out = []
+    for r in rows or []:
+        proj = r.get("projection")
+        ladder = proj.get("ladder") if isinstance(proj, dict) else None
+        if not ladder:
+            out.append(r)
+            continue
+        name = r.get("name")
+        keep = []
+        for step in ladder:
+            subject = step.get("subject")
+            if subject is not None and subject != "team":
+                continue
+            about = step.get("about")
+            if about and name and about != name:
+                continue
+            keep.append(step)
+        out.append({**r, "projection": {**proj, "ladder": keep}})
+    return out
+
+
 @api_router.get("/streaks")
 async def streaks(league_id: Optional[str] = None, side: str = "overall", window: int = 5,
                   min_hits: int = 5, threshold: Optional[int] = None, min_line: int = 3,
@@ -11386,7 +11433,7 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
             rows = [r for r in rows or [] if r.get("next_fixture")]
         if within_days is not None:
             rows = _rows_within_days(rows, within_days)
-        return _preview(rows, user, response)
+        return _preview(_own_rungs_only(rows), user, response)
     q = {} if not league_id or league_id == "all" else {"league_id": league_id}
     # WITHOUT `matches`, WHICH THIS PATH NEVER READS.
     #
@@ -11617,7 +11664,11 @@ async def streaks(league_id: Optional[str] = None, side: str = "overall", window
         results.sort(key=lambda x: (-x["line"], x["hits"], x["streak"]["length"], -(x["avg"] or 0)), reverse=True)
     else:
         results.sort(key=lambda x: (x["line"], x["hits"], x["streak"]["length"], x["avg"] or 0), reverse=True)
-    return _preview(results, user, response)
+    # BOTH PATHS. `_screen_streaks_for` builds its boards by calling this endpoint, so
+    # the walk is what produces the document the cached branch above serves — trimming
+    # only the cached branch would leave the stored screen full-size and re-pay the cost
+    # of reading it on every request.
+    return _preview(_own_rungs_only(results), user, response)
 
 
 @api_router.get("/features/coverage")

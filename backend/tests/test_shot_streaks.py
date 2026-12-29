@@ -265,5 +265,9 @@ def test_the_row_builder_uses_the_spread_and_not_raw_values():
     assert "sum(values)" not in loop and "min(values)" not in loop
     # The sorts read avg, so a None there would raise on comparison too.
     tail = src[src.index('results.sort(key=lambda x: (-x["line"]'):]
-    tail = tail[:tail.index("return _preview(results")]
+    # Anchored on `return _preview(` rather than `return _preview(results` since 29 Dec
+    # 2026: the walk now returns `_preview(_own_rungs_only(results), ...)`, and the old
+    # anchor made this test fail on a payload-size change it has no opinion about. What
+    # it checks is the two sorts above that return, and the slice still ends before them.
+    tail = tail[:tail.index("return _preview(")]
     assert 'x["avg"] or 0' in tail

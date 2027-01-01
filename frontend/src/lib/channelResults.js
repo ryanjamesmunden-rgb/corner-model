@@ -46,6 +46,22 @@ export const CHANNEL_RESULTS = [
   { period: "November", units: -18.92 },
 ];
 
+/**
+ * One month of VIP at STAKED units. Deliberately not a row in CHANNEL_RESULTS: that table
+ * is flat 1 point a pick, and adding staked units to it would make the total meaningless.
+ *
+ * 1-21 December is the total posted in the channel; 22-31 is settled bet by bet at posted
+ * prices. Four bets with no confirmed result (4u) are counted as losses, so this can only
+ * understate. If their results turn up, correct the figure here.
+ */
+export const VIP_MONTH = {
+  period: "December 2026",
+  units: 30.51,
+  staked: 261.5,
+  winningDays: 18,
+  losingDays: 10,
+};
+
 /** Where these came from, in one line, for anything that publishes them. */
 export const SOURCE_NOTE = "Units as recorded in the channel. Every pick posted before "
   + "kick-off, at the price taken.";

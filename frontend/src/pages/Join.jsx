@@ -12,7 +12,7 @@ import { priceLabel, periodLabel, planNote, hasTrial, perPeriod, planTitle } fro
 import {
   summarise, totalLabel, periodNote, signedUnits, unitsTone,
 } from "@/lib/resultsSummary";
-import { CHANNEL_RESULTS as RESULTS } from "@/lib/channelResults";
+import { CHANNEL_RESULTS as RESULTS, VIP_MONTH } from "@/lib/channelResults";
 import { useAuth } from "@/context/AuthContext";
 
 // The subscription page the payment link points at.
@@ -363,6 +363,28 @@ export default function Join() {
             Settled results recorded in the channel, at flat 1-point stakes. Picks are posted
             before kick-off and settled publicly, win or lose, so members can check every one
             against what was sent. Your own return depends on your stakes and the prices you get.
+          </p>
+        </section>
+
+        <section data-testid="join-vip-month">
+          <div className="flex items-baseline gap-2 flex-wrap">
+            <h2 className="font-head font-semibold text-lg">VIP · {VIP_MONTH.period}</h2>
+            <span className="text-xs text-muted-foreground">staked units</span>
+          </div>
+          <div className="mt-3 border border-border rounded-lg px-4 py-3">
+            <p className={`font-mono-data text-3xl ${TONE[unitsTone(VIP_MONTH.units)]}`}>
+              {signedUnits(VIP_MONTH.units)}u
+            </p>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {VIP_MONTH.staked}u staked · ROI{" "}
+              {signedUnits((VIP_MONTH.units / VIP_MONTH.staked) * 100, 1)}% ·{" "}
+              {VIP_MONTH.winningDays} winning days, {VIP_MONTH.losingDays} losing
+            </p>
+          </div>
+          <p className="mt-2 text-xs text-muted-foreground/70 leading-relaxed">
+            As recorded in the channel, at posted prices. Bets without a confirmed result are
+            counted as losses. Stakes vary, so this is not comparable with the flat 1-point
+            table above. Past results do not guarantee future ones. 18+.
           </p>
         </section>
 

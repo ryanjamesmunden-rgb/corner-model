@@ -59,3 +59,9 @@ describe("the published monthly record", () => {
     expect(recentPeriods(3).map((r) => r.period)).toEqual(["November", "October", "September"]);
   });
 });
+
+describe("the staked VIP month", () => {
+  it("stays out of the flat 1-point table", () => {
+    expect(CHANNEL_RESULTS.map((r) => r.period)).not.toContain("December");
+  });
+});
